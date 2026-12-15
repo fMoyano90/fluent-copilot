@@ -1,16 +1,23 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  audioStatus,
-  latestMeters,
+  applyCaptureChange,
+  clearConsent,
+  type ConsentState,
+  consumeConsent,
+  displayedConsent,
+  initialConsent,
+  isRemoteTranscription,
+  latestSources,
   type Meter,
-  type Meters,
   microphoneInputs,
   permissions,
   phases,
   type Source,
-  setCapture,
+  type Sources,
+  setConsent,
   systemOutputs,
+  transcriptionPhases,
   watchAudio,
 } from "./audio";
 import "./audio.css";
@@ -77,23 +84,34 @@ function useDevices(source: Source, meter?: Meter) {
 }
 
 export function AudioTest() {
-  const [meters, setMeters] = useState<Meters>();
+  const [status, setStatus] = useState<Sources>();
+  const [consent, setConsentState] = useState<ConsentState>(initialConsent);
   const [unavailable, setUnavailable] = useState(false);
+  const [controlError, setControlError] = useState<string>();
   const [pending, setPending] = useState<Source>();
   const devices = {
-    mic: useDevices("mic", meters?.[0]),
-    system: useDevices("system", meters?.[1]),
+    mic: useDevices("mic", status?.[0].meter),
+    system: useDevices("system", status?.[1].meter),
   };
   const [pinned, setPinned] = useState(false);
   const [pinError, setPinError] = useState(false);
+  const clearIntent = useCallback((source: Source) => {
+    setConsentState((previous) => clearConsent(previous, source));
+  }, []);
   const shouldListen =
-    unavailable || !meters || meters.some((m) => m.phase !== "idle" && m.phase !== "failed");
+    unavailable ||
+    !status ||
+    status.some(
+      ({ meter, transcription }) =>
+        (meter.phase !== "idle" && meter.phase !== "failed") ||
+        (transcription.phase !== "off" && transcription.phase !== "failed"),
+    );
 
   useEffect(() => {
     if (!shouldListen) return;
     return watchAudio((next) => {
       if (next) {
-        setMeters((previous) => latestMeters(previous, next));
+        setStatus((previous) => latestSources(previous, next));
         setUnavailable(false);
       } else {
         setUnavailable(true);
@@ -102,14 +120,22 @@ export function AudioTest() {
   }, [shouldListen]);
 
   async function change(source: Source, active: boolean) {
+    const { intended, next } = consumeConsent(consent, source, active);
+    setConsentState(next);
     setPending(source);
     try {
-      await setCapture(source, active, devices[source].selected);
-      const next = await audioStatus();
-      setMeters((previous) => latestMeters(previous, next));
-      setUnavailable(false);
-    } catch {
-      setUnavailable(true);
+      const outcome = await applyCaptureChange(
+        source,
+        active,
+        devices[source].selected,
+        intended,
+      );
+      if (outcome.sources) {
+        const sources = outcome.sources;
+        setStatus((previous) => latestSources(previous, sources));
+      }
+      setUnavailable(outcome.unavailable);
+      setControlError(outcome.error);
     } finally {
       setPending(undefined);
     }
@@ -126,18 +152,27 @@ export function AudioTest() {
   }
 
   return (
-    <section aria-label="Local audio capture">
-      <h2>Local audio capture</h2>
-      <p>Use headphones and authorized audio only. No audio is saved or sent.</p>
+    <section aria-label="Audio capture and transcription">
+      <h2>Audio capture</h2>
+      <p>
+        Use headphones and authorized audio only. No audio is recorded or saved. A source stays
+        local and meter-only unless you enable its Deepgram transcription opt-in before starting
+        it.
+      </p>
       {unavailable && (
         <p role="alert">
           Audio controls unavailable. Capture may still be active. Quit with Command-Q.
         </p>
       )}
+      {controlError && <p role="alert">{controlError}</p>}
       {sources.map(({ id, name, kind }, index) => {
-        const m = meters?.[index];
+        const current = status?.[index];
+        const m = current?.meter;
+        const t = current?.transcription;
         const { list, selected, device, active, refresh, setSelection, canStart } = devices[id];
         const percent = unavailable ? 0 : Math.round((m?.peak ?? 0) * 1000) / 10;
+        const remoteActive = isRemoteTranscription(t);
+        const checkboxChecked = displayedConsent(active, consent, id, t);
         return (
           <fieldset key={id}>
             <legend>{name}</legend>
@@ -146,7 +181,10 @@ export function AudioTest() {
               id={id}
               disabled={active || !!pending || !list?.devices.length}
               value={selected}
-              onChange={(event) => setSelection(event.target.value)}
+              onChange={(event) => {
+                setSelection(event.target.value);
+                clearIntent(id);
+              }}
             >
               {!device && (
                 <option value={selected} disabled>
@@ -167,7 +205,14 @@ export function AudioTest() {
                 </option>
               ))}
             </select>
-            <button type="button" disabled={active || !!pending} onClick={refresh}>
+            <button
+              type="button"
+              disabled={active || !!pending}
+              onClick={() => {
+                clearIntent(id);
+                refresh();
+              }}
+            >
               Refresh {kind}s
             </button>
             <p role="status">
@@ -176,6 +221,27 @@ export function AudioTest() {
                 : list === null
                   ? `Could not check ${kind}s. Refresh to retry.`
                   : "Checking devices…"}
+            </p>
+            <p>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={checkboxChecked}
+                  disabled={active || !!pending || !device}
+                  onChange={(event) => {
+                    const checked = event.currentTarget.checked;
+                    setConsentState((previous) => setConsent(previous, id, checked));
+                  }}
+                />
+                Transcribe {name.toLowerCase()} with Deepgram (English)
+              </label>
+            </p>
+            <p>
+              Off by default. When enabled, starting this source streams its audio off-device to
+              Deepgram at api.deepgram.com for live English transcription; model-improvement
+              opt-out is requested. Your Deepgram account's processing and retention terms apply.
+              No audio or transcript is recorded or saved by this app. Requires DEEPGRAM_API_KEY
+              in the environment.
             </p>
             <p role="status">
               {unavailable ? "Status unknown" : m ? phases[m.phase] : "Checking…"} {m?.error}
@@ -206,6 +272,42 @@ export function AudioTest() {
                 {m.rate} Hz · {m.channels} ch · f32 · {(m.elapsed_ms / 1000).toFixed(1)} s ·{" "}
                 {m.frames} frames · {m.dropped} dropped
               </p>
+            )}
+            <p
+              role="status"
+              className={remoteActive ? "remote-active" : undefined}
+            >
+              {unavailable
+                ? "Transcription status unknown"
+                : t
+                  ? `Transcription: ${transcriptionPhases[t.phase]}`
+                  : "Transcription: Checking…"}
+              {!unavailable && t?.phase === "reconnecting" && ` · Attempt ${t.reconnects}`}
+              {!unavailable && t?.error && ` · ${t.error}`}
+              {!unavailable &&
+                t &&
+                t.latency_ms !== null &&
+                ` · Transcript lag (interim): ${t.latency_ms} ms`}
+              {!unavailable &&
+                t &&
+                t.dropped_frames > 0 &&
+                ` · ${t.dropped_frames} frames dropped before transcription`}
+            </p>
+            {t && (t.partial || t.finals.length > 0) && (
+              <div className="transcript">
+                {t.partial && (
+                  <p>
+                    <strong>Partial:</strong> {t.partial}
+                  </p>
+                )}
+                {t.finals.length > 0 && (
+                  <ol aria-label={`${name} finalized transcript`}>
+                    {t.finals.map((segment) => (
+                      <li key={segment.id}>{segment.text}</li>
+                    ))}
+                  </ol>
+                )}
+              </div>
             )}
           </fieldset>
         );

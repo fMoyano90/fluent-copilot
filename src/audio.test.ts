@@ -1,13 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
 import {
+  applyCaptureChange,
   audioStatus,
-  latestMeters,
+  clearConsent,
+  consumeConsent,
+  controlErrorMessage,
+  displayedConsent,
+  initialConsent,
+  isRemoteTranscription,
+  latestSources,
   type Meter,
   microphoneInputs,
-  type Meters,
+  setConsent,
+  type SourceStatus,
+  type Sources,
   setCapture,
   systemOutputs,
+  type Transcript,
   watchAudio,
 } from "./audio";
 
@@ -29,11 +39,32 @@ const meter: Meter = {
   error: null,
 };
 
-function events(mic: unknown, system: unknown) {
+const transcript: Transcript = {
+  session: 1,
+  sequence: 1,
+  phase: "off",
+  partial: null,
+  finals: [],
+  error: null,
+  reconnects: 0,
+  dropped_frames: 0,
+  latency_ms: null,
+};
+
+function events(
+  mic: unknown,
+  system: unknown,
+  micTranscript: unknown = transcript,
+  systemTranscript: unknown = transcript,
+) {
   return [
-    { source: "mic", meter: mic },
-    { source: "system", meter: system },
+    { source: "mic", meter: mic, transcription: micTranscript },
+    { source: "system", meter: system, transcription: systemTranscript },
   ];
+}
+
+function source(m: Meter, t: Transcript = transcript): SourceStatus {
+  return { meter: m, transcription: t };
 }
 
 function deferred<T>() {
@@ -51,7 +82,7 @@ test("long polling keeps one request in flight and ignores replies after cleanup
     const initial = deferred<unknown>();
     const waiting = deferred<unknown>();
     vi.mocked(invoke).mockReturnValueOnce(initial.promise).mockReturnValueOnce(waiting.promise);
-    const readings: (Meters | null)[] = [];
+    const readings: (Sources | null)[] = [];
     const stop = watchAudio((next) => readings.push(next));
     initial.resolve(events(meter, meter));
     await vi.advanceTimersByTimeAsync(0);
@@ -61,7 +92,7 @@ test("long polling keeps one request in flight and ignores replies after cleanup
     stop();
     waiting.resolve(events({ ...meter, sequence: 5 }, meter));
     await vi.advanceTimersByTimeAsync(1000);
-    expect(readings).toEqual([[meter, meter]]);
+    expect(readings).toEqual([[source(meter), source(meter)]]);
     expect(invoke).toHaveBeenCalledTimes(2);
   } finally {
     vi.useRealTimers();
@@ -78,16 +109,26 @@ test("a late change snapshot cannot overwrite a newer watcher reading", async ()
     const initial = deferred<unknown>();
     const waiting = deferred<unknown>();
     vi.mocked(invoke).mockReturnValueOnce(initial.promise).mockReturnValueOnce(waiting.promise);
-    let view: Meters | undefined;
+    let view: Sources | undefined;
     const stop = watchAudio((next) => {
-      if (next) view = latestMeters(view, next);
+      if (next) view = latestSources(view, next);
     });
-    initial.resolve(events({ ...meter, session: 2, sequence: 1 }, meter));
+    initial.resolve(
+      events(
+        { ...meter, session: 2, sequence: 1 },
+        { ...meter, session: 2 },
+        { ...transcript, session: 2 },
+        { ...transcript, session: 2 },
+      ),
+    );
     await vi.advanceTimersByTimeAsync(0);
-    changed.resolve(events({ ...meter, session: 1 }, meter));
+    changed.resolve(events({ ...meter, session: 1 }, { ...meter, session: 1 }));
     if (!view) throw new Error("Missing watcher reading");
-    view = latestMeters(view, await pendingChange);
-    expect(view[0].session).toBe(2);
+    view = latestSources(
+      view,
+      await pendingChange,
+    );
+    expect(view[0].meter.session).toBe(2);
     stop();
     waiting.resolve(events(meter, meter));
     await vi.advanceTimersByTimeAsync(1000);
@@ -99,15 +140,36 @@ test("a late change snapshot cannot overwrite a newer watcher reading", async ()
 test("late updates cannot revive stopped sources or overwrite a newer session", () => {
   const stopped: Meter = { ...meter, sequence: 5, phase: "idle", peak: 0 };
   const restarted: Meter = { ...meter, session: 2, sequence: 0, phase: "starting" };
-  const current = latestMeters([stopped, meter], [meter, restarted]);
-  expect(current).toEqual([stopped, restarted]);
-  expect(latestMeters(current, [meter, stopped])).toBe(current);
+  const restartedTranscript = { ...transcript, session: 2, sequence: 0, phase: "connecting" as const };
+  const current = latestSources(
+    [source(stopped), source(meter)],
+    [source(meter), source(restarted, restartedTranscript)],
+  );
+  expect(current).toEqual([source(stopped), source(restarted, restartedTranscript)]);
+  expect(latestSources(current, [source(meter), source(meter)])).toBe(current);
 });
 
-test("waits for changes and rejects misrouted events", async () => {
+test("transcript updates win inside the same meter sequence and stale transcripts lose", () => {
+  const listening: Transcript = { ...transcript, sequence: 3, phase: "listening" };
+  const partial: Transcript = { ...transcript, sequence: 4, partial: "hello" };
+  const current = latestSources(
+    [source(meter, listening), source(meter)],
+    [source(meter, partial), source(meter)],
+  );
+  expect(current[0].transcription).toEqual(partial);
+  expect(current[0].meter).toBe(meter);
+  const stale = latestSources(current, [source(meter, listening), source(meter)]);
+  expect(stale).toBe(current);
+});
+
+test("waits for changes and rejects misrouted or mismatched events", async () => {
   vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter).reverse());
   await expect(audioStatus(true)).rejects.toThrow("Invalid audio status");
   expect(invoke).toHaveBeenLastCalledWith("audio_status", { wait: true });
+  vi.mocked(invoke).mockResolvedValueOnce(
+    events(meter, meter, transcript, { ...transcript, session: 2 }),
+  );
+  await expect(audioStatus()).rejects.toThrow("Invalid audio status");
 });
 
 test("system capture explicitly targets an output and can stop after unplugging", async () => {
@@ -143,6 +205,15 @@ test("mic start requires the selected input, while stop does not", async () => {
     active: true,
     input: id,
   });
+  await setCapture("mic", true, id, true);
+  expect(invoke).toHaveBeenLastCalledWith("set_capture", {
+    source: "mic",
+    active: true,
+    input: id,
+    transcribe: true,
+  });
+  await setCapture("mic", false, id, true);
+  expect(invoke).toHaveBeenLastCalledWith("set_capture", { source: "mic", active: false });
 });
 
 test("distinguishes missing devices from invalid permission or device data", async () => {
@@ -156,14 +227,14 @@ test("distinguishes missing devices from invalid permission or device data", asy
 });
 
 test("keeps source readings independent and stops only the requested source", async () => {
-  const pair = [meter, { ...meter, phase: "idle", peak: 0 }];
+  const pair: [Meter, Meter] = [meter, { ...meter, phase: "idle", peak: 0 }];
   vi.mocked(invoke).mockResolvedValueOnce(events(pair[0], pair[1]));
-  expect(await audioStatus()).toEqual(pair);
+  expect(await audioStatus()).toEqual([source(pair[0]), source(pair[1])]);
   await setCapture("mic", false);
   expect(invoke).toHaveBeenLastCalledWith("set_capture", { source: "mic", active: false });
 });
 
-test("rejects invalid meter and state data", async () => {
+test("validates transcript payloads and rejects invalid meter or state data", async () => {
   for (const invalid of [
     { peak: 2 },
     { dropped: -1 },
@@ -175,4 +246,108 @@ test("rejects invalid meter and state data", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(events(meter, { ...meter, ...invalid }));
     await expect(audioStatus()).rejects.toThrow("Invalid audio status");
   }
+  for (const invalid of [
+    { phase: "unknown" },
+    { partial: 5 },
+    { error: 5 },
+    { latency_ms: -1 },
+    { sequence: -1 },
+    { finals: [{ id: 1, text: 4, start_ms: 0, duration_ms: 0 }] },
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      events(meter, meter, { ...transcript, ...invalid }, transcript),
+    );
+    await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+  }
+});
+test("one-shot consent prechecks both sources and starting one preserves the other", () => {
+  const state = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  expect(setConsent(state, "mic", true)).toBe(state);
+  const started = consumeConsent(state, "mic", true);
+  expect(started.intended).toBe(true);
+  expect(started.next).toEqual({ mic: false, system: true });
+  expect(displayedConsent(false, started.next, "mic", undefined)).toBe(false);
+  expect(displayedConsent(false, started.next, "system", undefined)).toBe(true);
+  const second = consumeConsent(started.next, "system", true);
+  expect(second.intended).toBe(true);
+  expect(second.next).toEqual({ mic: false, system: false });
+});
+
+test("immediate failed start clears only that source consent and returns controlError", async () => {
+  const both = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  const started = consumeConsent(both, "mic", true);
+  const idle: Meter = { ...meter, phase: "idle", sequence: 5, peak: 0 };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke)
+    .mockRejectedValueOnce("Set DEEPGRAM_API_KEY in the environment before enabling transcription.")
+    .mockResolvedValueOnce(events(idle, idle));
+  const outcome = await applyCaptureChange("mic", true, "0123456789abcdef", started.intended);
+  expect(outcome).toEqual({
+    sources: [source(idle), source(idle)],
+    error: "Set DEEPGRAM_API_KEY in the environment before enabling transcription.",
+    unavailable: false,
+  });
+  expect(displayedConsent(false, started.next, "mic", undefined)).toBe(false);
+  expect(displayedConsent(false, started.next, "system", undefined)).toBe(true);
+  expect(invoke).toHaveBeenNthCalledWith(1, "set_capture", {
+    source: "mic",
+    active: true,
+    input: "0123456789abcdef",
+    transcribe: true,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(2, "audio_status", { wait: false });
+});
+
+test("manual refresh or device change clears only the affected source consent", () => {
+  const both = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  expect(clearConsent(both, "system")).toEqual({ mic: true, system: false });
+  expect(clearConsent(both, "mic")).toEqual({ mic: false, system: true });
+  expect(clearConsent(initialConsent, "mic")).toBe(initialConsent);
+});
+
+test("active checkbox reflects native remote phases after reload and ignores stale intent", () => {
+  const reloaded = initialConsent;
+  for (const phase of ["connecting", "listening", "reconnecting"] as const) {
+    const t = { ...transcript, phase };
+    expect(isRemoteTranscription(t)).toBe(true);
+    expect(displayedConsent(true, reloaded, "mic", t)).toBe(true);
+  }
+  for (const phase of ["off", "failed"] as const) {
+    const t = { ...transcript, phase };
+    expect(isRemoteTranscription(t)).toBe(false);
+    expect(displayedConsent(true, setConsent(initialConsent, "mic", true), "mic", t)).toBe(false);
+  }
+  expect(
+    displayedConsent(false, setConsent(initialConsent, "mic", true), "mic", {
+      ...transcript,
+      phase: "listening",
+    }),
+  ).toBe(true);
+});
+
+test("capture change errors use safe controlError text and report unavailable status", async () => {
+  expect(controlErrorMessage("Set DEEPGRAM_API_KEY")).toBe("Set DEEPGRAM_API_KEY");
+  expect(controlErrorMessage(new Error("raw"))).toBe("Could not update audio capture controls.");
+  expect(controlErrorMessage("")).toBe("Could not update audio capture controls.");
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke)
+    .mockRejectedValueOnce(new Error("ipc failure"))
+    .mockRejectedValueOnce(new Error("status failure"));
+  expect(await applyCaptureChange("mic", false, undefined, false)).toEqual({
+    error: "Could not update audio capture controls.",
+    unavailable: true,
+  });
+  const idle: Meter = { ...meter, phase: "idle", peak: 0 };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValueOnce(undefined).mockResolvedValueOnce(events(idle, idle));
+  expect(await applyCaptureChange("system", true, "abcdef0123456789", false)).toEqual({
+    sources: [source(idle), source(idle)],
+    error: undefined,
+    unavailable: false,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(1, "set_capture", {
+    source: "system",
+    active: true,
+    output: "abcdef0123456789",
+  });
 });

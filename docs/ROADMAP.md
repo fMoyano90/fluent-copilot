@@ -1,6 +1,6 @@
 # Roadmap — one active task at a time
 
-FC-000 accepted. FC-001 covers public source setup. FC-POC-001, [FC-010 microphone capture](STATUS.md#fc-010--microphone-capture) and [FC-011 system audio capture](STATUS.md#fc-011--system-audio-capture) passed on the maintainer's Intel Mac. [FC-020](STATUS.md#fc-020--realtime-engine-and-ipc) awaits review and manual validation.
+FC-000 accepted. FC-001 covers public source setup. FC-POC-001, [FC-010 microphone capture](STATUS.md#fc-010--microphone-capture) and [FC-011 system audio capture](STATUS.md#fc-011--system-audio-capture) passed on the maintainer's Intel Mac. [FC-020](STATUS.md#fc-020--realtime-engine-and-ipc) passed manual/adversarial checks and PR #1 is merged. [FC-021](STATUS.md#fc-021--live-stt) is implemented and awaits maintainer review and manual validation with a real Deepgram key.
 
 | ID | Scope | Gate / evidence |
 |---|---|---|
@@ -10,7 +10,7 @@ FC-000 accepted. FC-001 covers public source setup. FC-POC-001, [FC-010 micropho
 | FC-010 | Production microphone capture | Visible control, device status, bounded PCM pipeline, lifecycle tests and manual speech |
 | FC-011 | Production system audio | Explicit supported source, native permissions, headphone test, dual-source lifecycle, no video retention |
 | FC-020 | Realtime engine and IPC | Bounded queues, typed events, cancellation, synthetic PCM fixture, frontend state and no raw audio IPC |
-| FC-021 | Live STT | Authorized audio live smoke, partial/final segments, no duplicate finals, failure/reconnect tests and latency baseline |
+| FC-021 | Live STT | Implemented; awaiting review and manual evidence: authorized audio live smoke, partial/final segments, no duplicate finals, failure/reconnect tests and latency baseline |
 | FC-030 | Live English-Spanish translation | 20 exploratory examples, technical terms, nonblocking transcription, latency |
 | FC-040 | Manual response suggestions + Spanish idea to English | 10 examples, concise truthful answers, stale cancellation; first MVP |
 | FC-041 | Optional auto suggestions | No duplicate suggestions, opt-in, manual fallback and measured latency |

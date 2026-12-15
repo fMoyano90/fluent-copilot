@@ -8,13 +8,17 @@ Fluent Copilot is an open-source desktop project for professionals who want to c
 
 Our goal is to help people express their own ideas in the moment and practice afterward, so they need less assistance over time.
 
-> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) on one Intel Mac. The prototype requires macOS 14.6+. No transcription, translation, AI assistance or installer is available.
+> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) on one Intel Mac. The prototype requires macOS 14.6+. Live English transcription via Deepgram is implemented behind explicit per-source opt-in and awaits manual validation; translation, AI assistance and an installer are not available yet.
 
 ## What works today
 
 Choose a microphone under **Input device** and press **Start microphone** to request access and measure your voice. Stop before changing devices. Use **Refresh inputs** after reconnecting a microphone or changing permissions. [Microphone capture and recovery were verified on one Intel Mac](docs/STATUS.md#fc-010--microphone-capture).
 
 Under **Output device**, select the device playing your authorized audio and press **Start system audio**. Use headphones. The tap covers all apps on that output, not a single app. Duplex devices are unsupported. To switch, stop, **Refresh outputs**, select and restart. [Output selection and recovery were verified on one Intel Mac](docs/STATUS.md#fc-011--system-audio-capture). Raw audio never crosses IPC.
+
+Live English transcription is opt-in per source. Check **Transcribe microphone/system audio with Deepgram (English)** before pressing Start. The UI then discloses that this source's audio is streamed off-device to `wss://api.deepgram.com/v1/listen` under your Deepgram account terms (model-improvement opt-out requested with `mip_opt_out=true`). Leave the box unchecked for local meter-only capture; audio is never sent for a source without that opt-in. Opt-in is a per-source one-shot intent: it is consumed by that source's start attempt (cleared immediately even on immediate failure), prechecking both sources preserves the other's intent, and while active the checkbox reflects native remote transcription state; manual refresh or device change clears only that source. While remote transcription is connecting, listening or reconnecting, the source status shows that explicitly. Changing the opt-in requires stopping the source first. Leaving the box unchecked never constructs a provider session, converts PCM for upload or opens a network connection.
+
+Partial and finalized segments appear per source with a **Transcript lag (interim)** metric, while Stop and the meter stay above the bounded, scrollable transcript; no audio or transcript is recorded or saved. Stop cancels transcription directly and promptly, with no new audio sent after stop. Audio captured before the first connection opens (DNS/TLS/handshake) or during a reconnect is discarded and counted as dropped frames rather than replayed; reconnects are bounded and may leave a transcript gap. [Live STT status](docs/STATUS.md#fc-021--live-stt).
 
 ## Roadmap
 
@@ -27,9 +31,9 @@ See the [milestone gates](docs/ROADMAP.md) for the evidence required at each ste
 
 ## Desktop architecture and privacy
 
-Rust and Tauri 2 host a React 19 interface built with strict TypeScript and Vite. Assets are bundled locally. There is no HTTP server, account, telemetry or provider connection. [Architecture](docs/ARCHITECTURE.md) describes the planned native audio pipeline and where Tokio may be needed.
+Rust and Tauri 2 host a React 19 interface built with strict TypeScript and Vite. Assets are bundled locally. There is no HTTP server, account or telemetry. The only outbound connection is an opt-in WebSocket to Deepgram while at least one opted-in source is active. [Architecture](docs/ARCHITECTURE.md) describes the native audio pipeline and transcription session.
 
-Future capture must be visible, consensual and user-controlled, with no recording or transcript storage by default. We plan provider-independent adapters and **Bring Your Own Key (BYOK)**: you choose a provider and pay its usage charges directly. Cloud processing may send data off-device and must be disclosed before use. No key is needed today.
+Capture is visible, consensual and user-controlled, with no recording or transcript storage. **Bring Your Own Key (BYOK):** live transcription currently uses Deepgram, read only from the `DEEPGRAM_API_KEY` environment variable by the Rust process; it is never sent to the frontend, logged or stored by the app. You pay Deepgram directly for usage and its processing/retention terms apply. Without opt-in, no key is needed and no provider connection is made. Raw audio never crosses IPC.
 
 ## Local setup (Intel Mac)
 
@@ -44,6 +48,13 @@ export RUSTUP_HOME="$PWD/.rustup-local"
 rustup toolchain install 1.97.1 --profile minimal --component rustfmt,clippy --no-self-update
 pnpm install --frozen-lockfile
 pnpm check
+```
+
+For live transcription, build first without the key (`pnpm check` or `pnpm build`), then pass your own key only to the already-built executable through a hidden zsh prompt. Avoid literal `export` commands (shell history), passing the key to build commands (including `pnpm dev`, which runs a frontend build), or storing it in frontend config:
+
+```zsh
+read -s "DEEPGRAM_API_KEY?Deepgram API key (hidden): "; echo
+DEEPGRAM_API_KEY="$DEEPGRAM_API_KEY" ./src-tauri/target/debug/fluent-copilot
 ```
 
 `pnpm check` stops at the first failure. Its individual steps, in order:
@@ -72,7 +83,7 @@ pnpm dev
 
 This builds static assets and runs `tauri dev --no-dev-server`. Restart after frontend edits. Expect one **Fluent Copilot** window showing **Ready to start. Version 0.1.0** after the native response. A version verification error or a persistent checking message fails the check. Quit with Command-Q and confirm the terminal returns without errors (`echo $?` should print `0`).
 
-Vitest mocks IPC; only the manual run checks the live WebView connection and shutdown.
+Vitest mocks IPC and provider messages. Only a manual run with your own authorized audio and Deepgram key checks live WebView, WebSocket, capture and teardown. For transcription, build without the key and launch the built executable with the hidden zsh prompt above instead of `pnpm dev`; follow the [FC-021 manual checks](docs/STATUS.md#fc-021--live-stt) and never use confidential audio or paste keys into logs or reports.
 
 ## Contribute
 

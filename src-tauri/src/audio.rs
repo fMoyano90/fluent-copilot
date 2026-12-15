@@ -1,6 +1,9 @@
 pub mod microphone;
 pub mod system;
 
+use crate::transcription::{
+    self, Cancel, Session as TranscriptionSession, TranscribePhase, Transcript,
+};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
@@ -112,12 +115,23 @@ impl Meter {
 #[derive(Default)]
 struct Slot {
     meter: Arc<Mutex<Meter>>,
+    transcript: Arc<Mutex<Transcript>>,
+    cancel: Cancel,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Slot {
     fn stop(&self) {
-        self.meter.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        self.cancel.cancel();
+        let session = {
+            let mut status = self.meter.lock().unwrap_or_else(|e| e.into_inner());
+            status.stop();
+            status.session
+        };
+        self.transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop(session);
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }
@@ -127,18 +141,20 @@ impl Slot {
         &mut self,
         source: Source,
         selected: &str,
+        transcribe: bool,
         notifier: Notifier,
-        run: impl FnOnce(&Mutex<Meter>, &Notifier) -> Result<(), &'static str> + Send + 'static,
+        run: impl FnOnce(
+            &Mutex<Meter>,
+            Arc<Mutex<Transcript>>,
+            Cancel,
+            &Notifier,
+        ) -> Result<(), &'static str>
+        + Send
+        + 'static,
     ) -> Result<(), &'static str> {
         let mut status = self.meter.lock().map_err(|_| "Meter unavailable")?;
-        if !matches!(status.phase, Phase::Idle | Phase::Failed) {
+        if self.worker.is_some() || !matches!(status.phase, Phase::Idle | Phase::Failed) {
             return Err("Capture is already active or stopping.");
-        }
-        if let Some(worker) = self.worker.take() {
-            // A finished worker may still be signalling; join it before reusing the slot.
-            drop(status);
-            let _ = worker.join();
-            status = self.meter.lock().map_err(|_| "Meter unavailable")?;
         }
         if !status.start() {
             return Err("Capture is already active or stopping.");
@@ -147,17 +163,49 @@ impl Slot {
             Source::Mic => status.input = Some(selected.into()),
             Source::System => status.output = Some(selected.into()),
         }
+        let cancel = Cancel::default();
+        self.cancel = cancel.clone();
+        {
+            let mut state = self
+                .transcript
+                .lock()
+                .map_err(|_| "Transcript unavailable")?;
+            state.start_session(status.session);
+            if transcribe {
+                // Enabled state exists synchronously before worker creation.
+                state.begin(status.session);
+            }
+        }
+        let session = status.session;
         let meter = Arc::clone(&self.meter);
+        let transcript = Arc::clone(&self.transcript);
         let worker_notifier = notifier.clone();
+        let worker_cancel = cancel.clone();
         let worker = thread::Builder::new().spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&meter, &worker_notifier)
+                run(
+                    &meter,
+                    Arc::clone(&transcript),
+                    worker_cancel,
+                    &worker_notifier,
+                )
             }))
             .unwrap_or(Err("Audio worker stopped unexpectedly. Restart capture."));
-            meter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish(result);
+            {
+                let mut status = meter.lock().unwrap_or_else(|e| e.into_inner());
+                status.finish(result);
+            }
+            {
+                let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    state.phase,
+                    TranscribePhase::Connecting
+                        | TranscribePhase::Listening
+                        | TranscribePhase::Reconnecting
+                ) {
+                    state.fail(session, "Transcription stopped unexpectedly.");
+                }
+            }
             worker_notifier.signal();
         });
         match worker {
@@ -167,7 +215,14 @@ impl Slot {
                 notifier.signal();
             }
             Err(_) => {
+                cancel.cancel();
                 status.finish(Err("Could not start audio worker."));
+                if transcribe {
+                    self.transcript
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .fail(session, "Could not start audio worker.");
+                }
                 drop(status);
                 notifier.signal();
             }
@@ -183,10 +238,10 @@ struct Changes {
 }
 
 #[derive(Clone, Default)]
-struct Notifier(Arc<(Mutex<Changes>, Condvar)>);
+pub(crate) struct Notifier(Arc<(Mutex<Changes>, Condvar)>);
 
 impl Notifier {
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         self.update(false);
     }
 
@@ -233,6 +288,7 @@ pub struct Capture {
 pub struct AudioEvent {
     source: Source,
     meter: Meter,
+    transcription: Transcript,
 }
 
 fn selection<'a>(
@@ -252,16 +308,21 @@ fn selection<'a>(
 
 impl Capture {
     pub fn shutdown(&self) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.closing = true;
-        self.notifier.close();
-        for slot in &sessions.slots {
-            slot.stop();
-        }
-        for slot in &mut sessions.slots {
-            if let Some(worker) = slot.worker.take() {
-                let _ = worker.join();
+        let workers: Vec<_> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.closing = true;
+            self.notifier.close();
+            let mut workers = Vec::new();
+            for slot in &mut sessions.slots {
+                slot.stop();
+                if let Some(worker) = slot.worker.take() {
+                    workers.push(worker);
+                }
             }
+            workers
+        };
+        for worker in workers {
+            let _ = worker.join();
         }
     }
 }
@@ -273,25 +334,57 @@ pub fn set_capture(
     active: bool,
     input: Option<String>,
     output: Option<String>,
+    transcribe: Option<bool>,
 ) -> Result<(), &'static str> {
-    let mut sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
-    if sessions.closing {
-        return Err("Window closing");
-    }
-    let slot = &mut sessions.slots[source as usize];
     if !active {
-        slot.stop();
+        let sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
+        if sessions.closing {
+            return Err("Window closing");
+        }
+        sessions.slots[source as usize].stop();
+        drop(sessions);
         state.notifier.signal();
         return Ok(());
     }
+    let transcribe = transcribe.unwrap_or(false);
+    if transcribe {
+        transcription::check_ready()?;
+    }
     let selected = selection(source, input.as_deref(), output.as_deref())?;
-    let key = selected.to_owned();
-    slot.start(
-        source,
-        selected,
-        state.notifier.clone(),
-        move |meter, notifier| measure(source, &key, meter, notifier),
-    )
+    loop {
+        let old_worker = {
+            let mut sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
+            if sessions.closing {
+                return Err("Window closing");
+            }
+            let slot = &mut sessions.slots[source as usize];
+            let finished = matches!(
+                slot.meter.lock().map_err(|_| "Meter unavailable")?.phase,
+                Phase::Idle | Phase::Failed
+            );
+            if finished && slot.worker.is_some() {
+                slot.worker.take()
+            } else {
+                let key = selected.to_owned();
+                slot.start(
+                    source,
+                    selected,
+                    transcribe,
+                    state.notifier.clone(),
+                    move |meter, transcript, cancel, notifier| {
+                        measure(
+                            source, &key, transcribe, meter, transcript, cancel, notifier,
+                        )
+                    },
+                )?;
+                return Ok(());
+            }
+        };
+        if let Some(worker) = old_worker {
+            // Join a finished worker outside all capture/audio mutexes.
+            let _ = worker.join();
+        }
+    }
 }
 
 #[tauri::command]
@@ -314,15 +407,22 @@ pub async fn audio_status(
 
 impl Sessions {
     fn snapshot(&self) -> Result<[AudioEvent; 2], &'static str> {
-        let read = |source: Source| {
-            self.slots[source as usize]
+        let read = |source: Source| -> Result<AudioEvent, &'static str> {
+            let meter = self.slots[source as usize]
                 .meter
                 .lock()
-                .map(|m| AudioEvent {
-                    source,
-                    meter: m.clone(),
-                })
-                .map_err(|_| "Meter unavailable")
+                .map(|m| m.clone())
+                .map_err(|_| "Meter unavailable")?;
+            let transcription = self.slots[source as usize]
+                .transcript
+                .lock()
+                .map(|t| t.clone())
+                .map_err(|_| "Transcript unavailable")?;
+            Ok(AudioEvent {
+                source,
+                meter,
+                transcription,
+            })
         };
         Ok([read(Source::Mic)?, read(Source::System)?])
     }
@@ -372,10 +472,15 @@ fn stalled(
 fn measure(
     source: Source,
     selected: &str,
+    transcribe: bool,
     meter: &Mutex<Meter>,
+    transcript: Arc<Mutex<Transcript>>,
+    cancel: Cancel,
     notifier: &Notifier,
 ) -> Result<(), &'static str> {
-    if meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping {
+    if cancel.is_cancelled()
+        || meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping
+    {
         return Ok(());
     }
     let host = cpal::default_host();
@@ -435,15 +540,37 @@ fn measure(
             Some(Duration::from_secs(2)),
         )
         .map_err(stream_error)?;
-    if meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping {
+    if cancel.is_cancelled()
+        || meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping
+    {
         return Ok(());
     }
     stream.play().map_err(stream_error)?;
+    if cancel.is_cancelled()
+        || meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping
+    {
+        return Ok(());
+    }
+    let session = meter.lock().map_err(|_| "Meter unavailable")?.session;
+    let transcription = if transcribe {
+        TranscriptionSession::start(
+            session,
+            rate,
+            Arc::clone(&transcript),
+            notifier.clone(),
+            cancel.clone(),
+        )
+    } else {
+        None
+    };
     let started = Instant::now();
     let mut last_data = started;
     let mut last_access_check = last_data;
     loop {
         thread::park_timeout(Duration::from_millis(100));
+        if cancel.is_cancelled() {
+            break;
+        }
         if last_access_check.elapsed() >= Duration::from_secs(1) {
             match source {
                 Source::Mic => microphone::verify_access()?,
@@ -451,7 +578,11 @@ fn measure(
             }
             last_access_check = Instant::now();
         }
-        let (count, level) = drain(&mut rx)?;
+        let (count, level) = drain_with(&mut rx, |samples| {
+            if let Some(session) = &transcription {
+                session.push_samples(samples, width);
+            }
+        })?;
         let mut status = meter.lock().map_err(|_| "Meter unavailable")?;
         if status.phase == Phase::Stopping {
             break;
@@ -480,13 +611,23 @@ fn measure(
     Ok(())
 }
 
-fn drain(rx: &mut rtrb::Consumer<f32>) -> Result<(usize, f32), &'static str> {
+fn drain_with(
+    rx: &mut rtrb::Consumer<f32>,
+    mut on_samples: impl FnMut(&[f32]),
+) -> Result<(usize, f32), &'static str> {
     let count = rx.slots();
     let chunk = rx.read_chunk(count).map_err(|_| "Audio queue error.")?;
     let (left, right) = chunk.as_slices();
     let level = peak(left).max(peak(right));
+    on_samples(left);
+    on_samples(right);
     chunk.commit_all();
     Ok((count, level))
+}
+
+#[cfg(test)]
+fn drain(rx: &mut rtrb::Consumer<f32>) -> Result<(usize, f32), &'static str> {
+    drain_with(rx, |_| {})
 }
 
 #[cfg(test)]
@@ -510,6 +651,18 @@ mod tests {
     }
 
     #[test]
+    fn drain_forwards_the_same_pcm_when_transcription_is_opted_in() {
+        let (mut tx, mut rx) = RingBuffer::new(4);
+        let dropped = AtomicU64::new(0);
+        enqueue(&mut tx, &[0.25, -0.5], 1, &dropped);
+        let mut seen = Vec::new();
+        let result = drain_with(&mut rx, |samples| seen.extend_from_slice(samples));
+        assert_eq!(result, Ok((2, 0.5)));
+        assert_eq!(seen, vec![0.25, -0.5]);
+        assert_eq!(drain_with(&mut rx, |_| {}), Ok((0, 0.0)));
+    }
+
+    #[test]
     fn system_start_requires_exactly_one_output_and_no_microphone() {
         let key = Some("0123456789abcdef");
         assert_eq!(selection(Source::System, None, key), Ok("0123456789abcdef"));
@@ -527,13 +680,23 @@ mod tests {
         let (release, gate) = std::sync::mpsc::sync_channel(1);
         let mut sessions = capture.sessions.lock().unwrap();
         let slot = &mut sessions.slots[0];
-        slot.start(Source::Mic, "mic", capture.notifier.clone(), move |_, _| {
-            let _ = gate.recv();
-            Err("lost")
-        })
+        slot.start(
+            Source::Mic,
+            "mic",
+            false,
+            capture.notifier.clone(),
+            move |_, _, _, _| {
+                let _ = gate.recv();
+                Err("lost")
+            },
+        )
         .unwrap();
         assert!(capture.notifier.version() > seen);
         assert_eq!(slot.meter.lock().unwrap().phase, Phase::Starting);
+        let state = slot.transcript.lock().unwrap();
+        assert_eq!(state.session, 1);
+        assert_eq!(state.phase, TranscribePhase::Off);
+        drop(state);
         release.send(()).unwrap();
         slot.worker.take().unwrap().join().unwrap();
         assert_eq!(slot.meter.lock().unwrap().phase, Phase::Failed);
@@ -579,10 +742,16 @@ mod tests {
             let mut sessions = capture.sessions.lock().unwrap();
             for (slot, source) in sessions.slots.iter_mut().zip([Source::Mic, Source::System]) {
                 let barrier = Arc::clone(&barrier);
-                slot.start(source, "test", notifier.clone(), move |_, _| {
-                    barrier.wait();
-                    Err("lost")
-                })
+                slot.start(
+                    source,
+                    "test",
+                    false,
+                    notifier.clone(),
+                    move |_, _, _, _| {
+                        barrier.wait();
+                        Err("lost")
+                    },
+                )
                 .unwrap();
             }
         }
@@ -605,6 +774,8 @@ mod tests {
             assert_eq!(event.meter.session, 1);
             assert_eq!(event.meter.phase, Phase::Failed);
             assert_eq!(event.meter.error, Some("lost"));
+            assert_eq!(event.transcription.session, 1);
+            assert_eq!(event.transcription.phase, TranscribePhase::Off);
         }
     }
 
@@ -614,31 +785,43 @@ mod tests {
         let mut system = Slot::default();
         let notifier = Notifier::default();
         let (ready, signal) = std::sync::mpsc::sync_channel(1);
-        mic.start(Source::Mic, "mic", notifier.clone(), move |meter, _| {
-            meter.lock().unwrap().observe(0.4, false);
-            ready.send(()).unwrap();
-            while meter.lock().unwrap().phase != Phase::Stopping {
-                thread::park_timeout(Duration::from_millis(100));
-            }
-            Ok(())
-        })
+        mic.start(
+            Source::Mic,
+            "mic",
+            false,
+            notifier.clone(),
+            move |meter, _, _, _| {
+                meter.lock().unwrap().observe(0.4, false);
+                ready.send(()).unwrap();
+                while meter.lock().unwrap().phase != Phase::Stopping {
+                    thread::park_timeout(Duration::from_millis(100));
+                }
+                Ok(())
+            },
+        )
         .unwrap();
         signal.recv_timeout(Duration::from_secs(2)).unwrap();
         system
-            .start(Source::System, "one", notifier.clone(), |_, _| {
-                Err(system::DENIED)
-            })
+            .start(
+                Source::System,
+                "one",
+                false,
+                notifier.clone(),
+                |_, _, _, _| Err(system::DENIED),
+            )
             .unwrap();
         system.worker.take().unwrap().join().unwrap();
         assert_eq!(system.meter.lock().unwrap().phase, Phase::Failed);
         system
-            .start(Source::System, "two", notifier, |_, _| Ok(()))
+            .start(Source::System, "two", false, notifier, |_, _, _, _| Ok(()))
             .unwrap();
         system.worker.take().unwrap().join().unwrap();
         let output = system.meter.lock().unwrap();
         assert_eq!(output.output.as_deref(), Some("two"));
         assert_eq!(output.session, 2);
         assert!(output.input.is_none() && output.error.is_none());
+        drop(output);
+        assert_eq!(system.transcript.lock().unwrap().session, 2);
         assert_eq!(mic.meter.lock().unwrap().phase, Phase::Running);
         mic.stop();
         mic.worker.take().unwrap().join().unwrap();
@@ -671,19 +854,31 @@ mod tests {
             let mut sessions = capture.sessions.lock().unwrap();
             for (slot, source) in sessions.slots.iter_mut().zip([Source::Mic, Source::System]) {
                 let ready = ready.clone();
-                slot.start(source, "test", capture.notifier.clone(), move |meter, _| {
-                    meter.lock().unwrap().observe(0.25, false);
-                    ready.send(()).unwrap();
-                    thread::park_timeout(Duration::from_secs(2));
-                    if meter.lock().unwrap().phase != Phase::Stopping {
-                        return Err("Missing cancellation");
-                    }
-                    Ok(())
-                })
+                slot.start(
+                    source,
+                    "test",
+                    false,
+                    capture.notifier.clone(),
+                    move |meter, _, _, _| {
+                        meter.lock().unwrap().observe(0.25, false);
+                        ready.send(()).unwrap();
+                        thread::park_timeout(Duration::from_secs(2));
+                        if meter.lock().unwrap().phase != Phase::Stopping {
+                            return Err("Missing cancellation");
+                        }
+                        Ok(())
+                    },
+                )
                 .unwrap();
                 assert!(
-                    slot.start(source, "test", capture.notifier.clone(), |_, _| Ok(()))
-                        .is_err()
+                    slot.start(
+                        source,
+                        "test",
+                        false,
+                        capture.notifier.clone(),
+                        |_, _, _, _| Ok(())
+                    )
+                    .is_err()
                 );
             }
         }
@@ -784,5 +979,93 @@ mod tests {
         assert_eq!(rx.slots(), 2);
         assert_eq!(rx.pop(), Ok(0.2));
         assert_eq!(rx.pop(), Ok(0.3));
+    }
+
+    #[test]
+    fn stop_cancels_shared_token_directly_before_late_startup_completes() {
+        let mut slot = Slot::default();
+        let notifier = Notifier::default();
+        let (ready, signals) = std::sync::mpsc::sync_channel(1);
+        let (release, gate) = std::sync::mpsc::sync_channel(1);
+        slot.start(
+            Source::Mic,
+            "mic",
+            true,
+            notifier,
+            move |_, _, cancel, _| {
+                ready.send(()).unwrap();
+                let _ = gate.recv();
+                if !cancel.is_cancelled() {
+                    return Err("Stop did not cancel the pending transcription startup.");
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            slot.transcript.lock().unwrap().phase,
+            TranscribePhase::Connecting
+        );
+        signals.recv_timeout(Duration::from_secs(1)).unwrap();
+        let before = Instant::now();
+        slot.stop();
+        assert!(before.elapsed() < Duration::from_millis(100));
+        {
+            let state = slot.transcript.lock().unwrap();
+            assert_eq!(state.phase, TranscribePhase::Off);
+            assert_eq!(slot.meter.lock().unwrap().phase, Phase::Stopping);
+        }
+        release.send(()).unwrap();
+        slot.worker.take().unwrap().join().unwrap();
+        assert_eq!(slot.meter.lock().unwrap().phase, Phase::Idle);
+        assert_eq!(slot.transcript.lock().unwrap().phase, TranscribePhase::Off);
+    }
+
+    #[test]
+    fn meter_only_start_never_enables_transcription() {
+        let mut slot = Slot::default();
+        let notifier = Notifier::default();
+        let (inspect, seen) = std::sync::mpsc::sync_channel(1);
+        slot.start(
+            Source::System,
+            "output",
+            false,
+            notifier,
+            move |_, transcript, cancel, _| {
+                let state = transcript.lock().unwrap();
+                inspect
+                    .send((
+                        state.phase,
+                        state.finals.len(),
+                        state.partial.is_some(),
+                        cancel.is_cancelled(),
+                    ))
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (TranscribePhase::Off, 0, false, false)
+        );
+        slot.worker.take().unwrap().join().unwrap();
+        assert_eq!(slot.transcript.lock().unwrap().phase, TranscribePhase::Off);
+    }
+
+    #[test]
+    fn enabled_worker_start_failure_is_visible_in_transcript() {
+        let mut slot = Slot::default();
+        let notifier = Notifier::default();
+        slot.start(Source::Mic, "mic", true, notifier, |_, _, _, _| Err("lost"))
+            .unwrap();
+        assert_eq!(
+            slot.transcript.lock().unwrap().phase,
+            TranscribePhase::Connecting
+        );
+        slot.worker.take().unwrap().join().unwrap();
+        let state = slot.transcript.lock().unwrap();
+        assert_eq!(state.phase, TranscribePhase::Failed);
+        assert_eq!(state.error, Some("Transcription stopped unexpectedly."));
     }
 }

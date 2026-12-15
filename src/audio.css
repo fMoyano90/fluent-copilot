@@ -46,3 +46,20 @@ meter {
 [role="alert"] {
   color: #982609;
 }
+
+.remote-active {
+  border-left: 4px solid #982609;
+  padding-left: 0.5rem;
+  background: #fff4ef;
+}
+.transcript {
+  max-height: 12rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  padding-right: 0.25rem;
+}
+.transcript p,
+.transcript li {
+  overflow-wrap: anywhere;
+}

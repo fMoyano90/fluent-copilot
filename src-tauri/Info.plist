@@ -3,8 +3,8 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Capture the selected microphone while you practice speaking. No audio is saved or sent.</string>
+  <string>Capture the selected microphone while you practice speaking. Audio stays on this device unless you enable Deepgram transcription for that source; then it is sent to Deepgram. No audio is recorded or saved.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Capture audio from all apps playing on the output you select. No audio is saved or sent.</string>
+  <string>Capture audio from all apps playing on the output you select. Audio stays on this device unless you enable Deepgram transcription for that source; then it is sent to Deepgram. No audio is recorded or saved.</string>
 </dict>
 </plist>
