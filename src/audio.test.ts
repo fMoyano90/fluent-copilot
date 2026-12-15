@@ -1,10 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
 import {
+  applyCaptureChange,
   audioStatus,
+  clearConsent,
+  consumeConsent,
+  controlErrorMessage,
+  displayedConsent,
+  initialConsent,
+  isRemoteTranscription,
   latestSources,
   type Meter,
   microphoneInputs,
+  setConsent,
   type SourceStatus,
   type Sources,
   setCapture,
@@ -251,4 +259,95 @@ test("validates transcript payloads and rejects invalid meter or state data", as
     );
     await expect(audioStatus()).rejects.toThrow("Invalid audio status");
   }
+});
+test("one-shot consent prechecks both sources and starting one preserves the other", () => {
+  const state = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  expect(setConsent(state, "mic", true)).toBe(state);
+  const started = consumeConsent(state, "mic", true);
+  expect(started.intended).toBe(true);
+  expect(started.next).toEqual({ mic: false, system: true });
+  expect(displayedConsent(false, started.next, "mic", undefined)).toBe(false);
+  expect(displayedConsent(false, started.next, "system", undefined)).toBe(true);
+  const second = consumeConsent(started.next, "system", true);
+  expect(second.intended).toBe(true);
+  expect(second.next).toEqual({ mic: false, system: false });
+});
+
+test("immediate failed start clears only that source consent and returns controlError", async () => {
+  const both = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  const started = consumeConsent(both, "mic", true);
+  const idle: Meter = { ...meter, phase: "idle", sequence: 5, peak: 0 };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke)
+    .mockRejectedValueOnce("Set DEEPGRAM_API_KEY in the environment before enabling transcription.")
+    .mockResolvedValueOnce(events(idle, idle));
+  const outcome = await applyCaptureChange("mic", true, "0123456789abcdef", started.intended);
+  expect(outcome).toEqual({
+    sources: [source(idle), source(idle)],
+    error: "Set DEEPGRAM_API_KEY in the environment before enabling transcription.",
+    unavailable: false,
+  });
+  expect(displayedConsent(false, started.next, "mic", undefined)).toBe(false);
+  expect(displayedConsent(false, started.next, "system", undefined)).toBe(true);
+  expect(invoke).toHaveBeenNthCalledWith(1, "set_capture", {
+    source: "mic",
+    active: true,
+    input: "0123456789abcdef",
+    transcribe: true,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(2, "audio_status", { wait: false });
+});
+
+test("manual refresh or device change clears only the affected source consent", () => {
+  const both = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  expect(clearConsent(both, "system")).toEqual({ mic: true, system: false });
+  expect(clearConsent(both, "mic")).toEqual({ mic: false, system: true });
+  expect(clearConsent(initialConsent, "mic")).toBe(initialConsent);
+});
+
+test("active checkbox reflects native remote phases after reload and ignores stale intent", () => {
+  const reloaded = initialConsent;
+  for (const phase of ["connecting", "listening", "reconnecting"] as const) {
+    const t = { ...transcript, phase };
+    expect(isRemoteTranscription(t)).toBe(true);
+    expect(displayedConsent(true, reloaded, "mic", t)).toBe(true);
+  }
+  for (const phase of ["off", "failed"] as const) {
+    const t = { ...transcript, phase };
+    expect(isRemoteTranscription(t)).toBe(false);
+    expect(displayedConsent(true, setConsent(initialConsent, "mic", true), "mic", t)).toBe(false);
+  }
+  expect(
+    displayedConsent(false, setConsent(initialConsent, "mic", true), "mic", {
+      ...transcript,
+      phase: "listening",
+    }),
+  ).toBe(true);
+});
+
+test("capture change errors use safe controlError text and report unavailable status", async () => {
+  expect(controlErrorMessage("Set DEEPGRAM_API_KEY")).toBe("Set DEEPGRAM_API_KEY");
+  expect(controlErrorMessage(new Error("raw"))).toBe("Could not update audio capture controls.");
+  expect(controlErrorMessage("")).toBe("Could not update audio capture controls.");
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke)
+    .mockRejectedValueOnce(new Error("ipc failure"))
+    .mockRejectedValueOnce(new Error("status failure"));
+  expect(await applyCaptureChange("mic", false, undefined, false)).toEqual({
+    error: "Could not update audio capture controls.",
+    unavailable: true,
+  });
+  const idle: Meter = { ...meter, phase: "idle", peak: 0 };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValueOnce(undefined).mockResolvedValueOnce(events(idle, idle));
+  expect(await applyCaptureChange("system", true, "abcdef0123456789", false)).toEqual({
+    sources: [source(idle), source(idle)],
+    error: undefined,
+    unavailable: false,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(1, "set_capture", {
+    source: "system",
+    active: true,
+    output: "abcdef0123456789",
+  });
 });

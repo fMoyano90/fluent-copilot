@@ -1,7 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  audioStatus,
+  applyCaptureChange,
+  clearConsent,
+  type ConsentState,
+  consumeConsent,
+  displayedConsent,
+  initialConsent,
+  isRemoteTranscription,
   latestSources,
   type Meter,
   microphoneInputs,
@@ -9,7 +15,7 @@ import {
   phases,
   type Source,
   type Sources,
-  setCapture,
+  setConsent,
   systemOutputs,
   transcriptionPhases,
   watchAudio,
@@ -79,10 +85,7 @@ function useDevices(source: Source, meter?: Meter) {
 
 export function AudioTest() {
   const [status, setStatus] = useState<Sources>();
-  const [transcribeIntent, setTranscribeIntent] = useState<Record<Source, boolean>>({
-    mic: false,
-    system: false,
-  });
+  const [consent, setConsentState] = useState<ConsentState>(initialConsent);
   const [unavailable, setUnavailable] = useState(false);
   const [controlError, setControlError] = useState<string>();
   const [pending, setPending] = useState<Source>();
@@ -93,9 +96,7 @@ export function AudioTest() {
   const [pinned, setPinned] = useState(false);
   const [pinError, setPinError] = useState(false);
   const clearIntent = useCallback((source: Source) => {
-    setTranscribeIntent((previous) =>
-      previous[source] ? { ...previous, [source]: false } : previous,
-    );
+    setConsentState((previous) => clearConsent(previous, source));
   }, []);
   const shouldListen =
     unavailable ||
@@ -119,26 +120,22 @@ export function AudioTest() {
   }, [shouldListen]);
 
   async function change(source: Source, active: boolean) {
-    const intended = active ? transcribeIntent[source] : false;
-    clearIntent(source);
+    const { intended, next } = consumeConsent(consent, source, active);
+    setConsentState(next);
     setPending(source);
     try {
-      await setCapture(source, active, devices[source].selected, intended);
-      const next = await audioStatus();
-      setStatus((previous) => latestSources(previous, next));
-      setUnavailable(false);
-      setControlError(undefined);
-    } catch (error) {
-      setControlError(
-        typeof error === "string" ? error : "Could not update audio capture controls.",
+      const outcome = await applyCaptureChange(
+        source,
+        active,
+        devices[source].selected,
+        intended,
       );
-      try {
-        const next = await audioStatus();
-        setStatus((previous) => latestSources(previous, next));
-        setUnavailable(false);
-      } catch {
-        setUnavailable(true);
+      if (outcome.sources) {
+        const sources = outcome.sources;
+        setStatus((previous) => latestSources(previous, sources));
       }
+      setUnavailable(outcome.unavailable);
+      setControlError(outcome.error);
     } finally {
       setPending(undefined);
     }
@@ -174,9 +171,8 @@ export function AudioTest() {
         const t = current?.transcription;
         const { list, selected, device, active, refresh, setSelection, canStart } = devices[id];
         const percent = unavailable ? 0 : Math.round((m?.peak ?? 0) * 1000) / 10;
-        const remoteActive =
-          !!t && (t.phase === "connecting" || t.phase === "listening" || t.phase === "reconnecting");
-        const checkboxChecked = active ? remoteActive : transcribeIntent[id];
+        const remoteActive = isRemoteTranscription(t);
+        const checkboxChecked = displayedConsent(active, consent, id, t);
         return (
           <fieldset key={id}>
             <legend>{name}</legend>
@@ -234,10 +230,7 @@ export function AudioTest() {
                   disabled={active || !!pending || !device}
                   onChange={(event) => {
                     const checked = event.currentTarget.checked;
-                    setTranscribeIntent((previous) => ({
-                      ...previous,
-                      [id]: checked,
-                    }));
+                    setConsentState((previous) => setConsent(previous, id, checked));
                   }}
                 />
                 Transcribe {name.toLowerCase()} with Deepgram (English)

@@ -36,7 +36,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_BASE: Duration = Duration::from_millis(300);
 const PING_INTERVAL: Duration = Duration::from_secs(1);
 const WATCHDOG: Duration = Duration::from_secs(3);
-const KEEPALIVE_AFTER: Duration = Duration::from_secs(8);
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(4);
 const KEEPALIVE: &str = r#"{"type":"KeepAlive"}"#;
 const LOST_AFTER_RETRIES: &str = "Transcription connection lost after retries. Stop and restart.";
 const PROVIDER_ERROR: &str = "Deepgram reported a streaming error.";
@@ -121,6 +121,7 @@ enum Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectFailure {
     Auth,
+    Credits,
     RateLimit,
     Config,
     Redirect,
@@ -135,6 +136,9 @@ impl ConnectFailure {
     fn message(self) -> &'static str {
         match self {
             Self::Auth => KEY_REJECTED,
+            Self::Credits => {
+                "Deepgram reported insufficient credits. Check your Deepgram plan and billing."
+            }
             Self::RateLimit => "Deepgram rate limit reached. Retry later.",
             Self::Config => "Deepgram rejected the streaming configuration.",
             Self::Redirect => "Deepgram redirected the connection. Redirects are not allowed.",
@@ -234,6 +238,7 @@ fn connect_failure(error: ws::Error) -> ConnectFailure {
     match error {
         ws::Error::Http(response) => match response.status().as_u16() {
             401 | 403 => ConnectFailure::Auth,
+            402 => ConnectFailure::Credits,
             400 | 404 => ConnectFailure::Config,
             429 => ConnectFailure::RateLimit,
             300..=399 => ConnectFailure::Redirect,
@@ -995,7 +1000,7 @@ async fn run_session<P: ListenProvider>(
         let mut dedupe = Dedupe::default();
         let mut sent_samples: u64 = 0;
         let mut last_received = Instant::now();
-        let mut last_audio_sent = Instant::now();
+        let mut last_audio_or_keepalive = Instant::now();
         let mut ticker = interval_at(Instant::now() + policy.ping_interval, policy.ping_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut disconnected = false;
@@ -1041,8 +1046,15 @@ async fn run_session<P: ListenProvider>(
                     };
                     if matches!(result, Ok(Ok(()))) {
                         sent_samples = sent_samples.saturating_add(u64::from(chunk.frames));
-                        last_audio_sent = Instant::now();
+                        last_audio_or_keepalive = Instant::now();
                     } else {
+                        // The dequeued chunk was not confirmed sent; count it once.
+                        mutate(
+                            &transcript,
+                            session,
+                            |t| t.add_dropped(session, u64::from(chunk.frames)),
+                            &notifier,
+                        );
                         disconnected = true;
                     }
                 }
@@ -1052,7 +1064,8 @@ async fn run_session<P: ListenProvider>(
                         disconnected = true;
                         continue;
                     }
-                    let keepalive = now.duration_since(last_audio_sent) >= policy.keepalive_after;
+                    let keepalive =
+                        now.duration_since(last_audio_or_keepalive) >= policy.keepalive_after;
                     let sending = async {
                         writer.send_ping().await?;
                         if keepalive {
@@ -1069,7 +1082,11 @@ async fn run_session<P: ListenProvider>(
                         }
                         result = tokio::time::timeout(policy.send_timeout, &mut sending) => result,
                     };
-                    if !matches!(result, Ok(Ok(()))) {
+                    if matches!(result, Ok(Ok(()))) {
+                        if keepalive {
+                            last_audio_or_keepalive = Instant::now();
+                        }
+                    } else {
                         disconnected = true;
                     }
                 }
@@ -1418,8 +1435,17 @@ mod tests {
 
     enum Sent {
         Audio(Vec<u8>),
-        Control,
-        Ping,
+        Control(Instant),
+        Ping(Instant),
+        SendStarted,
+    }
+
+    #[derive(Clone, Default)]
+    enum SendMode {
+        #[default]
+        Normal,
+        FailAfter(Arc<tokio::sync::Notify>),
+        Hang,
     }
 
     struct FakeReader {
@@ -1428,6 +1454,7 @@ mod tests {
 
     struct FakeWriter {
         sent: UnboundedSender<Sent>,
+        mode: SendMode,
     }
 
     impl ListenReader for FakeReader {
@@ -1438,16 +1465,32 @@ mod tests {
 
     impl ListenWriter for FakeWriter {
         async fn send_audio(&mut self, bytes: &[u8]) -> Result<(), ()> {
-            self.sent.send(Sent::Audio(bytes.to_vec())).map_err(|_| ())
+            match &self.mode {
+                SendMode::Normal => self.sent.send(Sent::Audio(bytes.to_vec())).map_err(|_| ()),
+                SendMode::FailAfter(notify) => {
+                    let _ = self.sent.send(Sent::SendStarted);
+                    notify.notified().await;
+                    Err(())
+                }
+                SendMode::Hang => {
+                    let _ = self.sent.send(Sent::SendStarted);
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
         }
 
         async fn send_control(&mut self, text: &'static str) -> Result<(), ()> {
             assert_eq!(text, KEEPALIVE);
-            self.sent.send(Sent::Control).map_err(|_| ())
+            self.sent
+                .send(Sent::Control(tokio::time::Instant::now()))
+                .map_err(|_| ())
         }
 
         async fn send_ping(&mut self) -> Result<(), ()> {
-            self.sent.send(Sent::Ping).map_err(|_| ())
+            self.sent
+                .send(Sent::Ping(tokio::time::Instant::now()))
+                .map_err(|_| ())
         }
     }
 
@@ -1455,6 +1498,7 @@ mod tests {
         outcomes: Arc<Mutex<VecDeque<Result<(), ConnectFailure>>>>,
         requests: Arc<Mutex<Vec<String>>>,
         handles: mpsc::UnboundedSender<FakeHandle>,
+        send_mode: SendMode,
     }
 
     impl ListenProvider for FakeProvider {
@@ -1480,7 +1524,10 @@ mod tests {
                 FakeReader {
                     incoming: incoming_rx,
                 },
-                FakeWriter { sent: sent_tx },
+                FakeWriter {
+                    sent: sent_tx,
+                    mode: self.send_mode.clone(),
+                },
             ))
         }
     }
@@ -1507,6 +1554,14 @@ mod tests {
     }
 
     fn spawn_session(outcomes: Vec<Result<(), ConnectFailure>>, policy: RetryPolicy) -> Harness {
+        spawn_session_with_mode(outcomes, policy, SendMode::Normal)
+    }
+
+    fn spawn_session_with_mode(
+        outcomes: Vec<Result<(), ConnectFailure>>,
+        policy: RetryPolicy,
+        send_mode: SendMode,
+    ) -> Harness {
         let (audio, audio_rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
         let cancel = Cancel::default();
         let (handles_tx, handles_rx) = mpsc::unbounded_channel();
@@ -1516,6 +1571,7 @@ mod tests {
             outcomes,
             requests: Arc::clone(&requests),
             handles: handles_tx,
+            send_mode,
         };
         let state = Arc::new(Mutex::new(Transcript::default()));
         {
@@ -1741,12 +1797,12 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_millis(400), async {
             while let Some(message) = sent.recv().await {
                 match message {
-                    Sent::Ping => {
+                    Sent::Ping(_) => {
                         saw_ping = true;
                         let _ = incoming.send(Frame::Activity);
                     }
-                    Sent::Control => saw_keepalive = true,
-                    Sent::Audio(_) => {}
+                    Sent::Control(_) => saw_keepalive = true,
+                    Sent::Audio(_) | Sent::SendStarted => {}
                 }
                 if saw_ping && saw_keepalive && started.elapsed() >= Duration::from_millis(100) {
                     break;
@@ -1877,6 +1933,7 @@ mod tests {
             outcomes: Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
             requests: Arc::new(Mutex::new(Vec::new())),
             handles: handles_tx,
+            send_mode: SendMode::Normal,
         };
         run_session(
             provider,
@@ -1901,5 +1958,184 @@ mod tests {
             assert!(!t.begin(1));
         }
         drop(audio_tx);
+    }
+
+    fn http_error(status: u16) -> ws::Error {
+        let response: ws::http::Response<Option<Vec<u8>>> = ws::http::Response::builder()
+            .status(status)
+            .body(None)
+            .unwrap();
+        ws::Error::Http(Box::new(response))
+    }
+
+    #[test]
+    fn http_errors_map_explicitly_to_safe_nonretryable_categories() {
+        let cases = [
+            (400, ConnectFailure::Config),
+            (401, ConnectFailure::Auth),
+            (402, ConnectFailure::Credits),
+            (403, ConnectFailure::Auth),
+            (404, ConnectFailure::Config),
+            (429, ConnectFailure::RateLimit),
+            (301, ConnectFailure::Redirect),
+            (302, ConnectFailure::Redirect),
+            (307, ConnectFailure::Redirect),
+            (399, ConnectFailure::Redirect),
+            (500, ConnectFailure::Network),
+            (502, ConnectFailure::Network),
+            (503, ConnectFailure::Network),
+            (504, ConnectFailure::Network),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(
+                connect_failure(http_error(status)),
+                expected,
+                "status {status}"
+            );
+        }
+        let message = ConnectFailure::Credits.message().to_ascii_lowercase();
+        assert!(
+            message.contains("credit"),
+            "402 message should mention credits: {message}"
+        );
+        assert!(message.contains("plan") && message.contains("billing"));
+        assert!(
+            !message.contains("invalid"),
+            "402 must not assume invalid key"
+        );
+        for failure in [
+            ConnectFailure::Auth,
+            ConnectFailure::Credits,
+            ConnectFailure::RateLimit,
+            ConnectFailure::Config,
+            ConnectFailure::Redirect,
+        ] {
+            assert!(!failure.retryable(), "{failure:?} must not retry");
+        }
+        assert!(ConnectFailure::Network.retryable());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_pings_stay_one_second_and_keepalives_repeat_every_four_seconds() {
+        let mut h = spawn_session(vec![Ok(())], RetryPolicy::default());
+        let first = next_handle(&mut h.handles).await;
+        for _ in 0..100 {
+            if h.state.lock().unwrap().phase == TranscribePhase::Listening {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(h.state.lock().unwrap().phase, TranscribePhase::Listening);
+        let FakeHandle { incoming, mut sent } = first;
+        let mut pings = Vec::new();
+        let mut controls = Vec::new();
+        while controls.len() < 3 {
+            match sent.recv().await.unwrap() {
+                Sent::Ping(at) => {
+                    pings.push(at);
+                    let _ = incoming.send(Frame::Activity);
+                }
+                Sent::Control(at) => controls.push(at),
+                Sent::Audio(_) | Sent::SendStarted => panic!("unexpected send while idle"),
+            }
+        }
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
+        assert_eq!(
+            pings.len(),
+            12,
+            "one ping per second, independent of keepalive"
+        );
+        for pair in pings.windows(2) {
+            assert_eq!(pair[1] - pair[0], Duration::from_secs(1));
+        }
+        assert_eq!(
+            controls[0] - pings[0],
+            Duration::from_secs(3),
+            "first KeepAlive at four seconds"
+        );
+        assert_eq!(controls[1] - controls[0], Duration::from_secs(4));
+        assert_eq!(controls[2] - controls[1], Duration::from_secs(4));
+        for control in &controls {
+            assert!(pings.contains(control), "KeepAlive rides a ping tick");
+        }
+    }
+
+    async fn wait_send_started(sent: &mut mpsc::UnboundedReceiver<Sent>) {
+        match tokio::time::timeout(Duration::from_secs(1), sent.recv())
+            .await
+            .expect("send start timed out")
+        {
+            Some(Sent::SendStarted) => {}
+            _ => panic!("expected send start"),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_error_counts_dequeued_chunk_once_and_queued_chunks_once() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut policy = test_policy();
+        policy.max_reconnects = 0;
+        policy.send_timeout = Duration::from_secs(1);
+        let mut h = spawn_session_with_mode(
+            vec![Ok(())],
+            policy,
+            SendMode::FailAfter(Arc::clone(&release)),
+        );
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        h.audio.send(chunk(1)).await.unwrap();
+        wait_send_started(&mut handle.sent).await;
+        h.audio.send(chunk(2)).await.unwrap();
+        h.audio.send(chunk(3)).await.unwrap();
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), h.task)
+            .await
+            .expect("session timed out")
+            .unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Failed);
+        assert_eq!(state.dropped_frames, 3 * 1600);
+    }
+
+    #[tokio::test]
+    async fn send_timeout_counts_dequeued_chunk_once_and_queued_chunks_once() {
+        let mut policy = test_policy();
+        policy.max_reconnects = 0;
+        policy.send_timeout = Duration::from_millis(30);
+        let mut h = spawn_session_with_mode(vec![Ok(())], policy, SendMode::Hang);
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        h.audio.send(chunk(1)).await.unwrap();
+        wait_send_started(&mut handle.sent).await;
+        h.audio.send(chunk(2)).await.unwrap();
+        h.audio.send(chunk(3)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), h.task)
+            .await
+            .expect("session timed out")
+            .unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Failed);
+        assert_eq!(state.dropped_frames, 3 * 1600);
+    }
+
+    #[tokio::test]
+    async fn intentional_cancel_during_send_does_not_count_dropped_frames() {
+        let mut policy = test_policy();
+        policy.send_timeout = Duration::from_secs(5);
+        let mut h = spawn_session_with_mode(vec![Ok(())], policy, SendMode::Hang);
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        h.audio.send(chunk(1)).await.unwrap();
+        wait_send_started(&mut handle.sent).await;
+        h.audio.send(chunk(2)).await.unwrap();
+        h.cancel.take().unwrap().cancel();
+        tokio::time::timeout(Duration::from_millis(300), h.task)
+            .await
+            .expect("cancel waited for send timeout")
+            .unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Off);
+        assert_eq!(state.dropped_frames, 0);
     }
 }

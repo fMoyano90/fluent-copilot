@@ -278,3 +278,74 @@ export function setCapture(
     ...(transcribe ? { transcribe: true } : {}),
   });
 }
+export interface ConsentState {
+  mic: boolean;
+  system: boolean;
+}
+
+export const initialConsent: ConsentState = { mic: false, system: false };
+
+export function setConsent(state: ConsentState, source: Source, checked: boolean): ConsentState {
+  return state[source] === checked ? state : { ...state, [source]: checked };
+}
+
+export function clearConsent(state: ConsentState, source: Source): ConsentState {
+  return setConsent(state, source, false);
+}
+
+export function consumeConsent(
+  state: ConsentState,
+  source: Source,
+  active: boolean,
+): { intended: boolean; next: ConsentState } {
+  return { intended: active && state[source], next: clearConsent(state, source) };
+}
+
+export function isRemoteTranscription(transcript: Transcript | undefined): boolean {
+  return (
+    !!transcript &&
+    (transcript.phase === "connecting" ||
+      transcript.phase === "listening" ||
+      transcript.phase === "reconnecting")
+  );
+}
+
+export function displayedConsent(
+  active: boolean,
+  state: ConsentState,
+  source: Source,
+  transcript: Transcript | undefined,
+): boolean {
+  return active ? isRemoteTranscription(transcript) : state[source];
+}
+
+export function controlErrorMessage(error: unknown): string {
+  return typeof error === "string" && error.length > 0
+    ? error
+    : "Could not update audio capture controls.";
+}
+
+export interface ChangeOutcome {
+  sources?: Sources;
+  error?: string;
+  unavailable: boolean;
+}
+
+export async function applyCaptureChange(
+  source: Source,
+  active: boolean,
+  selected: string | undefined,
+  intended: boolean,
+): Promise<ChangeOutcome> {
+  try {
+    await setCapture(source, active, selected, intended);
+    return { sources: await audioStatus(), unavailable: false };
+  } catch (error) {
+    const message = controlErrorMessage(error);
+    try {
+      return { sources: await audioStatus(), error: message, unavailable: false };
+    } catch {
+      return { error: message, unavailable: true };
+    }
+  }
+}
