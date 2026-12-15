@@ -281,6 +281,7 @@ struct Sessions {
 }
 
 const START_PENDING: &str = "Capture start is already in progress.";
+const JOIN_FAILED: &str = "Could not wait for the previous capture worker.";
 
 enum StartStep {
     JoinWorker(JoinHandle<()>),
@@ -377,6 +378,20 @@ impl Capture {
         }
     }
 
+    fn handle_join_result(
+        &self,
+        source: Source,
+        token: u64,
+        joined: bool,
+    ) -> Result<(), &'static str> {
+        if joined {
+            Ok(())
+        } else {
+            self.release_start(source, token);
+            Err(JOIN_FAILED)
+        }
+    }
+
     fn start_reserved(
         &self,
         source: Source,
@@ -463,8 +478,13 @@ pub async fn set_capture(
         match state.start_reserved(source, &selected, transcribe, token, &mut key)? {
             StartStep::Started | StartStep::Cancelled => return Ok(()),
             StartStep::JoinWorker(worker) => {
-                // Join a finished worker outside all capture/audio mutexes.
-                let _ = worker.join();
+                // Join a finished worker off the async/UI runtime and outside locks.
+                let joined = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = worker.join();
+                })
+                .await
+                .is_ok();
+                state.handle_join_result(source, token, joined)?;
             }
         }
     }
@@ -1203,5 +1223,92 @@ mod tests {
             assert_eq!(sessions.slots[1].pending_start, None);
         }
         assert_eq!(capture.reserve_start(Source::Mic), Err("Window closing"));
+    }
+
+    #[test]
+    fn join_worker_step_keeps_reservation_until_cancelled_or_joined() {
+        let capture = Capture::default();
+        {
+            let mut sessions = capture.sessions.lock().unwrap();
+            sessions.slots[0]
+                .start(
+                    Source::Mic,
+                    "mic",
+                    false,
+                    capture.notifier.clone(),
+                    |_, _, _, _| Ok(()),
+                )
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let phase = capture.sessions.lock().unwrap().slots[0]
+                .meter
+                .lock()
+                .unwrap()
+                .phase;
+            if phase == Phase::Idle {
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        let mut key = None;
+        let step = capture
+            .start_reserved(Source::Mic, "0123456789abcdef", false, token, &mut key)
+            .unwrap();
+        let worker = match step {
+            StartStep::JoinWorker(worker) => worker,
+            StartStep::Started | StartStep::Cancelled => panic!("expected finished worker"),
+        };
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(token)
+        );
+        capture.stop_source(Source::Mic).unwrap();
+        let _ = worker.join();
+        assert!(matches!(
+            capture
+                .start_reserved(Source::Mic, "0123456789abcdef", false, token, &mut key)
+                .unwrap(),
+            StartStep::Cancelled
+        ));
+        assert!(capture.sessions.lock().unwrap().slots[0].worker.is_none());
+
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(
+            capture.handle_join_result(Source::Mic, token, false),
+            Err(JOIN_FAILED)
+        );
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            None
+        );
+        assert_eq!(
+            capture.reserve_start(Source::Mic),
+            Ok(token.wrapping_add(1))
+        );
+    }
+
+    #[test]
+    fn join_success_keeps_reservation_and_stale_join_failure_does_not_clear_newer_one() {
+        let capture = Capture::default();
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(capture.handle_join_result(Source::Mic, token, true), Ok(()));
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(token)
+        );
+        capture.stop_source(Source::Mic).unwrap();
+        let newer = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(
+            capture.handle_join_result(Source::Mic, token, false),
+            Err(JOIN_FAILED)
+        );
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(newer)
+        );
     }
 }

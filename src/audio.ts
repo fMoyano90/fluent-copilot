@@ -319,16 +319,70 @@ export function displayedConsent(
   return active ? isRemoteTranscription(transcript) : state[source];
 }
 
-export type PendingState = Record<Source, boolean>;
+export type CaptureOperation = "start" | "stop";
+export type PendingOperation = CaptureOperation | null;
+export type PendingState = Record<Source, PendingOperation>;
 
-export const initialPending: PendingState = { mic: false, system: false };
+export const initialPending: PendingState = { mic: null, system: null };
 
 export function setSourcePending(
   state: PendingState,
   source: Source,
-  pending: boolean,
+  pending: PendingOperation,
 ): PendingState {
   return state[source] === pending ? state : { ...state, [source]: pending };
+}
+
+export interface RequestTracker {
+  pending: PendingState;
+  generation: Record<Source, number>;
+}
+
+export function createRequestTracker(): RequestTracker {
+  return { pending: { ...initialPending }, generation: { mic: 0, system: 0 } };
+}
+
+export function beginSourceRequest(
+  tracker: RequestTracker,
+  source: Source,
+  operation: CaptureOperation,
+): number | null {
+  if (operation === "start") {
+    if (tracker.pending[source] !== null) return null;
+  } else if (tracker.pending[source] === "stop") {
+    return null;
+  }
+  const generation = tracker.generation[source] + 1;
+  tracker.generation[source] = generation;
+  tracker.pending[source] = operation;
+  return generation;
+}
+
+export function requestIsCurrent(
+  tracker: RequestTracker,
+  source: Source,
+  generation: number,
+): boolean {
+  return tracker.generation[source] === generation;
+}
+
+export function finishSourceRequest(
+  tracker: RequestTracker,
+  source: Source,
+  generation: number,
+): boolean {
+  if (!requestIsCurrent(tracker, source, generation)) return false;
+  tracker.pending[source] = null;
+  return true;
+}
+
+export function captureControlMode(
+  active: boolean,
+  pending: PendingOperation,
+): "start" | "stop" | "busy" {
+  if (pending === "stop") return "busy";
+  if (active || pending === "start") return "stop";
+  return "start";
 }
 
 export function controlErrorMessage(error: unknown): string {

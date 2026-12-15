@@ -1,21 +1,27 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { FormEvent } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
-  type CredentialStatus,
   credentialErrorMessage,
+  credentialStateReducer,
   credentialStatus,
   credentialStatusTexts,
   deleteDeepgramKey,
+  initialCredentialState,
   isCredentialPresenceKnown,
   saveDeepgramKey,
 } from "./credentials";
 import {
   applyCaptureChange,
+  beginSourceRequest,
+  captureControlMode,
   clearConsent,
   type ConsentState,
   consumeConsent,
+  controlErrorMessage,
+  createRequestTracker,
   displayedConsent,
+  finishSourceRequest,
   initialConsent,
   initialPending,
   isRemoteTranscription,
@@ -24,6 +30,7 @@ import {
   microphoneInputs,
   permissions,
   phases,
+  requestIsCurrent,
   type Source,
   type Sources,
   setConsent,
@@ -101,7 +108,7 @@ export function AudioTest() {
   const [unavailable, setUnavailable] = useState(false);
   const [controlError, setControlError] = useState<string>();
   const [pending, setPending] = useState(initialPending);
-  const pendingRef = useRef({ ...initialPending });
+  const requestTracker = useRef(createRequestTracker());
   const devices = {
     mic: useDevices("mic", status?.[0].meter),
     system: useDevices("system", status?.[1].meter),
@@ -111,19 +118,20 @@ export function AudioTest() {
   const clearIntent = useCallback((source: Source) => {
     setConsentState((previous) => clearConsent(previous, source));
   }, []);
-  const [credential, setCredential] = useState<CredentialStatus>();
-  const [credentialError, setCredentialError] = useState<string>();
-  const [credentialBusy, setCredentialBusy] = useState(true);
+  const [credentialState, dispatchCredential] = useReducer(
+    credentialStateReducer,
+    initialCredentialState,
+  );
+  const credential = credentialState.status;
+  const credentialError = credentialState.error;
+  const credentialBusy = credentialState.busy;
   const keyInput = useRef<HTMLInputElement>(null);
   const refreshCredential = useCallback(async () => {
-    setCredentialBusy(true);
+    dispatchCredential({ type: "begin" });
     try {
-      setCredential(await credentialStatus());
-      setCredentialError(undefined);
+      dispatchCredential({ type: "success", status: await credentialStatus() });
     } catch (error) {
-      setCredentialError(credentialErrorMessage(error));
-    } finally {
-      setCredentialBusy(false);
+      dispatchCredential({ type: "failure", error: credentialErrorMessage(error) });
     }
   }, []);
   useEffect(() => {
@@ -140,37 +148,37 @@ export function AudioTest() {
     const value = input?.value ?? "";
     if (input) input.value = "";
     if (!keychainKnown) {
-      setCredentialError("Credential status is unavailable. Refresh credential status before saving.");
+      dispatchCredential({
+        type: "reject",
+        error: "Credential status is unavailable. Refresh credential status before saving.",
+      });
       return;
     }
     if (!value.trim()) {
-      setCredentialError("Enter a Deepgram API key to save.");
+      dispatchCredential({ type: "reject", error: "Enter a Deepgram API key to save." });
       return;
     }
-    setCredentialBusy(true);
-    setCredentialError(undefined);
+    dispatchCredential({ type: "begin" });
     try {
-      setCredential(await saveDeepgramKey(value));
+      dispatchCredential({ type: "success", status: await saveDeepgramKey(value) });
     } catch (error) {
-      setCredentialError(credentialErrorMessage(error));
-    } finally {
-      setCredentialBusy(false);
+      dispatchCredential({ type: "failure", error: credentialErrorMessage(error) });
     }
   }
   async function deleteCredential() {
     if (keyInput.current) keyInput.current.value = "";
     if (!keychainKnown || !credential?.keychain_stored) {
-      setCredentialError("Keychain state is unavailable. Refresh credential status before deleting.");
+      dispatchCredential({
+        type: "reject",
+        error: "Keychain state is unavailable. Refresh credential status before deleting.",
+      });
       return;
     }
-    setCredentialBusy(true);
-    setCredentialError(undefined);
+    dispatchCredential({ type: "begin" });
     try {
-      setCredential(await deleteDeepgramKey());
+      dispatchCredential({ type: "success", status: await deleteDeepgramKey() });
     } catch (error) {
-      setCredentialError(credentialErrorMessage(error));
-    } finally {
-      setCredentialBusy(false);
+      dispatchCredential({ type: "failure", error: credentialErrorMessage(error) });
     }
   }
   const credentialTexts = credential ? credentialStatusTexts(credential) : undefined;
@@ -195,28 +203,43 @@ export function AudioTest() {
     });
   }, [shouldListen]);
 
-  async function change(source: Source, active: boolean) {
-    if (pendingRef.current[source]) return;
-    const { intended, next } = consumeConsent(consent, source, active);
-    setConsentState(next);
-    pendingRef.current[source] = true;
-    setPending((previous) => setSourcePending(previous, source, true));
+  async function runRequest(source: Source, operation: "start" | "stop") {
+    const tracker = requestTracker.current;
+    const active = devices[source].active;
+    if (operation === "start" && active) return;
+    if (operation === "stop" && !active && tracker.pending[source] !== "start") return;
+    const token = beginSourceRequest(tracker, source, operation);
+    if (token === null) return;
+    let intended = false;
+    if (operation === "start") {
+      const consumed = consumeConsent(consent, source, true);
+      intended = consumed.intended;
+      setConsentState(consumed.next);
+    }
+    setPending((previous) => setSourcePending(previous, source, operation));
     try {
       const outcome = await applyCaptureChange(
         source,
-        active,
+        operation === "start",
         devices[source].selected,
         intended,
       );
+      if (!requestIsCurrent(tracker, source, token)) return;
       if (outcome.sources) {
         const sources = outcome.sources;
         setStatus((previous) => latestSources(previous, sources));
       }
       setUnavailable(outcome.unavailable);
       setControlError(outcome.error);
+    } catch (error) {
+      if (!requestIsCurrent(tracker, source, token)) return;
+      setUnavailable(true);
+      setControlError(controlErrorMessage(error));
     } finally {
-      pendingRef.current[source] = false;
-      setPending((previous) => setSourcePending(previous, source, false));
+      if (requestIsCurrent(tracker, source, token)) {
+        finishSourceRequest(tracker, source, token);
+        setPending((previous) => setSourcePending(previous, source, null));
+      }
     }
   }
 
@@ -316,6 +339,7 @@ export function AudioTest() {
         const m = current?.meter;
         const t = current?.transcription;
         const { list, selected, device, active, refresh, setSelection, canStart } = devices[id];
+        const buttonMode = captureControlMode(active, pending[id]);
         const percent = unavailable ? 0 : Math.round((m?.peak ?? 0) * 1000) / 10;
         const remoteActive = isRemoteTranscription(t);
         const checkboxChecked = displayedConsent(active, consent, id, t);
@@ -325,7 +349,7 @@ export function AudioTest() {
             <label htmlFor={id}>{id === "mic" ? "Input" : "Output"} device </label>
             <select
               id={id}
-              disabled={active || pending[id] || !list?.devices.length}
+              disabled={active || pending[id] !== null || !list?.devices.length}
               value={selected}
               onChange={(event) => {
                 setSelection(event.target.value);
@@ -353,7 +377,7 @@ export function AudioTest() {
             </select>
             <button
               type="button"
-              disabled={active || pending[id]}
+              disabled={active || pending[id] !== null}
               onClick={() => {
                 clearIntent(id);
                 refresh();
@@ -373,7 +397,7 @@ export function AudioTest() {
                 <input
                   type="checkbox"
                   checked={checkboxChecked}
-                  disabled={active || pending[id] || !device}
+                  disabled={active || pending[id] !== null || !device}
                   onChange={(event) => {
                     const checked = event.currentTarget.checked;
                     setConsentState((previous) => setConsent(previous, id, checked));
@@ -404,13 +428,16 @@ export function AudioTest() {
             <button
               type="button"
               disabled={
-                pending[id] ||
-                (!active && (unavailable || !m || !canStart)) ||
-                m?.phase === "stopping"
+                buttonMode === "busy" ||
+                (buttonMode === "start" &&
+                  (unavailable || !m || !canStart || m?.phase === "stopping")) ||
+                (buttonMode === "stop" && active && m?.phase === "stopping")
               }
-              onClick={() => change(id, !active)}
+              onClick={() => runRequest(id, buttonMode === "stop" ? "stop" : "start")}
             >
-              {pending[id] ? "Updating…" : `${active ? "Stop" : "Start"} ${name.toLowerCase()}`}
+              {buttonMode === "busy"
+                ? "Updating…"
+                : `${buttonMode === "stop" ? "Stop" : "Start"} ${name.toLowerCase()}`}
             </button>
             <meter aria-label={`${name} peak`} max={100} value={percent} /> {percent}%
             {m && m.rate > 0 && (

@@ -3,9 +3,11 @@ import { expect, test, vi } from "vitest";
 import {
   type CredentialStatus,
   credentialErrorMessage,
+  credentialStateReducer,
   credentialStatus,
   credentialStatusTexts,
   deleteDeepgramKey,
+  initialCredentialState,
   isCredentialPresenceKnown,
   saveDeepgramKey,
 } from "./credentials";
@@ -73,6 +75,13 @@ test("delete invokes the delete command and only allowlisted static errors pass 
   expect(
     credentialErrorMessage("macOS Keychain denied saving the Deepgram key."),
   ).toBe("macOS Keychain denied saving the Deepgram key.");
+  expect(
+    credentialErrorMessage(
+      "DEEPGRAM_API_KEY is set but empty or invalid. Set a valid key or unset DEEPGRAM_API_KEY to use the saved macOS Keychain key.",
+    ),
+  ).toBe(
+    "DEEPGRAM_API_KEY is set but empty or invalid. Set a valid key or unset DEEPGRAM_API_KEY to use the saved macOS Keychain key.",
+  );
   for (const unknown of [
     "macOS Keychain access was denied.",
     "raw synthetic-test-key",
@@ -99,6 +108,54 @@ test("unknown keychain presence is distinct from a known saved or missing entry"
   ).toBe(false);
 });
 
+test("rejected refresh invalidates stale known credential status", () => {
+  let state = credentialStateReducer(initialCredentialState, {
+    type: "success",
+    status: saved,
+  });
+  expect(isCredentialPresenceKnown(state.status)).toBe(true);
+  state = credentialStateReducer(state, { type: "begin" });
+  expect(state.busy).toBe(true);
+  expect(isCredentialPresenceKnown(state.status)).toBe(true);
+  state = credentialStateReducer(state, {
+    type: "failure",
+    error: "Could not check the macOS Keychain credential status.",
+  });
+  expect(state.busy).toBe(false);
+  expect(state.status).toBeUndefined();
+  expect(state.error).toBe("Could not check the macOS Keychain credential status.");
+  expect(isCredentialPresenceKnown(state.status)).toBe(false);
+});
+
+test("uncertain credential write failures invalidate status while local rejection preserves it", () => {
+  const known = credentialStateReducer(initialCredentialState, {
+    type: "success",
+    status: saved,
+  });
+  const rejected = credentialStateReducer(known, {
+    type: "reject",
+    error: "Enter a Deepgram API key to save.",
+  });
+  expect(rejected.status).toEqual(saved);
+  expect(rejected.error).toBe("Enter a Deepgram API key to save.");
+  const starting = credentialStateReducer(known, { type: "begin" });
+  expect(starting.busy).toBe(true);
+  expect(starting.error).toBeUndefined();
+  const saveFailed = credentialStateReducer(starting, {
+    type: "failure",
+    error: "Could not save the Deepgram key in the macOS Keychain.",
+  });
+  expect(saveFailed.status).toBeUndefined();
+  expect(saveFailed.busy).toBe(false);
+  expect(isCredentialPresenceKnown(saveFailed.status)).toBe(false);
+  const deleteFailed = credentialStateReducer(known, {
+    type: "failure",
+    error: "Could not delete the Deepgram key from the macOS Keychain.",
+  });
+  expect(deleteFailed.status).toBeUndefined();
+  expect(deleteFailed.busy).toBe(false);
+});
+
 test("status text labels source and keychain state without a key", () => {
   expect(credentialStatusTexts(saved).source).toBe(
     "Effective credential source: macOS Keychain.",
@@ -119,6 +176,8 @@ test("status text labels source and keychain state without a key", () => {
     source: "environment",
   });
   expect(invalid.environment).toContain("invalid");
+  expect(invalid.environment).toContain("unset");
+  expect(invalid.environment).toContain("Keychain");
   expect(credentialStatusTexts(saved).keychain).toContain("saved");
   const denied = credentialStatusTexts({
     ...saved,

@@ -18,6 +18,7 @@ const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 pub(crate) const KEY_MISSING: &str =
     "No Deepgram API key is available. Save one in the macOS Keychain or set DEEPGRAM_API_KEY.";
 pub(crate) const KEY_INVALID: &str = "The Deepgram API key contains invalid characters.";
+pub(crate) const KEY_ENV_INVALID: &str = "DEEPGRAM_API_KEY is set but empty or invalid. Set a valid key or unset DEEPGRAM_API_KEY to use the saved macOS Keychain key.";
 pub(crate) const KEYCHAIN_DENIED: &str =
     "macOS Keychain access was denied. Allow access or use DEEPGRAM_API_KEY in the environment.";
 const KEYCHAIN_READ_FAILED: &str = "Could not read the saved Deepgram key from the macOS Keychain.";
@@ -36,6 +37,10 @@ pub(crate) fn check_key(value: Option<&str>) -> Result<String, &'static str> {
         return Err(KEY_INVALID);
     }
     Ok(key.to_owned())
+}
+
+fn check_env_override(value: &str) -> Result<String, &'static str> {
+    check_key(Some(value)).map_err(|_| KEY_ENV_INVALID)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +132,7 @@ fn build_status(
     env: Option<&str>,
 ) -> CredentialStatus {
     let env_override = env.is_some();
-    let env_override_valid = env_override && check_key(env).is_ok();
+    let env_override_valid = env.is_some_and(|value| check_env_override(value).is_ok());
     let source = if env_override {
         CredentialSource::Environment
     } else if keychain_error.is_some() {
@@ -147,7 +152,7 @@ fn build_status(
 }
 
 fn env_value() -> Option<String> {
-    env::var(KEY_ENV).ok()
+    env::var_os(KEY_ENV).map(|value| value.into_string().unwrap_or_default())
 }
 
 pub(crate) fn resolve_key(
@@ -155,7 +160,7 @@ pub(crate) fn resolve_key(
     env: Option<&str>,
 ) -> Result<String, &'static str> {
     if let Some(value) = env {
-        return check_key(Some(value));
+        return check_env_override(value);
     }
     match store.read(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
         Ok(Some(bytes)) => {
@@ -425,7 +430,7 @@ mod tests {
         assert_eq!(store.existence_checks(), 1);
         assert_eq!(
             resolve_key(&store, Some("synthetic env key")),
-            Err(KEY_INVALID)
+            Err(KEY_ENV_INVALID)
         );
         assert_eq!(store.counts(), (0, 0, 0));
         assert_eq!(
@@ -435,10 +440,41 @@ mod tests {
         let invalid = status_with(&store, Some("synthetic env key"));
         assert!(invalid.env_override);
         assert!(!invalid.env_override_valid);
+        assert_eq!(invalid.source, CredentialSource::Environment);
         assert!(
             !serde_json::to_string(&invalid)
                 .unwrap()
                 .contains("synthetic env key")
+        );
+    }
+
+    #[test]
+    fn present_empty_or_whitespace_env_override_is_invalid_not_missing_or_fallback() {
+        let store = FakeStore::new();
+        store.insert(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, b"synthetic-stored-key");
+        for empty in ["", " ", "   \t\n"] {
+            assert_eq!(resolve_key(&store, Some(empty)), Err(KEY_ENV_INVALID));
+            assert_eq!(store.counts(), (0, 0, 0));
+            let status = status_with(&store, Some(empty));
+            assert!(status.env_override);
+            assert!(!status.env_override_valid);
+            assert_eq!(status.source, CredentialSource::Environment);
+            assert_eq!(store.counts(), (0, 0, 0));
+        }
+        assert_eq!(
+            store.stored(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT),
+            Some(b"synthetic-stored-key".to_vec())
+        );
+        assert!(KEY_ENV_INVALID.contains("unset"));
+        assert!(KEY_ENV_INVALID.contains("Keychain"));
+        assert_ne!(KEY_ENV_INVALID, KEY_MISSING);
+        assert_eq!(
+            check_env_override(" synthetic-env-key "),
+            Ok("synthetic-env-key".into())
+        );
+        assert_eq!(
+            check_env_override("synthetic env key"),
+            Err(KEY_ENV_INVALID)
         );
     }
 
@@ -563,9 +599,10 @@ mod tests {
         let env = status_with(&FakeStore::new(), Some("synthetic-env-key"));
         assert_eq!(env.source, CredentialSource::Environment);
         assert!(env.env_override_valid);
-        let invalid = status_with(&FakeStore::new(), Some(""));
+        let invalid = status_with(&FakeStore::new(), Some("   "));
         assert!(invalid.env_override);
         assert!(!invalid.env_override_valid);
+        assert_eq!(invalid.source, CredentialSource::Environment);
         let json = serde_json::to_string(&env).unwrap();
         assert!(!json.contains("synthetic-env-key"));
     }
