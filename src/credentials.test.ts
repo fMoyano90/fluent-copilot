@@ -7,9 +7,14 @@ import {
   credentialStatus,
   credentialStatusTexts,
   deleteDeepgramKey,
+  deleteOpenaiKey,
   initialCredentialState,
   isCredentialPresenceKnown,
+  openaiCredentialErrorMessage,
+  openaiCredentialStatus,
+  openaiCredentialStatusTexts,
   saveDeepgramKey,
+  saveOpenaiKey,
 } from "./credentials";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -187,4 +192,105 @@ test("status text labels source and keychain state without a key", () => {
   });
   expect(denied.keychain).toContain("access was denied");
   expect(denied.source).toContain("unavailable");
+});
+
+test("OpenAI credential uses its own commands, errors and env override labels", async () => {
+  const openaiSaved: CredentialStatus = {
+    keychain_stored: true,
+    keychain_error: null,
+    env_override: false,
+    env_override_valid: false,
+    source: "keychain",
+  };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValueOnce(openaiSaved);
+  await expect(openaiCredentialStatus()).resolves.toEqual(openaiSaved);
+  expect(invoke).toHaveBeenLastCalledWith("openai_credential_status");
+  vi.mocked(invoke).mockResolvedValueOnce(openaiSaved);
+  const synthetic = "synthetic-openai-test-key";
+  const savedResult = await saveOpenaiKey(synthetic);
+  expect(invoke).toHaveBeenLastCalledWith("save_openai_key", { key: synthetic });
+  expect(JSON.stringify(savedResult)).not.toContain(synthetic);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    ...openaiSaved,
+    keychain_stored: false,
+    source: "none",
+  });
+  await expect(deleteOpenaiKey()).resolves.toEqual({
+    ...openaiSaved,
+    keychain_stored: false,
+    source: "none",
+  });
+  expect(invoke).toHaveBeenLastCalledWith("delete_openai_key");
+
+  const openaiDenied =
+    "macOS Keychain access was denied. Allow access or use OPENAI_API_KEY in the environment.";
+  for (const invalid of [
+    { ...openaiSaved, source: "saved" },
+    { ...openaiSaved, keychain_error: keychainDenied },
+    { ...openaiSaved, keychain_stored: false, source: "unavailable" },
+    { ...openaiSaved, keychain_error: "raw synthetic-openai-test-key" },
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(invalid);
+    await expect(openaiCredentialStatus()).rejects.toThrow("Invalid credential status");
+  }
+  vi.mocked(invoke).mockResolvedValueOnce({
+    ...openaiSaved,
+    keychain_stored: false,
+    keychain_error: openaiDenied,
+    source: "unavailable",
+  });
+  await expect(openaiCredentialStatus()).resolves.toEqual({
+    ...openaiSaved,
+    keychain_stored: false,
+    keychain_error: openaiDenied,
+    source: "unavailable",
+  });
+
+  const openaiMissing =
+    "No OpenAI API key is available. Save one in the macOS Keychain or set OPENAI_API_KEY.";
+  const openaiInvalidOverride =
+    "OPENAI_API_KEY is set but empty or invalid. Set a valid key or unset OPENAI_API_KEY to use the saved macOS Keychain key.";
+  expect(openaiCredentialErrorMessage(openaiMissing)).toBe(openaiMissing);
+  expect(openaiCredentialErrorMessage(openaiInvalidOverride)).toBe(openaiInvalidOverride);
+  expect(openaiCredentialErrorMessage(openaiDenied)).toBe(openaiDenied);
+  for (const unknown of [
+    keychainDenied,
+    "No Deepgram API key is available. Save one in the macOS Keychain or set DEEPGRAM_API_KEY.",
+    "raw synthetic-openai-test-key",
+    new Error("synthetic-openai-test-key"),
+    "",
+  ]) {
+    expect(openaiCredentialErrorMessage(unknown)).toBe(
+      "Could not update the OpenAI key. Try again.",
+    );
+  }
+  expect(credentialErrorMessage(openaiMissing)).toBe(
+    "Could not update the Deepgram key. Try again.",
+  );
+
+  const environment = openaiCredentialStatusTexts({
+    ...openaiSaved,
+    env_override: true,
+    env_override_valid: true,
+    source: "environment",
+  });
+  expect(environment.source).toContain("OPENAI_API_KEY environment override");
+  expect(environment.environment).toContain("OPENAI_API_KEY is set in the environment");
+  expect(environment.environment).toContain("never imported");
+  const invalid = openaiCredentialStatusTexts({
+    ...openaiSaved,
+    env_override: true,
+    env_override_valid: false,
+    source: "environment",
+  });
+  expect(invalid.environment).toContain("OPENAI_API_KEY is set in the environment");
+  expect(invalid.environment).toContain("invalid");
+  expect(invalid.environment).toContain("unset");
+  expect(openaiCredentialStatusTexts(openaiSaved).environment).toBe(
+    "OPENAI_API_KEY environment override: not set.",
+  );
+  expect(credentialStatusTexts(saved).environment).toBe(
+    "DEEPGRAM_API_KEY environment override: not set.",
+  );
 });

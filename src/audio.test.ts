@@ -10,10 +10,12 @@ import {
   controlErrorMessage,
   createRequestTracker,
   displayedConsent,
+  displayedTranslateConsent,
   finishSourceRequest,
   initialConsent,
   initialPending,
   isRemoteTranscription,
+  isRemoteTranslation,
   latestSources,
   type Meter,
   microphoneInputs,
@@ -25,6 +27,8 @@ import {
   setCapture,
   systemOutputs,
   type Transcript,
+  type Translation,
+  translationForSegment,
   watchAudio,
 } from "./audio";
 
@@ -58,20 +62,45 @@ const transcript: Transcript = {
   latency_ms: null,
 };
 
+const translation: Translation = {
+  session: 1,
+  sequence: 0,
+  phase: "off",
+  segments: [],
+  error: null,
+  dropped_segments: 0,
+  latency_ms: null,
+};
+
+function translationFor(session: number, overrides: Partial<Translation> = {}): Translation {
+  return { ...translation, session, ...overrides };
+}
+
 function events(
   mic: unknown,
   system: unknown,
   micTranscript: unknown = transcript,
   systemTranscript: unknown = transcript,
+  micTranslation: unknown = translation,
+  systemTranslation: unknown = translation,
 ) {
   return [
-    { source: "mic", meter: mic, transcription: micTranscript },
-    { source: "system", meter: system, transcription: systemTranscript },
+    { source: "mic", meter: mic, transcription: micTranscript, translation: micTranslation },
+    {
+      source: "system",
+      meter: system,
+      transcription: systemTranscript,
+      translation: systemTranslation,
+    },
   ];
 }
 
-function source(m: Meter, t: Transcript = transcript): SourceStatus {
-  return { meter: m, transcription: t };
+function source(
+  m: Meter,
+  t: Transcript = transcript,
+  tr: Translation = translation,
+): SourceStatus {
+  return { meter: m, transcription: t, translation: tr };
 }
 
 function deferred<T>() {
@@ -120,12 +149,15 @@ test("a late change snapshot cannot overwrite a newer watcher reading", async ()
     const stop = watchAudio((next) => {
       if (next) view = latestSources(view, next);
     });
+    const translationTwo = translationFor(2);
     initial.resolve(
       events(
         { ...meter, session: 2, sequence: 1 },
         { ...meter, session: 2 },
         { ...transcript, session: 2 },
         { ...transcript, session: 2 },
+        translationTwo,
+        translationTwo,
       ),
     );
     await vi.advanceTimersByTimeAsync(0);
@@ -266,6 +298,149 @@ test("validates transcript payloads and rejects invalid meter or state data", as
     );
     await expect(audioStatus()).rejects.toThrow("Invalid audio status");
   }
+});
+
+test("validates translation payloads and pairs Spanish by stable segment id", async () => {
+  for (const invalid of [
+    { phase: "unknown" },
+    { segments: [{ segment_id: 1, text: 5 }] },
+    { segments: [{ segment_id: -1, text: "hola" }] },
+    { error: 5 },
+    { dropped_segments: -1 },
+    { latency_ms: -1 },
+    { session: 2 },
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      events(meter, meter, transcript, transcript, { ...translation, ...invalid }, translation),
+    );
+    await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+  }
+  vi.mocked(invoke).mockResolvedValueOnce(
+    events(meter, meter, transcript, transcript, null, translation),
+  );
+  await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+  const shuffled = translationFor(1, {
+    phase: "active",
+    segments: [
+      { segment_id: 20, text: "Segundo" },
+      { segment_id: 10, text: "Primero" },
+    ],
+    latency_ms: 321,
+  });
+  expect(translationForSegment(shuffled, 10)).toBe("Primero");
+  expect(translationForSegment(shuffled, 20)).toBe("Segundo");
+  expect(translationForSegment(shuffled, 30)).toBeUndefined();
+  expect(translationForSegment(translation, 10)).toBeUndefined();
+  vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter, transcript, transcript, shuffled, translation));
+  const [mic] = await audioStatus();
+  expect(mic.translation).toEqual(shuffled);
+});
+
+test("translation opt-in is one-shot per start, requires transcription and reflects active state", async () => {
+  vi.mocked(invoke).mockReset();
+  expect(() => setCapture("mic", true, "0123456789abcdef", false, true)).toThrow(
+    "Enable English transcription before Spanish translation",
+  );
+  await setCapture("mic", true, "0123456789abcdef", true, true);
+  expect(invoke).toHaveBeenLastCalledWith("set_capture", {
+    source: "mic",
+    active: true,
+    input: "0123456789abcdef",
+    transcribe: true,
+    translate: true,
+  });
+  await setCapture("mic", true, "0123456789abcdef", true, false);
+  expect(invoke).toHaveBeenLastCalledWith("set_capture", {
+    source: "mic",
+    active: true,
+    input: "0123456789abcdef",
+    transcribe: true,
+  });
+  const sttOnly = setConsent(initialConsent, "mic", true);
+  const translationOnly = setConsent(initialConsent, "system", true);
+  expect(sttOnly).toEqual({ mic: true, system: false });
+  expect(translationOnly).toEqual({ mic: false, system: true });
+  const both = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  const started = consumeConsent(both, "mic", true);
+  expect(started).toEqual({ intended: true, next: { mic: false, system: true } });
+  expect(consumeConsent(both, "mic", false)).toEqual({
+    intended: false,
+    next: { mic: false, system: true },
+  });
+  expect(clearConsent(started.next, "system")).toEqual(initialConsent);
+  expect(setConsent(initialConsent, "mic", false)).toBe(initialConsent);
+  expect(sttOnly).toEqual({ mic: true, system: false });
+  expect(translationOnly).toEqual({ mic: false, system: true });
+  expect(isRemoteTranslation(translationFor(1, { phase: "active" }))).toBe(true);
+  expect(isRemoteTranslation(translationFor(1, { phase: "failed" }))).toBe(false);
+  expect(
+    displayedTranslateConsent(
+      true,
+      initialConsent,
+      "mic",
+      translationFor(1, { phase: "active" }),
+    ),
+  ).toBe(true);
+  expect(
+    displayedTranslateConsent(
+      true,
+      both,
+      "mic",
+      translationFor(1, { phase: "failed" }),
+    ),
+  ).toBe(false);
+  expect(displayedTranslateConsent(false, both, "system", undefined)).toBe(true);
+  expect(
+    displayedTranslateConsent(
+      false,
+      initialConsent,
+      "mic",
+      translationFor(1, { phase: "active" }),
+    ),
+  ).toBe(false);
+
+  const idle: Meter = { ...meter, phase: "idle", peak: 0 };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValueOnce(undefined).mockResolvedValueOnce(events(idle, idle));
+  expect(await applyCaptureChange("mic", true, "0123456789abcdef", true, true)).toEqual({
+    sources: [source(idle), source(idle)],
+    error: undefined,
+    unavailable: false,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(1, "set_capture", {
+    source: "mic",
+    active: true,
+    input: "0123456789abcdef",
+    transcribe: true,
+    translate: true,
+  });
+});
+
+test("translation updates merge independently by session and sequence", () => {
+  const listening = translationFor(1, { sequence: 3, phase: "active" });
+  const updated = translationFor(1, {
+    sequence: 4,
+    phase: "active",
+    segments: [{ segment_id: 7, text: "Siete" }],
+    latency_ms: 50,
+  });
+  const current = latestSources(
+    [source(meter, transcript, listening), source(meter)],
+    [source(meter, transcript, updated), source(meter)],
+  );
+  expect(current[0].translation).toEqual(updated);
+  const stale = latestSources(current, [source(meter, transcript, listening), source(meter)]);
+  expect(stale).toBe(current);
+  const restarted = translationFor(2);
+  const next = latestSources(
+    current,
+    [
+      source({ ...meter, session: 2 }, { ...transcript, session: 2 }, restarted),
+      source(meter),
+    ],
+  );
+  expect(next[0].translation.session).toBe(2);
+  expect(next[0].translation.phase).toBe("off");
 });
 test("one-shot consent prechecks both sources and starting one preserves the other", () => {
   const state = setConsent(setConsent(initialConsent, "mic", true), "system", true);
