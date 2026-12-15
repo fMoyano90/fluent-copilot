@@ -824,11 +824,14 @@ mod tests {
             resolve_key_for(&denied, &OPENAI, None),
             Err(OPENAI_KEYCHAIN_DENIED)
         );
-        assert_eq!(denied.counts(), (0, 0, 0));
+        assert_eq!(denied.counts(), (1, 0, 0));
+        assert_eq!(denied.existence_checks(), 0);
         assert_eq!(
             status_for(&denied, &OPENAI, None).keychain_error,
             Some(OPENAI_KEYCHAIN_DENIED)
         );
+        assert_eq!(denied.existence_checks(), 1);
+        assert_eq!(denied.counts(), (1, 0, 0));
         let failed = FakeStore::with_errors(Some(KeychainError::Failed), None, None);
         assert_eq!(
             resolve_key_for(&failed, &OPENAI, None),
