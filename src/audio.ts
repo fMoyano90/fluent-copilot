@@ -12,6 +12,9 @@ export const phases = {
 };
 
 export interface Meter {
+  session: number;
+  sequence: number;
+  elapsed_ms: number;
   phase: keyof typeof phases;
   input: string | null;
   output: string | null;
@@ -108,25 +111,56 @@ function isMeter(value: unknown): value is Meter {
     m.peak >= 0 &&
     m.peak <= 1 &&
     typeof m.signal_seen === "boolean" &&
-    [m.rate, m.channels, m.frames, m.dropped].every(
+    [m.session, m.sequence, m.elapsed_ms, m.rate, m.channels, m.frames, m.dropped].every(
       (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0,
     ) &&
     (m.error === null || typeof m.error === "string")
   );
 }
 
-export async function audioStatus(): Promise<[Meter, Meter]> {
-  const result = await invoke<unknown>("audio_status");
+interface AudioEvent {
+  source: Source;
+  meter: Meter;
+}
+
+function isEvent(value: unknown, source: Source): value is AudioEvent {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    "source" in value &&
+    value.source === source &&
+    "meter" in value &&
+    isMeter(value.meter) &&
+    (source === "mic" ? value.meter.output : value.meter.input) === null
+  );
+}
+
+export type Meters = [Meter, Meter];
+
+export async function audioStatus(wait = false): Promise<Meters> {
+  const result = await invoke<unknown>("audio_status", { wait });
   if (
     !Array.isArray(result) ||
     result.length !== 2 ||
-    !result.every(isMeter) ||
-    result[0].output !== null ||
-    result[1].input !== null
+    !isEvent(result[0], "mic") ||
+    !isEvent(result[1], "system")
   ) {
     throw new Error("Invalid audio status");
   }
-  return [result[0], result[1]];
+  return [result[0].meter, result[1].meter];
+}
+
+export function latestMeters(previous: Meters | undefined, incoming: Meters): Meters {
+  if (!previous) return incoming;
+  function latest(current: Meter, next: Meter) {
+    return next.session > current.session ||
+      (next.session === current.session && next.sequence > current.sequence)
+      ? next
+      : current;
+  }
+  const mic = latest(previous[0], incoming[0]);
+  const system = latest(previous[1], incoming[1]);
+  return mic === previous[0] && system === previous[1] ? previous : [mic, system];
 }
 
 export function setCapture(source: Source, active: boolean, selected?: string) {

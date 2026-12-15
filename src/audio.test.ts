@@ -1,10 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
-import { audioStatus, microphoneInputs, setCapture, systemOutputs } from "./audio";
+import {
+  audioStatus,
+  latestMeters,
+  type Meter,
+  microphoneInputs,
+  setCapture,
+  systemOutputs,
+} from "./audio";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-const meter = {
+const meter: Meter = {
+  session: 1,
+  sequence: 4,
+  elapsed_ms: 400,
   input: null,
   output: null,
   phase: "running",
@@ -17,6 +27,27 @@ const meter = {
   error: null,
 };
 
+function events(mic: unknown, system: unknown) {
+  return [
+    { source: "mic", meter: mic },
+    { source: "system", meter: system },
+  ];
+}
+
+test("late updates cannot revive stopped sources or overwrite a newer session", () => {
+  const stopped: Meter = { ...meter, sequence: 5, phase: "idle", peak: 0 };
+  const restarted: Meter = { ...meter, session: 2, sequence: 0, phase: "starting" };
+  const current = latestMeters([stopped, meter], [meter, restarted]);
+  expect(current).toEqual([stopped, restarted]);
+  expect(latestMeters(current, [meter, stopped])).toBe(current);
+});
+
+test("waits for changes and rejects misrouted events", async () => {
+  vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter).reverse());
+  await expect(audioStatus(true)).rejects.toThrow("Invalid audio status");
+  expect(invoke).toHaveBeenLastCalledWith("audio_status", { wait: true });
+});
+
 test("system capture explicitly targets an output and can stop after unplugging", async () => {
   const output = "abcdef0123456789";
   expect(() => setCapture("system", true)).toThrow("Select an output");
@@ -28,7 +59,7 @@ test("system capture explicitly targets an output and can stop after unplugging"
   });
   await setCapture("system", false);
   expect(invoke).toHaveBeenLastCalledWith("set_capture", { source: "system", active: false });
-  vi.mocked(invoke).mockResolvedValueOnce([meter, { ...meter, input: output }]);
+  vi.mocked(invoke).mockResolvedValueOnce(events(meter, { ...meter, input: output }));
   await expect(audioStatus()).rejects.toThrow("Invalid audio status");
 });
 
@@ -64,15 +95,22 @@ test("distinguishes missing devices from invalid permission or device data", asy
 
 test("keeps source readings independent and stops only the requested source", async () => {
   const pair = [meter, { ...meter, phase: "idle", peak: 0 }];
-  vi.mocked(invoke).mockResolvedValueOnce(pair);
+  vi.mocked(invoke).mockResolvedValueOnce(events(pair[0], pair[1]));
   expect(await audioStatus()).toEqual(pair);
   await setCapture("mic", false);
   expect(invoke).toHaveBeenLastCalledWith("set_capture", { source: "mic", active: false });
 });
 
 test("rejects invalid meter and state data", async () => {
-  for (const invalid of [{ peak: 2 }, { dropped: -1 }, { phase: "unknown" }]) {
-    vi.mocked(invoke).mockResolvedValueOnce([meter, { ...meter, ...invalid }]);
+  for (const invalid of [
+    { peak: 2 },
+    { dropped: -1 },
+    { phase: "unknown" },
+    { session: -1 },
+    { sequence: 0.5 },
+    { elapsed_ms: NaN },
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(events(meter, { ...meter, ...invalid }));
     await expect(audioStatus()).rejects.toThrow("Invalid audio status");
   }
 });

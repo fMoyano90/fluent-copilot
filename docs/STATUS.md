@@ -6,9 +6,23 @@
 - Adapted `create-tauri-app@4.7.5` React TS template. One local window, static Vite assets, restrictive CSP and only `allow-app-version` for `main`. Rust returns Cargo's version; React validates a numeric triplet before showing readiness.
 - FC-001: public source setup approved under [AGPL-3.0-only](../LICENSE). No binary release.
 
+## FC-020 — realtime engine and IPC
+
+**Implemented; awaiting review and manual acceptance.** Native workers drain separate bounded PCM queues. The UI receives the latest typed meter events, tracks elapsed stream time and ignores older sessions and duplicate or late sequences. Intermediate readings may be skipped by design. PCM stays native.
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0 on macOS Intel: lint, 11 Vitest tests (mock IPC), typecheck, Vite build, rustfmt, Clippy with warnings denied, 16 Rust tests, Cargo check and custom-protocol build. Synthetic stereo tests exercise wraparound, overload and recovery. Worker tests cover cancellation, coalesced notifications and independent restarts. No GUI or hardware run by the agent.
+
+### Manual acceptance pending
+
+Quit older instances and run `./src-tauri/target/debug/fluent-copilot` after the build. Use headphones and authorized practice audio.
+
+1. Start both sources. Confirm separate levels, elapsed times, frames and drop counts for 60 seconds. Pause playback and resume; check the microphone continues.
+2. Stop and restart each source three times while the other runs. The stopped meter should clear its peak and freeze its counters. Only the restarted source should reset time and frames. Watch for stale readings or stuck controls.
+3. Briefly minimize the app during capture. On return verify current levels without replaying old readings. Stop during startup if possible, then quit with both active and verify device release.
+
 ## FC-011 — system audio capture
 
-**PASS — accepted by the maintainer on the tested Intel Mac.** The maintainer confirmed all four manual checks below passed, including independent playback capture with headphones, simultaneous capture for 60 seconds, output recovery, permission restoration and device release on exit. No numerical CPU, memory or dropped-frame readings were supplied. FC-020 has not started.
+**PASS — accepted by the maintainer on the tested Intel Mac.** The maintainer confirmed all four manual checks below passed, including independent playback capture with headphones, simultaneous capture for 60 seconds, output recovery, permission restoration and device release on exit. No numerical CPU, memory or dropped-frame readings were supplied.
 
 - `system_outputs` lists local output names, process-local keys, the current default and any eligibility errors. The selector initially suggests the default; select a supported output explicitly if it is unavailable. Only the Start action opens a tap. This neither routes playback nor changes the macOS default.
 - CPAL 0.18.2 uses CoreAudio process taps on stream 0 of the selected output, including all apps playing there. Duplex outputs and unverified input capabilities are rejected because CPAL could open microphone input. No video, recording, raw audio IPC or new dependency.

@@ -9,6 +9,7 @@ use std::{
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -23,7 +24,7 @@ fn device_key(id: &cpal::DeviceId) -> String {
     )
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
     Mic,
@@ -44,6 +45,9 @@ enum Phase {
 
 #[derive(Clone, Default, Serialize)]
 pub struct Meter {
+    session: u64,
+    sequence: u64,
+    elapsed_ms: u64,
     phase: Phase,
     input: Option<String>,
     output: Option<String>,
@@ -58,6 +62,7 @@ pub struct Meter {
 
 impl Meter {
     fn observe(&mut self, level: f32, stalled: bool) {
+        self.sequence += 1;
         self.peak = level;
         self.signal_seen |= level > 0.0;
         self.phase = if stalled {
@@ -72,6 +77,7 @@ impl Meter {
             return false;
         }
         *self = Self {
+            session: self.session + 1,
             phase: Phase::Starting,
             ..Self::default()
         };
@@ -83,11 +89,13 @@ impl Meter {
             self.phase,
             Phase::Starting | Phase::Running | Phase::Stalled
         ) {
+            self.sequence += 1;
             self.phase = Phase::Stopping;
         }
     }
 
     fn finish(&mut self, result: Result<(), &'static str>) {
+        self.sequence += 1;
         self.peak = 0.0;
         self.error = if self.phase == Phase::Stopping {
             None
@@ -120,7 +128,10 @@ impl Slot {
         &mut self,
         source: Source,
         selected: &str,
-        run: impl FnOnce(&Mutex<Meter>) -> Result<(), &'static str> + Send + 'static,
+        changed: mpsc::SyncSender<()>,
+        run: impl FnOnce(&Mutex<Meter>, &mpsc::SyncSender<()>) -> Result<(), &'static str>
+        + Send
+        + 'static,
     ) -> Result<(), &'static str> {
         let mut status = self.meter.lock().map_err(|_| "Meter unavailable")?;
         if !status.start() {
@@ -132,12 +143,14 @@ impl Slot {
         }
         let meter = Arc::clone(&self.meter);
         let worker = thread::Builder::new().spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&meter)))
-                .unwrap_or(Err("Audio worker stopped unexpectedly. Restart capture."));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&meter, &changed)))
+                    .unwrap_or(Err("Audio worker stopped unexpectedly. Restart capture."));
             meter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .finish(result);
+            let _ = changed.try_send(());
         });
         match worker {
             Ok(handle) => self.worker = Some(handle),
@@ -153,8 +166,29 @@ struct Sessions {
     closing: bool,
 }
 
-#[derive(Default)]
-pub struct Capture(Mutex<Sessions>);
+pub struct Capture {
+    sessions: Mutex<Sessions>,
+    changed: mpsc::SyncSender<()>,
+    pending: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        // A slow UI needs one wakeup, not a backlog of obsolete levels.
+        let (changed, pending) = mpsc::sync_channel(1);
+        Self {
+            sessions: Mutex::default(),
+            changed,
+            pending: Arc::new(Mutex::new(pending)),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct AudioEvent {
+    source: Source,
+    meter: Meter,
+}
 
 fn selection<'a>(
     source: Source,
@@ -173,8 +207,9 @@ fn selection<'a>(
 
 impl Capture {
     pub fn shutdown(&self) {
-        let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.closing = true;
+        let _ = self.changed.try_send(());
         for slot in &sessions.slots {
             slot.stop();
         }
@@ -194,30 +229,59 @@ pub fn set_capture(
     input: Option<String>,
     output: Option<String>,
 ) -> Result<(), &'static str> {
-    let mut sessions = state.0.lock().map_err(|_| "Controls unavailable")?;
+    let mut sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
     if sessions.closing {
         return Err("Window closing");
     }
     let slot = &mut sessions.slots[source as usize];
     if !active {
         slot.stop();
+        let _ = state.changed.try_send(());
         return Ok(());
     }
     let selected = selection(source, input.as_deref(), output.as_deref())?;
     let key = selected.to_owned();
-    slot.start(source, selected, move |meter| measure(source, &key, meter))
+    slot.start(
+        source,
+        selected,
+        state.changed.clone(),
+        move |meter, changed| measure(source, &key, meter, changed),
+    )
 }
 
 #[tauri::command]
-pub fn audio_status(state: tauri::State<'_, Capture>) -> Result<[Meter; 2], &'static str> {
-    let sessions = state.0.lock().map_err(|_| "Controls unavailable")?;
-    let read = |slot: &Slot| {
-        slot.meter
-            .lock()
-            .map(|m| m.clone())
-            .map_err(|_| "Meter unavailable")
-    };
-    Ok([read(&sessions.slots[0])?, read(&sessions.slots[1])?])
+pub async fn audio_status(
+    state: tauri::State<'_, Capture>,
+    wait: bool,
+) -> Result<[AudioEvent; 2], &'static str> {
+    if wait {
+        let pending = Arc::clone(&state.pending);
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(rx) = pending.try_lock() {
+                let _ = rx.recv_timeout(Duration::from_millis(500));
+            }
+        })
+        .await
+        .map_err(|_| "Audio updates unavailable")?;
+    }
+    let sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
+    sessions.snapshot()
+}
+
+impl Sessions {
+    fn snapshot(&self) -> Result<[AudioEvent; 2], &'static str> {
+        let read = |source: Source| {
+            self.slots[source as usize]
+                .meter
+                .lock()
+                .map(|m| AudioEvent {
+                    source,
+                    meter: m.clone(),
+                })
+                .map_err(|_| "Meter unavailable")
+        };
+        Ok([read(Source::Mic)?, read(Source::System)?])
+    }
 }
 
 fn device_error(error: cpal::Error) -> &'static str {
@@ -261,7 +325,12 @@ fn stalled(
     Ok(gap >= Duration::from_secs(2))
 }
 
-fn measure(source: Source, selected: &str, meter: &Mutex<Meter>) -> Result<(), &'static str> {
+fn measure(
+    source: Source,
+    selected: &str,
+    meter: &Mutex<Meter>,
+    changed: &mpsc::SyncSender<()>,
+) -> Result<(), &'static str> {
     if meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping {
         return Ok(());
     }
@@ -326,7 +395,8 @@ fn measure(source: Source, selected: &str, meter: &Mutex<Meter>) -> Result<(), &
         return Ok(());
     }
     stream.play().map_err(stream_error)?;
-    let mut last_data = Instant::now();
+    let started = Instant::now();
+    let mut last_data = started;
     let mut last_access_check = last_data;
     loop {
         thread::park_timeout(Duration::from_millis(100));
@@ -337,19 +407,14 @@ fn measure(source: Source, selected: &str, meter: &Mutex<Meter>) -> Result<(), &
             }
             last_access_check = Instant::now();
         }
-        let count = rx.slots();
-        let chunk = rx.read_chunk(count).map_err(|_| "Audio queue error.")?;
-        let (left, right) = chunk.as_slices();
-        let level = peak(left).max(peak(right));
-        chunk.commit_all();
+        let (count, level) = drain(&mut rx)?;
         let mut status = meter.lock().map_err(|_| "Meter unavailable")?;
-        status.rate = rate;
-        status.channels = channels;
-        status.frames += (count / width) as u64;
-        status.dropped = drops.load(Relaxed);
         if status.phase == Phase::Stopping {
             break;
         }
+        status.rate = rate;
+        status.channels = channels;
+        status.dropped = drops.load(Relaxed);
         match failed.load(Relaxed) {
             0 => (),
             1 => {
@@ -361,17 +426,44 @@ fn measure(source: Source, selected: &str, meter: &Mutex<Meter>) -> Result<(), &
             2 => return Err("Access revoked. Check Privacy & Security and restart capture."),
             _ => return Err("Stream interrupted. Check permissions and reconnect the device."),
         }
-        status.observe(
-            level,
-            stalled(source, &mut last_data, count, Instant::now())?,
-        );
+        let now = Instant::now();
+        status.elapsed_ms = now.duration_since(started).as_millis() as u64;
+        status.frames += (count / width) as u64;
+        status.observe(level, stalled(source, &mut last_data, count, now)?);
+        drop(status);
+        let _ = changed.try_send(());
     }
     Ok(())
+}
+
+fn drain(rx: &mut rtrb::Consumer<f32>) -> Result<(usize, f32), &'static str> {
+    let count = rx.slots();
+    let chunk = rx.read_chunk(count).map_err(|_| "Audio queue error.")?;
+    let (left, right) = chunk.as_slices();
+    let level = peak(left).max(peak(right));
+    chunk.commit_all();
+    Ok((count, level))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_stereo_wraps_recovers_from_overflow_and_drains_once() {
+        let (mut tx, mut rx) = RingBuffer::new(8);
+        let dropped = AtomicU64::new(0);
+        enqueue(&mut tx, &[0.0; 6], 2, &dropped);
+        assert_eq!(drain(&mut rx), Ok((6, 0.0)));
+        // The strongest sample is on the other side of the ring boundary.
+        enqueue(&mut tx, &[0.25, 0.0, 0.0, -0.75], 2, &dropped);
+        enqueue(&mut tx, &[1.0; 6], 2, &dropped);
+        assert_eq!(dropped.load(Relaxed), 3);
+        assert_eq!(drain(&mut rx), Ok((4, 0.75)));
+        assert_eq!(drain(&mut rx), Ok((0, 0.0)));
+        enqueue(&mut tx, &[-0.5, 0.0], 2, &dropped);
+        assert_eq!(drain(&mut rx), Ok((2, 0.5)));
+    }
 
     #[test]
     fn system_start_requires_exactly_one_output_and_no_microphone() {
@@ -385,11 +477,33 @@ mod tests {
     }
 
     #[test]
+    fn slow_reader_receives_latest_state_after_coalesced_worker_exits() {
+        let capture = Capture::default();
+        let mut sessions = capture.sessions.lock().unwrap();
+        for _ in 0..3 {
+            let slot = &mut sessions.slots[0];
+            slot.start(Source::Mic, "mic", capture.changed.clone(), |_, _| {
+                Err("lost")
+            })
+            .unwrap();
+            slot.worker.take().unwrap().join().unwrap();
+        }
+        let pending = capture.pending.lock().unwrap();
+        assert_eq!(pending.try_recv(), Ok(()));
+        assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Empty));
+        let [mic, system] = sessions.snapshot().unwrap();
+        assert_eq!(mic.meter.session, 3);
+        assert_eq!(mic.meter.phase, Phase::Failed);
+        assert_eq!(system.meter.session, 0);
+    }
+
+    #[test]
     fn output_failure_and_restart_leave_microphone_running() {
         let mut mic = Slot::default();
         let mut system = Slot::default();
         let (ready, signal) = std::sync::mpsc::sync_channel(1);
-        mic.start(Source::Mic, "mic", move |meter| {
+        let (changed, _pending) = mpsc::sync_channel(1);
+        mic.start(Source::Mic, "mic", changed.clone(), move |meter, _| {
             meter.lock().unwrap().observe(0.4, false);
             ready.send(()).unwrap();
             while meter.lock().unwrap().phase != Phase::Stopping {
@@ -400,11 +514,15 @@ mod tests {
         .unwrap();
         signal.recv_timeout(Duration::from_secs(2)).unwrap();
         system
-            .start(Source::System, "one", |_| Err(system::DENIED))
+            .start(Source::System, "one", changed.clone(), |_, _| {
+                Err(system::DENIED)
+            })
             .unwrap();
         system.worker.take().unwrap().join().unwrap();
         assert_eq!(system.meter.lock().unwrap().phase, Phase::Failed);
-        system.start(Source::System, "two", |_| Ok(())).unwrap();
+        system
+            .start(Source::System, "two", changed, |_, _| Ok(()))
+            .unwrap();
         system.worker.take().unwrap().join().unwrap();
         let output = system.meter.lock().unwrap();
         assert_eq!(output.output.as_deref(), Some("two"));
@@ -438,10 +556,10 @@ mod tests {
         let capture = Capture::default();
         let (ready, signals) = std::sync::mpsc::sync_channel(2);
         {
-            let mut sessions = capture.0.lock().unwrap();
+            let mut sessions = capture.sessions.lock().unwrap();
             for (slot, source) in sessions.slots.iter_mut().zip([Source::Mic, Source::System]) {
                 let ready = ready.clone();
-                slot.start(source, "test", move |meter| {
+                slot.start(source, "test", capture.changed.clone(), move |meter, _| {
                     meter.lock().unwrap().observe(0.25, false);
                     ready.send(()).unwrap();
                     thread::park_timeout(Duration::from_secs(2));
@@ -451,7 +569,10 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-                assert!(slot.start(source, "test", |_| Ok(())).is_err());
+                assert!(
+                    slot.start(source, "test", capture.changed.clone(), |_, _| Ok(()))
+                        .is_err()
+                );
             }
         }
         for _ in 0..2 {
@@ -459,7 +580,7 @@ mod tests {
         }
         capture.shutdown();
         capture.shutdown();
-        let sessions = capture.0.lock().unwrap();
+        let sessions = capture.sessions.lock().unwrap();
         assert!(sessions.closing);
         for slot in &sessions.slots {
             assert!(slot.worker.is_none());
@@ -494,14 +615,23 @@ mod tests {
         assert_eq!(m.phase, Phase::Idle);
         assert!(m.start());
         assert!(!m.start());
+        let session = m.session;
+        m.observe(0.5, false);
+        let running = m.sequence;
         m.stop();
+        assert!(m.sequence > running);
+        let stopping = m.sequence;
         m.stop();
+        assert_eq!(m.sequence, stopping);
         assert_eq!(m.phase, Phase::Stopping);
         assert!(!m.start());
         m.frames = 30;
         m.finish(Ok(()));
+        assert!(m.sequence > stopping);
         assert_eq!(m.frames, 30);
         assert!(m.start());
+        assert!(m.session > session);
+        assert_eq!(m.sequence, 0);
         assert_eq!(m.frames, 0);
         m.finish(Err("denied"));
         assert_eq!(m.phase, Phase::Failed);
