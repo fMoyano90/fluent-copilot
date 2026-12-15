@@ -1,0 +1,1905 @@
+use crate::audio::Notifier;
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{
+        self as ws,
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::{Message, WebSocketConfig},
+    },
+};
+
+const ENDPOINT: &str = "wss://api.deepgram.com/v1/listen";
+const KEY_ENV: &str = "DEEPGRAM_API_KEY";
+pub(crate) const KEY_MISSING: &str =
+    "Set DEEPGRAM_API_KEY in the environment before enabling transcription.";
+pub(crate) const KEY_INVALID: &str = "DEEPGRAM_API_KEY contains invalid characters.";
+pub(crate) const KEY_REJECTED: &str = "Deepgram rejected the API key. Check DEEPGRAM_API_KEY.";
+const MAX_RECONNECTS: u8 = 3;
+const MAX_FINALS: usize = 100;
+const MAX_DEDUPE_KEYS: usize = 512;
+const MAX_TEXT_CHARS: usize = 4096;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+const AUDIO_QUEUE_CHUNKS: usize = 8;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_BASE: Duration = Duration::from_millis(300);
+const PING_INTERVAL: Duration = Duration::from_secs(1);
+const WATCHDOG: Duration = Duration::from_secs(3);
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(8);
+const KEEPALIVE: &str = r#"{"type":"KeepAlive"}"#;
+const LOST_AFTER_RETRIES: &str = "Transcription connection lost after retries. Stop and restart.";
+const PROVIDER_ERROR: &str = "Deepgram reported a streaming error.";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TranscribePhase {
+    #[default]
+    Off,
+    Connecting,
+    Listening,
+    Reconnecting,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct FinalSegment {
+    pub(crate) id: u64,
+    pub(crate) text: String,
+    pub(crate) start_ms: u64,
+    pub(crate) duration_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct Transcript {
+    pub(crate) session: u64,
+    pub(crate) sequence: u64,
+    pub(crate) phase: TranscribePhase,
+    pub(crate) partial: Option<String>,
+    pub(crate) finals: Vec<FinalSegment>,
+    pub(crate) error: Option<&'static str>,
+    pub(crate) reconnects: u8,
+    pub(crate) dropped_frames: u64,
+    pub(crate) latency_ms: Option<u64>,
+    #[serde(skip)]
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Dedupe {
+    seen: HashSet<(u64, u64)>,
+    order: VecDeque<(u64, u64)>,
+}
+
+impl Dedupe {
+    fn insert(&mut self, key: (u64, u64)) -> bool {
+        if !self.seen.insert(key) {
+            return false;
+        }
+        self.order.push_back(key);
+        if self.order.len() > MAX_DEDUPE_KEYS
+            && let Some(old) = self.order.pop_front()
+        {
+            self.seen.remove(&old);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedResult {
+    is_final: bool,
+    start_ms: u64,
+    duration_ms: u64,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ProviderMessage {
+    Result(ParsedResult),
+    Error,
+    Ignored,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Frame {
+    Text(String),
+    Activity,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectFailure {
+    Auth,
+    RateLimit,
+    Config,
+    Redirect,
+    Network,
+}
+
+impl ConnectFailure {
+    fn retryable(self) -> bool {
+        matches!(self, Self::Network)
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Auth => KEY_REJECTED,
+            Self::RateLimit => "Deepgram rate limit reached. Retry later.",
+            Self::Config => "Deepgram rejected the streaming configuration.",
+            Self::Redirect => "Deepgram redirected the connection. Redirects are not allowed.",
+            Self::Network => LOST_AFTER_RETRIES,
+        }
+    }
+}
+
+struct ListenRequest {
+    url: String,
+    key: String,
+}
+
+#[allow(async_fn_in_trait)]
+trait ListenReader {
+    async fn next(&mut self) -> Frame;
+}
+
+#[allow(async_fn_in_trait)]
+trait ListenWriter {
+    async fn send_audio(&mut self, bytes: &[u8]) -> Result<(), ()>;
+    async fn send_control(&mut self, text: &'static str) -> Result<(), ()>;
+    async fn send_ping(&mut self) -> Result<(), ()>;
+}
+
+#[allow(async_fn_in_trait)]
+trait ListenProvider {
+    type Reader: ListenReader;
+    type Writer: ListenWriter;
+
+    async fn connect(
+        &self,
+        request: &ListenRequest,
+    ) -> Result<(Self::Reader, Self::Writer), ConnectFailure>;
+}
+
+struct Deepgram;
+
+struct DeepgramReader {
+    stream: futures_util::stream::SplitStream<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    >,
+}
+
+struct DeepgramWriter {
+    sink: futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Message,
+    >,
+}
+
+impl ListenReader for DeepgramReader {
+    async fn next(&mut self) -> Frame {
+        match self.stream.next().await {
+            Some(Ok(Message::Text(text))) => Frame::Text(text.to_string()),
+            Some(Ok(Message::Binary(_)))
+            | Some(Ok(Message::Ping(_)))
+            | Some(Ok(Message::Pong(_)))
+            | Some(Ok(Message::Frame(_))) => Frame::Activity,
+            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Frame::Closed,
+        }
+    }
+}
+
+impl ListenWriter for DeepgramWriter {
+    async fn send_audio(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        self.sink
+            .send(Message::binary(bytes.to_vec()))
+            .await
+            .map_err(|_| ())
+    }
+
+    async fn send_control(&mut self, text: &'static str) -> Result<(), ()> {
+        self.sink.send(Message::text(text)).await.map_err(|_| ())
+    }
+
+    async fn send_ping(&mut self) -> Result<(), ()> {
+        self.sink
+            .send(Message::Ping(Vec::new().into()))
+            .await
+            .map_err(|_| ())
+    }
+}
+
+fn authorization_header(key: &str) -> Result<HeaderValue, ConnectFailure> {
+    let mut value =
+        HeaderValue::from_str(&format!("Token {key}")).map_err(|_| ConnectFailure::Auth)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn connect_failure(error: ws::Error) -> ConnectFailure {
+    match error {
+        ws::Error::Http(response) => match response.status().as_u16() {
+            401 | 403 => ConnectFailure::Auth,
+            400 | 404 => ConnectFailure::Config,
+            429 => ConnectFailure::RateLimit,
+            300..=399 => ConnectFailure::Redirect,
+            _ => ConnectFailure::Network,
+        },
+        _ => ConnectFailure::Network,
+    }
+}
+
+impl ListenProvider for Deepgram {
+    type Reader = DeepgramReader;
+    type Writer = DeepgramWriter;
+
+    async fn connect(
+        &self,
+        request: &ListenRequest,
+    ) -> Result<(Self::Reader, Self::Writer), ConnectFailure> {
+        #[allow(deprecated)] // ring is the single pinned provider feature for rustls.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut http = request
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| ConnectFailure::Config)?;
+        http.headers_mut()
+            .insert("Authorization", authorization_header(&request.key)?);
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(1 << 20))
+            .max_frame_size(Some(1 << 20));
+        let (socket, _) = connect_async_with_config(http, Some(config), true)
+            .await
+            .map_err(connect_failure)?;
+        let (sink, stream) = socket.split();
+        Ok((DeepgramReader { stream }, DeepgramWriter { sink }))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RetryPolicy {
+    max_reconnects: u8,
+    connect_timeout: Duration,
+    send_timeout: Duration,
+    retry_base: Duration,
+    ping_interval: Duration,
+    watchdog: Duration,
+    keepalive_after: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_reconnects: MAX_RECONNECTS,
+            connect_timeout: CONNECT_TIMEOUT,
+            send_timeout: SEND_TIMEOUT,
+            retry_base: RETRY_BASE,
+            ping_interval: PING_INTERVAL,
+            watchdog: WATCHDOG,
+            keepalive_after: KEEPALIVE_AFTER,
+        }
+    }
+}
+
+struct AudioChunk {
+    bytes: Vec<u8>,
+    frames: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct Cancel {
+    stopped: Arc<Mutex<bool>>,
+    wake: watch::Sender<bool>,
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        let (wake, _) = watch::channel(false);
+        Self {
+            stopped: Arc::new(Mutex::new(false)),
+            wake,
+        }
+    }
+}
+
+impl Cancel {
+    pub(crate) fn cancel(&self) {
+        {
+            let mut stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+        }
+        let _ = self.wake.send_replace(true);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.wake.subscribe()
+    }
+
+    // Stop takes the same short lock before returning, so no enqueue can start after it.
+    fn run_if_active(&self, run: impl FnOnce()) -> bool {
+        let stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped {
+            return false;
+        }
+        run();
+        true
+    }
+}
+
+pub(crate) struct Session {
+    audio: mpsc::Sender<AudioChunk>,
+    cancel: Cancel,
+    thread: Option<JoinHandle<()>>,
+    transcript: Arc<Mutex<Transcript>>,
+    notifier: Notifier,
+    session: u64,
+}
+
+impl Session {
+    pub(crate) fn start(
+        session: u64,
+        sample_rate: u32,
+        transcript: Arc<Mutex<Transcript>>,
+        notifier: Notifier,
+        cancel: Cancel,
+    ) -> Option<Self> {
+        Self::start_with_key(
+            session,
+            sample_rate,
+            transcript,
+            notifier,
+            cancel,
+            api_key(),
+        )
+    }
+
+    fn start_with_key(
+        session: u64,
+        sample_rate: u32,
+        transcript: Arc<Mutex<Transcript>>,
+        notifier: Notifier,
+        cancel: Cancel,
+        key: Result<String, &'static str>,
+    ) -> Option<Self> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let key = match key {
+            Ok(key) => key,
+            Err(message) => {
+                mutate(
+                    &transcript,
+                    session,
+                    |t| t.fail(session, message),
+                    &notifier,
+                );
+                return None;
+            }
+        };
+        let request = ListenRequest {
+            url: listen_url(sample_rate),
+            key,
+        };
+        let (audio, audio_rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
+        let worker_state = Arc::clone(&transcript);
+        let worker_notifier = notifier.clone();
+        let worker_cancel = cancel.clone();
+        let fallback_state = Arc::clone(&transcript);
+        let fallback_notifier = notifier.clone();
+        let spawn = thread::Builder::new()
+            .name("deepgram-stt".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        mutate(
+                            &worker_state,
+                            session,
+                            |t| t.fail(session, "Could not start transcription worker."),
+                            &worker_notifier,
+                        );
+                        return;
+                    };
+                    runtime.block_on(run_session(
+                        Deepgram,
+                        request,
+                        audio_rx,
+                        worker_cancel,
+                        worker_state,
+                        worker_notifier,
+                        session,
+                        sample_rate,
+                        RetryPolicy::default(),
+                    ));
+                }));
+                if outcome.is_err() {
+                    mutate(
+                        &fallback_state,
+                        session,
+                        |t| t.fail(session, "Transcription worker stopped unexpectedly."),
+                        &fallback_notifier,
+                    );
+                }
+            });
+        match spawn {
+            Ok(thread) => Some(Self {
+                audio,
+                cancel,
+                thread: Some(thread),
+                transcript,
+                notifier,
+                session,
+            }),
+            Err(_) => {
+                mutate(
+                    &transcript,
+                    session,
+                    |t| t.fail(session, "Could not start transcription worker."),
+                    &notifier,
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn push_samples(&self, data: &[f32], channels: usize) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let (bytes, frames) = linear16_mono(data, channels);
+        if frames == 0 {
+            return;
+        }
+        let chunk = AudioChunk {
+            bytes,
+            frames: frames as u32,
+        };
+        self.cancel
+            .run_if_active(|| match self.audio.try_send(chunk) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    mutate(
+                        &self.transcript,
+                        self.session,
+                        |t| t.add_dropped(self.session, frames as u64),
+                        &self.notifier,
+                    );
+                }
+                // The receiver has already ended; late capture samples are discarded.
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            });
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn linear16_mono(data: &[f32], channels: usize) -> (Vec<u8>, usize) {
+    if channels == 0 {
+        return (Vec::new(), 0);
+    }
+    let frames = data.len() / channels;
+    let mut bytes = Vec::with_capacity(frames * 2);
+    for frame in data.chunks_exact(channels) {
+        let mono = frame.iter().copied().sum::<f32>() / channels as f32;
+        let sample = (mono.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    (bytes, frames)
+}
+
+pub(crate) fn check_key(value: Option<&str>) -> Result<String, &'static str> {
+    let key = value.map(str::trim).unwrap_or_default();
+    if key.is_empty() {
+        return Err(KEY_MISSING);
+    }
+    if key.len() > 512 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(KEY_INVALID);
+    }
+    Ok(key.to_owned())
+}
+
+fn api_key() -> Result<String, &'static str> {
+    let value = std::env::var(KEY_ENV).ok();
+    check_key(value.as_deref())
+}
+
+pub(crate) fn check_ready() -> Result<(), &'static str> {
+    api_key().map(|_| ())
+}
+
+fn listen_url(sample_rate: u32) -> String {
+    format!(
+        "{ENDPOINT}?model=nova-3&language=en&encoding=linear16&sample_rate={sample_rate}&channels=1&interim_results=true&smart_format=true&mip_opt_out=true"
+    )
+}
+
+fn clamp_text(text: &str) -> String {
+    text.trim().chars().take(MAX_TEXT_CHARS).collect()
+}
+
+fn parse_millis(value: Option<&serde_json::Value>) -> Option<u64> {
+    let seconds = value?.as_f64()?;
+    if !seconds.is_finite() || seconds < 0.0 {
+        return None;
+    }
+    let millis = (seconds * 1000.0).round();
+    if !millis.is_finite() || millis < 0.0 || millis > MAX_SAFE_INTEGER as f64 {
+        return None;
+    }
+    Some(millis as u64)
+}
+
+fn parse_result(value: &serde_json::Value) -> Option<ParsedResult> {
+    let is_final = value
+        .get("is_final")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let start_ms = parse_millis(value.get("start"))?;
+    let duration_ms = parse_millis(value.get("duration"))?;
+    let transcript = value
+        .get("channel")?
+        .get("alternatives")?
+        .as_array()?
+        .first()?
+        .get("transcript")?
+        .as_str()?;
+    Some(ParsedResult {
+        is_final,
+        start_ms,
+        duration_ms,
+        text: clamp_text(transcript),
+    })
+}
+
+fn parse_message(raw: &str) -> ProviderMessage {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return ProviderMessage::Ignored;
+    };
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("Results") => parse_result(&value)
+            .map(ProviderMessage::Result)
+            .unwrap_or(ProviderMessage::Ignored),
+        Some("Error") => ProviderMessage::Error,
+        _ => ProviderMessage::Ignored,
+    }
+}
+
+impl Transcript {
+    pub(crate) fn start_session(&mut self, session: u64) {
+        *self = Self {
+            session,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn stop(&mut self, session: u64) -> bool {
+        if self.session != session {
+            return false;
+        }
+        self.closed = true;
+        if self.phase == TranscribePhase::Off {
+            return false;
+        }
+        self.phase = TranscribePhase::Off;
+        self.partial = None;
+        self.error = None;
+        self.touch();
+        true
+    }
+
+    fn touch(&mut self) {
+        self.sequence = self.sequence.wrapping_add(1);
+    }
+
+    fn active(&self, session: u64) -> bool {
+        self.session == session
+            && !matches!(self.phase, TranscribePhase::Off | TranscribePhase::Failed)
+    }
+
+    pub(crate) fn begin(&mut self, session: u64) -> bool {
+        if self.session != session || self.phase != TranscribePhase::Off || self.closed {
+            return false;
+        }
+        self.phase = TranscribePhase::Connecting;
+        self.touch();
+        true
+    }
+
+    fn ready(&self, session: u64) -> bool {
+        self.session == session && self.phase == TranscribePhase::Connecting && !self.closed
+    }
+
+    fn listening(&mut self, session: u64) -> bool {
+        if !self.active(session) {
+            return false;
+        }
+        let changed = self.phase != TranscribePhase::Listening
+            || self.partial.is_some()
+            || self.error.is_some()
+            || self.latency_ms.is_some();
+        if changed {
+            self.phase = TranscribePhase::Listening;
+            self.partial = None;
+            self.error = None;
+            self.latency_ms = None;
+            self.touch();
+        }
+        changed
+    }
+
+    fn reconnecting(&mut self, session: u64, attempt: u8) -> bool {
+        if !self.active(session) {
+            return false;
+        }
+        self.phase = TranscribePhase::Reconnecting;
+        self.reconnects = attempt;
+        self.partial = None;
+        self.error = None;
+        self.latency_ms = None;
+        self.touch();
+        true
+    }
+
+    pub(crate) fn fail(&mut self, session: u64, message: &'static str) -> bool {
+        if self.session != session || self.closed || self.phase == TranscribePhase::Off {
+            return false;
+        }
+        if self.phase == TranscribePhase::Failed && self.error == Some(message) {
+            return false;
+        }
+        self.phase = TranscribePhase::Failed;
+        self.partial = None;
+        self.error = Some(message);
+        self.touch();
+        true
+    }
+
+    fn provider_error(&mut self, session: u64) -> bool {
+        if !self.active(session) || self.error == Some(PROVIDER_ERROR) {
+            return false;
+        }
+        self.error = Some(PROVIDER_ERROR);
+        self.touch();
+        true
+    }
+
+    fn add_dropped(&mut self, session: u64, frames: u64) -> bool {
+        if !self.active(session) || frames == 0 {
+            return false;
+        }
+        self.dropped_frames = self.dropped_frames.saturating_add(frames);
+        self.touch();
+        true
+    }
+
+    fn apply_result(
+        &mut self,
+        session: u64,
+        result: ParsedResult,
+        sent_ms: u64,
+        dedupe: &mut Dedupe,
+    ) -> bool {
+        if self.session != session || self.phase != TranscribePhase::Listening {
+            return false;
+        }
+        if result.is_final {
+            if result.text.is_empty() {
+                let mut changed = false;
+                if self.partial.is_some() {
+                    self.partial = None;
+                    changed = true;
+                }
+                if self.error.is_some() {
+                    self.error = None;
+                    changed = true;
+                }
+                if changed {
+                    self.touch();
+                }
+                return changed;
+            }
+            // Segment identity is provider timing within this connection, never its text.
+            if !dedupe.insert((result.start_ms, result.duration_ms)) {
+                return false;
+            }
+            if self.finals.len() >= MAX_FINALS {
+                self.finals.remove(0);
+            }
+            self.partial = None;
+            self.error = None;
+            self.touch();
+            let id = self.sequence;
+            self.finals.push(FinalSegment {
+                id,
+                text: result.text,
+                start_ms: result.start_ms,
+                duration_ms: result.duration_ms,
+            });
+            true
+        } else {
+            let end_ms = result.start_ms.saturating_add(result.duration_ms);
+            let latency_ms = sent_ms.saturating_sub(end_ms);
+            let partial = if result.text.is_empty() {
+                None
+            } else {
+                Some(result.text)
+            };
+            let changed = self.partial != partial
+                || self.latency_ms != Some(latency_ms)
+                || self.error.is_some();
+            if changed {
+                self.partial = partial;
+                self.latency_ms = Some(latency_ms);
+                self.error = None;
+                self.touch();
+            }
+            changed
+        }
+    }
+}
+
+fn mutate(
+    transcript: &Mutex<Transcript>,
+    _session: u64,
+    change: impl FnOnce(&mut Transcript) -> bool,
+    notifier: &Notifier,
+) -> bool {
+    let changed = {
+        let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut state)
+    };
+    if changed {
+        notifier.signal();
+    }
+    changed
+}
+
+fn retry_delay(policy: &RetryPolicy, attempt: u8) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    policy.retry_base.saturating_mul(1 << shift)
+}
+
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_or_cancel(duration: Duration, cancel: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel) => false,
+        _ = tokio::time::sleep(duration) => true,
+    }
+}
+
+fn discard_queued(
+    audio: &mut mpsc::Receiver<AudioChunk>,
+    transcript: &Mutex<Transcript>,
+    session: u64,
+    notifier: &Notifier,
+) {
+    let mut frames = 0u64;
+    while let Ok(chunk) = audio.try_recv() {
+        frames = frames.saturating_add(u64::from(chunk.frames));
+    }
+    if frames > 0 {
+        mutate(
+            transcript,
+            session,
+            |t| t.add_dropped(session, frames),
+            notifier,
+        );
+    }
+}
+
+fn handle_provider_text(
+    raw: &str,
+    session: u64,
+    dedupe: &mut Dedupe,
+    sent_samples: u64,
+    sample_rate: u32,
+    transcript: &Mutex<Transcript>,
+    notifier: &Notifier,
+) {
+    let message = parse_message(raw);
+    if matches!(message, ProviderMessage::Ignored) {
+        return;
+    }
+    let sent_ms = sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
+    let changed = {
+        let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+        match message {
+            ProviderMessage::Result(result) => state.apply_result(session, result, sent_ms, dedupe),
+            ProviderMessage::Error => state.provider_error(session),
+            ProviderMessage::Ignored => false,
+        }
+    };
+    if changed {
+        notifier.signal();
+    }
+}
+
+enum RetryWait {
+    Go,
+    Cancelled,
+    Exhausted,
+}
+
+async fn retry_wait(
+    reconnects: &mut u8,
+    policy: &RetryPolicy,
+    cancel: &mut watch::Receiver<bool>,
+    transcript: &Mutex<Transcript>,
+    session: u64,
+    notifier: &Notifier,
+) -> RetryWait {
+    if *reconnects >= policy.max_reconnects {
+        return RetryWait::Exhausted;
+    }
+    *reconnects = reconnects.saturating_add(1);
+    let attempt = *reconnects;
+    mutate(
+        transcript,
+        session,
+        |t| t.reconnecting(session, attempt),
+        notifier,
+    );
+    if wait_or_cancel(retry_delay(policy, attempt), cancel).await {
+        RetryWait::Go
+    } else {
+        RetryWait::Cancelled
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session<P: ListenProvider>(
+    provider: P,
+    request: ListenRequest,
+    mut audio: mpsc::Receiver<AudioChunk>,
+    cancel: Cancel,
+    transcript: Arc<Mutex<Transcript>>,
+    notifier: Notifier,
+    session: u64,
+    sample_rate: u32,
+    policy: RetryPolicy,
+) {
+    let mut cancel = cancel.subscribe();
+    let ready = {
+        let state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+        state.ready(session)
+    };
+    if !ready {
+        return;
+    }
+    if *cancel.borrow() {
+        mutate(&transcript, session, |t| t.stop(session), &notifier);
+        return;
+    }
+    let mut reconnects: u8 = 0;
+    loop {
+        let connecting = provider.connect(&request);
+        tokio::pin!(connecting);
+        let attempt = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel) => {
+                mutate(&transcript, session, |t| t.stop(session), &notifier);
+                return;
+            }
+            result = tokio::time::timeout(policy.connect_timeout, &mut connecting) => result,
+        };
+        let (mut reader, mut writer) = match attempt {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(failure)) => {
+                discard_queued(&mut audio, &transcript, session, &notifier);
+                if !failure.retryable() {
+                    mutate(
+                        &transcript,
+                        session,
+                        |t| t.fail(session, failure.message()),
+                        &notifier,
+                    );
+                    return;
+                }
+                match retry_wait(
+                    &mut reconnects,
+                    &policy,
+                    &mut cancel,
+                    &transcript,
+                    session,
+                    &notifier,
+                )
+                .await
+                {
+                    RetryWait::Go => continue,
+                    RetryWait::Cancelled => {
+                        mutate(&transcript, session, |t| t.stop(session), &notifier);
+                        return;
+                    }
+                    RetryWait::Exhausted => {
+                        mutate(
+                            &transcript,
+                            session,
+                            |t| t.fail(session, LOST_AFTER_RETRIES),
+                            &notifier,
+                        );
+                        return;
+                    }
+                }
+            }
+            Err(_) => {
+                discard_queued(&mut audio, &transcript, session, &notifier);
+                match retry_wait(
+                    &mut reconnects,
+                    &policy,
+                    &mut cancel,
+                    &transcript,
+                    session,
+                    &notifier,
+                )
+                .await
+                {
+                    RetryWait::Go => continue,
+                    RetryWait::Cancelled => {
+                        mutate(&transcript, session, |t| t.stop(session), &notifier);
+                        return;
+                    }
+                    RetryWait::Exhausted => {
+                        mutate(
+                            &transcript,
+                            session,
+                            |t| t.fail(session, LOST_AFTER_RETRIES),
+                            &notifier,
+                        );
+                        return;
+                    }
+                }
+            }
+        };
+        // Never replay audio captured before this connection was open.
+        discard_queued(&mut audio, &transcript, session, &notifier);
+        mutate(&transcript, session, |t| t.listening(session), &notifier);
+        let mut dedupe = Dedupe::default();
+        let mut sent_samples: u64 = 0;
+        let mut last_received = Instant::now();
+        let mut last_audio_sent = Instant::now();
+        let mut ticker = interval_at(Instant::now() + policy.ping_interval, policy.ping_interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut disconnected = false;
+        while !disconnected {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel) => {
+                    mutate(&transcript, session, |t| t.stop(session), &notifier);
+                    return;
+                }
+                frame = reader.next() => {
+                    match frame {
+                        Frame::Text(text) => {
+                            last_received = Instant::now();
+                            handle_provider_text(
+                                &text,
+                                session,
+                                &mut dedupe,
+                                sent_samples,
+                                sample_rate,
+                                &transcript,
+                                &notifier,
+                            );
+                        }
+                        Frame::Activity => last_received = Instant::now(),
+                        Frame::Closed => disconnected = true,
+                    }
+                }
+                chunk = audio.recv() => {
+                    let Some(chunk) = chunk else {
+                        mutate(&transcript, session, |t| t.stop(session), &notifier);
+                        return;
+                    };
+                    let sending = writer.send_audio(&chunk.bytes);
+                    tokio::pin!(sending);
+                    let result = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel) => {
+                            mutate(&transcript, session, |t| t.stop(session), &notifier);
+                            return;
+                        }
+                        result = tokio::time::timeout(policy.send_timeout, &mut sending) => result,
+                    };
+                    if matches!(result, Ok(Ok(()))) {
+                        sent_samples = sent_samples.saturating_add(u64::from(chunk.frames));
+                        last_audio_sent = Instant::now();
+                    } else {
+                        disconnected = true;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let now = Instant::now();
+                    if now.duration_since(last_received) >= policy.watchdog {
+                        disconnected = true;
+                        continue;
+                    }
+                    let keepalive = now.duration_since(last_audio_sent) >= policy.keepalive_after;
+                    let sending = async {
+                        writer.send_ping().await?;
+                        if keepalive {
+                            writer.send_control(KEEPALIVE).await?;
+                        }
+                        Ok::<(), ()>(())
+                    };
+                    tokio::pin!(sending);
+                    let result = tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel) => {
+                            mutate(&transcript, session, |t| t.stop(session), &notifier);
+                            return;
+                        }
+                        result = tokio::time::timeout(policy.send_timeout, &mut sending) => result,
+                    };
+                    if !matches!(result, Ok(Ok(()))) {
+                        disconnected = true;
+                    }
+                }
+            }
+        }
+        drop(reader);
+        drop(writer);
+        discard_queued(&mut audio, &transcript, session, &notifier);
+        match retry_wait(
+            &mut reconnects,
+            &policy,
+            &mut cancel,
+            &transcript,
+            session,
+            &notifier,
+        )
+        .await
+        {
+            RetryWait::Go => {}
+            RetryWait::Cancelled => {
+                mutate(&transcript, session, |t| t.stop(session), &notifier);
+                return;
+            }
+            RetryWait::Exhausted => {
+                mutate(
+                    &transcript,
+                    session,
+                    |t| t.fail(session, LOST_AFTER_RETRIES),
+                    &notifier,
+                );
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    fn started(session: u64) -> (Arc<Mutex<Transcript>>, Notifier) {
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        state.lock().unwrap().start_session(session);
+        let notifier = Notifier::default();
+        mutate(&state, session, |t| t.begin(session), &notifier);
+        mutate(&state, session, |t| t.listening(session), &notifier);
+        (state, notifier)
+    }
+
+    fn result_json(final_: bool, start: f64, duration: f64, text: &str) -> String {
+        format!(
+            r#"{{"type":"Results","start":{start},"duration":{duration},"is_final":{final_},"channel":{{"alternatives":[{{"transcript":"{text}"}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn provider_messages_are_parsed_and_unknown_or_malformed_ones_are_ignored() {
+        let parsed = parse_message(&result_json(false, 0.25, 0.5, "hello"));
+        assert_eq!(
+            parsed,
+            ProviderMessage::Result(ParsedResult {
+                is_final: false,
+                start_ms: 250,
+                duration_ms: 500,
+                text: "hello".into(),
+            })
+        );
+        assert_eq!(
+            parse_message(r#"{"type":"Error","variant":"SchemaError","description":"raw"}"#),
+            ProviderMessage::Error
+        );
+        assert_eq!(
+            parse_message(r#"{"type":"Metadata","duration":0}"#),
+            ProviderMessage::Ignored
+        );
+        assert_eq!(parse_message("not json"), ProviderMessage::Ignored);
+        assert_eq!(
+            parse_message(r#"{"type":"Results","start":-1,"duration":1}"#),
+            ProviderMessage::Ignored
+        );
+        for huge in ["1e30", "1e16", "9007199254740992"] {
+            assert_eq!(
+                parse_message(&format!(
+                    r#"{{"type":"Results","start":{huge},"duration":0.1,"channel":{{"alternatives":[{{"transcript":"x"}}]}}}}"#
+                )),
+                ProviderMessage::Ignored,
+                "unsafe timestamp {huge} must be rejected before IPC"
+            );
+            assert_eq!(
+                parse_message(&format!(
+                    r#"{{"type":"Results","start":0.1,"duration":{huge},"channel":{{"alternatives":[{{"transcript":"x"}}]}}}}"#
+                )),
+                ProviderMessage::Ignored
+            );
+        }
+        assert_eq!(
+            parse_message(r#"{"type":"Results","start":0,"duration":1}"#),
+            ProviderMessage::Ignored
+        );
+        let parsed = parse_message(&result_json(true, 0.0, 1.0, "x"));
+        let ProviderMessage::Result(r) = parsed else {
+            panic!("expected result");
+        };
+        assert!(r.is_final);
+        assert_eq!(r.text, "x");
+    }
+
+    #[test]
+    fn finals_dedupe_by_segment_timing_not_text_and_latency_uses_interim_cursor() {
+        let (state, notifier) = started(1);
+        let mut dedupe = Dedupe::default();
+        let mut t = state.lock().unwrap();
+        assert!(t.apply_result(
+            1,
+            ParsedResult {
+                is_final: false,
+                start_ms: 100,
+                duration_ms: 200,
+                text: "helo".into(),
+            },
+            500,
+            &mut dedupe,
+        ));
+        assert_eq!(t.partial.as_deref(), Some("helo"));
+        assert_eq!(t.latency_ms, Some(200));
+        assert!(t.apply_result(
+            1,
+            ParsedResult {
+                is_final: true,
+                start_ms: 100,
+                duration_ms: 200,
+                text: "hello".into(),
+            },
+            900,
+            &mut dedupe,
+        ));
+        assert_eq!(t.partial, None);
+        assert_eq!(t.latency_ms, Some(200), "finals do not update interim lag");
+        assert_eq!(t.finals.len(), 1);
+        assert_eq!(t.finals[0].text, "hello");
+        let first_id = t.finals[0].id;
+        // Duplicate final for the same segment is ignored even if text changed.
+        assert!(!t.apply_result(
+            1,
+            ParsedResult {
+                is_final: true,
+                start_ms: 100,
+                duration_ms: 200,
+                text: "hello.".into(),
+            },
+            900,
+            &mut dedupe,
+        ));
+        assert_eq!(t.finals.len(), 1);
+        // The same spoken words at another time are a distinct segment.
+        assert!(t.apply_result(
+            1,
+            ParsedResult {
+                is_final: true,
+                start_ms: 800,
+                duration_ms: 300,
+                text: "hello".into(),
+            },
+            1400,
+            &mut dedupe,
+        ));
+        assert_eq!(t.finals.len(), 2);
+        assert_ne!(t.finals[1].id, first_id);
+        assert_eq!(t.finals[1].start_ms, 800);
+        assert!(t.apply_result(
+            1,
+            ParsedResult {
+                is_final: false,
+                start_ms: 1200,
+                duration_ms: 100,
+                text: "next".into(),
+            },
+            1200,
+            &mut dedupe,
+        ));
+        assert_eq!(
+            t.latency_ms,
+            Some(0),
+            "latency saturates when audio cursor is behind"
+        );
+        assert_eq!(t.partial.as_deref(), Some("next"));
+        assert!(t.apply_result(
+            1,
+            ParsedResult {
+                is_final: true,
+                start_ms: 1200,
+                duration_ms: 100,
+                text: String::new(),
+            },
+            1200,
+            &mut dedupe,
+        ));
+        assert_eq!(t.partial, None);
+        assert_eq!(t.finals.len(), 2);
+        drop(notifier);
+        drop(t);
+    }
+
+    #[test]
+    fn stale_sessions_and_provider_errors_are_isolated_and_have_safe_messages() {
+        let (state, _notifier) = started(2);
+        let mut dedupe = Dedupe::default();
+        let mut t = state.lock().unwrap();
+        assert!(!t.apply_result(
+            1,
+            ParsedResult {
+                is_final: true,
+                start_ms: 0,
+                duration_ms: 100,
+                text: "stale".into(),
+            },
+            100,
+            &mut dedupe,
+        ));
+        assert!(t.finals.is_empty());
+        assert!(t.provider_error(2));
+        assert_eq!(t.error, Some(PROVIDER_ERROR));
+        assert!(t.apply_result(
+            2,
+            ParsedResult {
+                is_final: false,
+                start_ms: 0,
+                duration_ms: 100,
+                text: "fresh".into(),
+            },
+            300,
+            &mut dedupe,
+        ));
+        assert_eq!(t.error, None);
+        assert_eq!(t.partial.as_deref(), Some("fresh"));
+        // A stop after failure clears the error but keeps completed finals.
+        t.finals.push(FinalSegment {
+            id: 1,
+            text: "kept".into(),
+            start_ms: 0,
+            duration_ms: 10,
+        });
+        assert!(t.stop(2));
+        assert_eq!(t.phase, TranscribePhase::Off);
+        assert_eq!(t.partial, None);
+        assert_eq!(t.error, None);
+        assert_eq!(t.finals.len(), 1);
+        assert!(!t.stop(2));
+        assert!(!t.begin(2), "stopped transcript cannot begin again");
+        assert!(!t.begin(1), "old session cannot revive another transcript");
+        t.start_session(3);
+        assert!(t.begin(3), "a new capture session can begin");
+    }
+
+    #[test]
+    fn finals_are_bounded_to_the_latest_window() {
+        let (state, _notifier) = started(1);
+        let mut dedupe = Dedupe::default();
+        let mut t = state.lock().unwrap();
+        for index in 0..(MAX_FINALS as u64 + 5) {
+            assert!(t.apply_result(
+                1,
+                ParsedResult {
+                    is_final: true,
+                    start_ms: index * 100,
+                    duration_ms: 50,
+                    text: format!("segment {index}"),
+                },
+                index * 100 + 50,
+                &mut dedupe,
+            ));
+        }
+        assert_eq!(t.finals.len(), MAX_FINALS);
+        assert_eq!(t.finals[0].start_ms, 500);
+        assert!(t.finals.last().unwrap().text.ends_with("104"));
+    }
+
+    #[test]
+    fn key_validation_never_echoes_the_value_and_url_is_fixed() {
+        assert_eq!(check_key(None), Err(KEY_MISSING));
+        assert_eq!(check_key(Some("   ")), Err(KEY_MISSING));
+        assert_eq!(check_key(Some("bad key")), Err(KEY_INVALID));
+        assert_eq!(check_key(Some("bad\nkey")), Err(KEY_INVALID));
+        assert_eq!(check_key(Some(" test-key ")), Ok("test-key".into()));
+        let url = listen_url(48000);
+        assert!(url.starts_with("wss://api.deepgram.com/v1/listen?"));
+        for part in [
+            "model=nova-3",
+            "language=en",
+            "encoding=linear16",
+            "sample_rate=48000",
+            "channels=1",
+            "interim_results=true",
+            "mip_opt_out=true",
+        ] {
+            assert!(url.contains(part), "missing {part}");
+        }
+        assert!(!url.contains("token"));
+    }
+
+    #[test]
+    fn mono_linear16_downmixes_stereo_clips_and_preserves_frame_count() {
+        let (bytes, frames) = linear16_mono(&[1.0, -1.0, 0.5, 0.5, -2.0, -2.0], 2);
+        assert_eq!(frames, 3);
+        assert_eq!(
+            bytes,
+            [
+                0i16.to_le_bytes(),
+                16384i16.to_le_bytes(),
+                (-i16::MAX).to_le_bytes(),
+            ]
+            .concat()
+        );
+        assert_eq!(linear16_mono(&[0.0, 0.0], 0), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn full_audio_queue_drops_whole_chunks_and_counts_frames() {
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        state.lock().unwrap().start_session(1);
+        let notifier = Notifier::default();
+        mutate(&state, 1, |t| t.begin(1), &notifier);
+        let (audio, _rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
+        let session = Session {
+            audio,
+            cancel: Cancel::default(),
+            thread: None,
+            transcript: Arc::clone(&state),
+            notifier,
+            session: 1,
+        };
+        for _ in 0..AUDIO_QUEUE_CHUNKS {
+            session.push_samples(&[0.25, 0.25], 2);
+        }
+        assert_eq!(state.lock().unwrap().dropped_frames, 0);
+        session.push_samples(&[0.25, 0.25], 2);
+        assert_eq!(state.lock().unwrap().dropped_frames, 1);
+    }
+
+    struct FakeHandle {
+        incoming: UnboundedSender<Frame>,
+        sent: mpsc::UnboundedReceiver<Sent>,
+    }
+
+    enum Sent {
+        Audio(Vec<u8>),
+        Control,
+        Ping,
+    }
+
+    struct FakeReader {
+        incoming: mpsc::UnboundedReceiver<Frame>,
+    }
+
+    struct FakeWriter {
+        sent: UnboundedSender<Sent>,
+    }
+
+    impl ListenReader for FakeReader {
+        async fn next(&mut self) -> Frame {
+            self.incoming.recv().await.unwrap_or(Frame::Closed)
+        }
+    }
+
+    impl ListenWriter for FakeWriter {
+        async fn send_audio(&mut self, bytes: &[u8]) -> Result<(), ()> {
+            self.sent.send(Sent::Audio(bytes.to_vec())).map_err(|_| ())
+        }
+
+        async fn send_control(&mut self, text: &'static str) -> Result<(), ()> {
+            assert_eq!(text, KEEPALIVE);
+            self.sent.send(Sent::Control).map_err(|_| ())
+        }
+
+        async fn send_ping(&mut self) -> Result<(), ()> {
+            self.sent.send(Sent::Ping).map_err(|_| ())
+        }
+    }
+
+    struct FakeProvider {
+        outcomes: Arc<Mutex<VecDeque<Result<(), ConnectFailure>>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+        handles: mpsc::UnboundedSender<FakeHandle>,
+    }
+
+    impl ListenProvider for FakeProvider {
+        type Reader = FakeReader;
+        type Writer = FakeWriter;
+
+        async fn connect(
+            &self,
+            request: &ListenRequest,
+        ) -> Result<(Self::Reader, Self::Writer), ConnectFailure> {
+            self.requests.lock().unwrap().push(request.url.clone());
+            let outcome = self.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(()));
+            outcome?;
+            let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+            let (sent_tx, sent_rx) = mpsc::unbounded_channel();
+            self.handles
+                .send(FakeHandle {
+                    incoming: incoming_tx,
+                    sent: sent_rx,
+                })
+                .unwrap();
+            Ok((
+                FakeReader {
+                    incoming: incoming_rx,
+                },
+                FakeWriter { sent: sent_tx },
+            ))
+        }
+    }
+
+    fn test_policy() -> RetryPolicy {
+        RetryPolicy {
+            max_reconnects: 2,
+            connect_timeout: Duration::from_millis(100),
+            send_timeout: Duration::from_millis(100),
+            retry_base: Duration::from_millis(20),
+            ping_interval: Duration::from_secs(60),
+            watchdog: Duration::from_secs(60),
+            keepalive_after: Duration::from_secs(60),
+        }
+    }
+
+    struct Harness {
+        audio: mpsc::Sender<AudioChunk>,
+        cancel: Option<Cancel>,
+        handles: mpsc::UnboundedReceiver<FakeHandle>,
+        requests: Arc<Mutex<Vec<String>>>,
+        state: Arc<Mutex<Transcript>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn spawn_session(outcomes: Vec<Result<(), ConnectFailure>>, policy: RetryPolicy) -> Harness {
+        let (audio, audio_rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
+        let cancel = Cancel::default();
+        let (handles_tx, handles_rx) = mpsc::unbounded_channel();
+        let outcomes = Arc::new(Mutex::new(outcomes.into()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            outcomes,
+            requests: Arc::clone(&requests),
+            handles: handles_tx,
+        };
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        {
+            let mut transcript = state.lock().unwrap();
+            transcript.start_session(1);
+            assert!(transcript.begin(1));
+        }
+        let notifier = Notifier::default();
+        let request = ListenRequest {
+            url: listen_url(16000),
+            key: "synthetic-key".into(),
+        };
+        let worker_state = Arc::clone(&state);
+        let task = tokio::spawn(run_session(
+            provider,
+            request,
+            audio_rx,
+            cancel.clone(),
+            worker_state,
+            notifier,
+            1,
+            16000,
+            policy,
+        ));
+        Harness {
+            audio,
+            cancel: Some(cancel),
+            handles: handles_rx,
+            requests,
+            state,
+            task,
+        }
+    }
+
+    fn chunk(marker: u8) -> AudioChunk {
+        AudioChunk {
+            bytes: vec![marker; 4],
+            frames: 1600, // 100 ms at 16 kHz
+        }
+    }
+
+    async fn next_handle(handles: &mut mpsc::UnboundedReceiver<FakeHandle>) -> FakeHandle {
+        tokio::time::timeout(Duration::from_secs(1), handles.recv())
+            .await
+            .expect("connection timed out")
+            .expect("missing connection")
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("condition timed out");
+    }
+
+    async fn expect_audio(sent: &mut mpsc::UnboundedReceiver<Sent>) -> Vec<u8> {
+        match tokio::time::timeout(Duration::from_secs(1), sent.recv())
+            .await
+            .expect("audio timed out")
+        {
+            Some(Sent::Audio(bytes)) => bytes,
+            _ => panic!("expected audio frame"),
+        }
+    }
+
+    #[tokio::test]
+    async fn synthetic_stream_delivers_partials_finals_latency_and_dedupes() {
+        let mut h = spawn_session(vec![Ok(())], test_policy());
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        let url = h.requests.lock().unwrap()[0].clone();
+        assert!(url.contains("mip_opt_out=true"));
+        assert!(url.contains("language=en"));
+        assert!(url.contains("sample_rate=16000"));
+        for index in 0..5 {
+            h.audio.send(chunk(index)).await.unwrap();
+            assert_eq!(expect_audio(&mut handle.sent).await, vec![index; 4]);
+        }
+        handle
+            .incoming
+            .send(Frame::Text(result_json(false, 0.1, 0.2, "helo")))
+            .unwrap();
+        wait_until(|| h.state.lock().unwrap().partial.as_deref() == Some("helo")).await;
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Listening);
+        assert_eq!(
+            state.latency_ms,
+            Some(200),
+            "500 ms sent - 300 ms segment end"
+        );
+        handle
+            .incoming
+            .send(Frame::Text(result_json(true, 0.1, 0.2, "hello")))
+            .unwrap();
+        wait_until(|| h.state.lock().unwrap().finals.len() == 1).await;
+        handle
+            .incoming
+            .send(Frame::Text(result_json(true, 0.1, 0.2, "hello")))
+            .unwrap();
+        handle
+            .incoming
+            .send(Frame::Text(result_json(true, 0.4, 0.2, "hello")))
+            .unwrap();
+        wait_until(|| h.state.lock().unwrap().finals.len() == 2).await;
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.partial, None);
+        assert_eq!(state.finals[0].text, "hello");
+        assert_eq!(state.finals[1].start_ms, 400);
+        assert_ne!(state.finals[0].id, state.finals[1].id);
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Off);
+        assert_eq!(state.finals.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reconnect_discards_stale_audio_and_stops_after_bounded_retries() {
+        let mut policy = test_policy();
+        policy.retry_base = Duration::from_millis(40);
+        let mut h = spawn_session(vec![Ok(()), Ok(()), Ok(())], policy);
+        let mut first = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        h.audio.send(chunk(1)).await.unwrap();
+        assert_eq!(expect_audio(&mut first.sent).await, vec![1; 4]);
+        // Peak provider output, then drop the connection.
+        first
+            .incoming
+            .send(Frame::Text(result_json(false, 0.0, 0.1, "before")))
+            .unwrap();
+        wait_until(|| h.state.lock().unwrap().partial.is_some()).await;
+        drop(first.incoming);
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Reconnecting).await;
+        // Audio produced while disconnected must not be replayed on the new connection.
+        h.audio.send(chunk(9)).await.unwrap();
+        wait_until(|| h.state.lock().unwrap().latency_ms.is_none()).await;
+        let mut second = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        {
+            let state = h.state.lock().unwrap().clone();
+            assert_eq!(state.phase, TranscribePhase::Listening);
+            assert_eq!(state.partial, None);
+            assert_eq!(state.dropped_frames, 1600);
+            assert!(state.reconnects >= 1);
+        }
+        h.audio.send(chunk(2)).await.unwrap();
+        assert_eq!(expect_audio(&mut second.sent).await, vec![2; 4]);
+        drop(second.incoming);
+        let third = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        drop(third.incoming);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), h.task)
+            .await
+            .expect("session did not stop after max retries");
+        outcome.unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Failed);
+        assert_eq!(state.error, Some(LOST_AFTER_RETRIES));
+        assert_eq!(h.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn auth_failure_is_not_retried_and_retryable_connect_failures_are_bounded() {
+        let h = spawn_session(vec![Err(ConnectFailure::Auth)], test_policy());
+        h.task.await.unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Failed);
+        assert_eq!(state.error, Some(KEY_REJECTED));
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+
+        let mut policy = test_policy();
+        policy.max_reconnects = 1;
+        policy.retry_base = Duration::from_millis(1);
+        let h = spawn_session(
+            vec![
+                Err(ConnectFailure::Network),
+                Err(ConnectFailure::Network),
+                Ok(()),
+            ],
+            policy,
+        );
+        h.task.await.unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Failed);
+        assert_eq!(h.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_reconnect_wait_is_prompt() {
+        let mut policy = test_policy();
+        policy.retry_base = Duration::from_secs(5);
+        let mut h = spawn_session(vec![Ok(())], policy);
+        let first = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        drop(first.incoming);
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Reconnecting).await;
+        h.cancel.take().unwrap().cancel();
+        tokio::time::timeout(Duration::from_millis(200), h.task)
+            .await
+            .expect("cancel waited for reconnect backoff")
+            .unwrap();
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.phase, TranscribePhase::Off);
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ping_activity_keeps_idle_stream_alive_and_silence_triggers_watchdog() {
+        let mut policy = test_policy();
+        policy.ping_interval = Duration::from_millis(10);
+        policy.watchdog = Duration::from_millis(60);
+        policy.keepalive_after = Duration::from_millis(15);
+        let mut h = spawn_session(vec![Ok(())], policy);
+        let first = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        let FakeHandle { incoming, mut sent } = first;
+        let mut saw_ping = false;
+        let mut saw_keepalive = false;
+        let started = Instant::now();
+        let _ = tokio::time::timeout(Duration::from_millis(400), async {
+            while let Some(message) = sent.recv().await {
+                match message {
+                    Sent::Ping => {
+                        saw_ping = true;
+                        let _ = incoming.send(Frame::Activity);
+                    }
+                    Sent::Control => saw_keepalive = true,
+                    Sent::Audio(_) => {}
+                }
+                if saw_ping && saw_keepalive && started.elapsed() >= Duration::from_millis(100) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(saw_ping && saw_keepalive);
+        assert_eq!(h.state.lock().unwrap().phase, TranscribePhase::Listening);
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
+
+        let mut policy = test_policy();
+        policy.ping_interval = Duration::from_millis(5);
+        policy.watchdog = Duration::from_millis(25);
+        let mut h = spawn_session(vec![Ok(())], policy);
+        let _first = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Reconnecting).await;
+        h.cancel.take().unwrap().cancel();
+        tokio::time::timeout(Duration::from_millis(200), h.task)
+            .await
+            .expect("watchdog cancel timed out")
+            .unwrap();
+        assert_eq!(h.state.lock().unwrap().phase, TranscribePhase::Off);
+    }
+
+    #[test]
+    fn authorization_header_is_marked_sensitive() {
+        let header = authorization_header("synthetic-key").unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.to_str().unwrap(), "Token synthetic-key");
+        assert!(authorization_header("bad\nkey").is_err());
+    }
+
+    #[test]
+    fn enabled_start_fails_visibly_and_closed_sessions_never_resurrect() {
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        {
+            let mut t = state.lock().unwrap();
+            t.start_session(1);
+            assert!(
+                t.begin(1),
+                "enabled state is synchronous before worker creation"
+            );
+            assert_eq!(t.phase, TranscribePhase::Connecting);
+        }
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let session = Session::start_with_key(
+            1,
+            16000,
+            Arc::clone(&state),
+            notifier.clone(),
+            cancel,
+            Err(KEY_MISSING),
+        );
+        assert!(session.is_none());
+        {
+            let t = state.lock().unwrap();
+            assert_eq!(t.phase, TranscribePhase::Failed);
+            assert_eq!(t.error, Some(KEY_MISSING));
+        }
+        assert!(mutate(&state, 1, |t| t.stop(1), &notifier));
+        let closed_cancel = Cancel::default();
+        closed_cancel.cancel();
+        let canceled = Session::start_with_key(
+            1,
+            16000,
+            Arc::clone(&state),
+            notifier.clone(),
+            closed_cancel,
+            Ok("synthetic-key".into()),
+        );
+        assert!(canceled.is_none(), "canceled start must not spawn a worker");
+        {
+            let mut t = state.lock().unwrap();
+            assert_eq!(t.phase, TranscribePhase::Off);
+            assert!(!t.fail(1, "late failure"));
+            assert!(!t.begin(1));
+            assert_eq!(t.phase, TranscribePhase::Off);
+            t.start_session(2);
+            assert!(t.begin(2));
+            assert!(t.fail(2, "new failure"));
+            assert_eq!(t.phase, TranscribePhase::Failed);
+        }
+    }
+
+    #[test]
+    fn cancel_blocks_queued_sends_and_late_startup_samples() {
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        state.lock().unwrap().start_session(1);
+        let notifier = Notifier::default();
+        assert!(mutate(&state, 1, |t| t.begin(1), &notifier));
+        let (audio, mut rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
+        let cancel = Cancel::default();
+        let session = Session {
+            audio,
+            cancel: cancel.clone(),
+            thread: None,
+            transcript: Arc::clone(&state),
+            notifier,
+            session: 1,
+        };
+        session.push_samples(&[0.25, 0.25], 2);
+        assert!(rx.try_recv().is_ok());
+        cancel.cancel();
+        session.push_samples(&[0.25, 0.25], 2);
+        session.push_samples(&[0.25, 0.25], 2);
+        assert!(rx.try_recv().is_err(), "no send may occur after cancel");
+        let _ = session;
+    }
+
+    #[tokio::test]
+    async fn canceled_session_never_connects_or_emits_late_results() {
+        let (audio_tx, audio_rx) = mpsc::channel(1);
+        let cancel = Cancel::default();
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        {
+            let mut t = state.lock().unwrap();
+            t.start_session(1);
+            assert!(t.begin(1));
+        }
+        cancel.cancel();
+        let notifier = Notifier::default();
+        let (handles_tx, mut handles_rx) = mpsc::unbounded_channel();
+        let provider = FakeProvider {
+            outcomes: Arc::new(Mutex::new(VecDeque::from([Ok(())]))),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            handles: handles_tx,
+        };
+        run_session(
+            provider,
+            ListenRequest {
+                url: listen_url(16000),
+                key: "synthetic-key".into(),
+            },
+            audio_rx,
+            cancel,
+            Arc::clone(&state),
+            notifier,
+            1,
+            16000,
+            test_policy(),
+        )
+        .await;
+        assert!(handles_rx.try_recv().is_err());
+        {
+            let mut t = state.lock().unwrap();
+            assert_eq!(t.phase, TranscribePhase::Off);
+            assert!(!t.fail(1, "late failure"));
+            assert!(!t.begin(1));
+        }
+        drop(audio_tx);
+    }
+}
