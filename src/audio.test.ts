@@ -8,11 +8,13 @@ import {
   controlErrorMessage,
   displayedConsent,
   initialConsent,
+  initialPending,
   isRemoteTranscription,
   latestSources,
   type Meter,
   microphoneInputs,
   setConsent,
+  setSourcePending,
   type SourceStatus,
   type Sources,
   setCapture,
@@ -278,13 +280,15 @@ test("immediate failed start clears only that source consent and returns control
   const started = consumeConsent(both, "mic", true);
   const idle: Meter = { ...meter, phase: "idle", sequence: 5, peak: 0 };
   vi.mocked(invoke).mockReset();
+  const missingKey =
+    "No Deepgram API key is available. Save one in the macOS Keychain or set DEEPGRAM_API_KEY.";
   vi.mocked(invoke)
-    .mockRejectedValueOnce("Set DEEPGRAM_API_KEY in the environment before enabling transcription.")
+    .mockRejectedValueOnce(missingKey)
     .mockResolvedValueOnce(events(idle, idle));
   const outcome = await applyCaptureChange("mic", true, "0123456789abcdef", started.intended);
   expect(outcome).toEqual({
     sources: [source(idle), source(idle)],
-    error: "Set DEEPGRAM_API_KEY in the environment before enabling transcription.",
+    error: missingKey,
     unavailable: false,
   });
   expect(displayedConsent(false, started.next, "mic", undefined)).toBe(false);
@@ -303,6 +307,17 @@ test("manual refresh or device change clears only the affected source consent", 
   expect(clearConsent(both, "system")).toEqual({ mic: true, system: false });
   expect(clearConsent(both, "mic")).toEqual({ mic: false, system: true });
   expect(clearConsent(initialConsent, "mic")).toBe(initialConsent);
+});
+
+test("per-source pending flags isolate concurrent source changes", () => {
+  const micPending = setSourcePending(initialPending, "mic", true);
+  expect(micPending).toEqual({ mic: true, system: false });
+  expect(setSourcePending(micPending, "mic", true)).toBe(micPending);
+  const bothPending = setSourcePending(micPending, "system", true);
+  expect(bothPending).toEqual({ mic: true, system: true });
+  const systemDone = setSourcePending(bothPending, "system", false);
+  expect(systemDone).toEqual({ mic: true, system: false });
+  expect(setSourcePending(systemDone, "mic", false)).toEqual(initialPending);
 });
 
 test("active checkbox reflects native remote phases after reload and ignores stale intent", () => {
@@ -326,7 +341,9 @@ test("active checkbox reflects native remote phases after reload and ignores sta
 });
 
 test("capture change errors use safe controlError text and report unavailable status", async () => {
-  expect(controlErrorMessage("Set DEEPGRAM_API_KEY")).toBe("Set DEEPGRAM_API_KEY");
+  expect(controlErrorMessage("macOS Keychain access was denied.")).toBe(
+    "macOS Keychain access was denied.",
+  );
   expect(controlErrorMessage(new Error("raw"))).toBe("Could not update audio capture controls.");
   expect(controlErrorMessage("")).toBe("Could not update audio capture controls.");
   vi.mocked(invoke).mockReset();

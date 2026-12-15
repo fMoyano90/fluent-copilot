@@ -20,11 +20,8 @@ use tokio_tungstenite::{
 };
 
 const ENDPOINT: &str = "wss://api.deepgram.com/v1/listen";
-const KEY_ENV: &str = "DEEPGRAM_API_KEY";
-pub(crate) const KEY_MISSING: &str =
-    "Set DEEPGRAM_API_KEY in the environment before enabling transcription.";
-pub(crate) const KEY_INVALID: &str = "DEEPGRAM_API_KEY contains invalid characters.";
-pub(crate) const KEY_REJECTED: &str = "Deepgram rejected the API key. Check DEEPGRAM_API_KEY.";
+pub(crate) const KEY_REJECTED: &str =
+    "Deepgram rejected the API key. Check the saved key or DEEPGRAM_API_KEY.";
 const MAX_RECONNECTS: u8 = 3;
 const MAX_FINALS: usize = 100;
 const MAX_DEDUPE_KEYS: usize = 512;
@@ -360,24 +357,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn start(
-        session: u64,
-        sample_rate: u32,
-        transcript: Arc<Mutex<Transcript>>,
-        notifier: Notifier,
-        cancel: Cancel,
-    ) -> Option<Self> {
-        Self::start_with_key(
-            session,
-            sample_rate,
-            transcript,
-            notifier,
-            cancel,
-            api_key(),
-        )
-    }
-
-    fn start_with_key(
+    pub(crate) fn start_with_key(
         session: u64,
         sample_rate: u32,
         transcript: Arc<Mutex<Transcript>>,
@@ -518,26 +498,6 @@ fn linear16_mono(data: &[f32], channels: usize) -> (Vec<u8>, usize) {
         bytes.extend_from_slice(&sample.to_le_bytes());
     }
     (bytes, frames)
-}
-
-pub(crate) fn check_key(value: Option<&str>) -> Result<String, &'static str> {
-    let key = value.map(str::trim).unwrap_or_default();
-    if key.is_empty() {
-        return Err(KEY_MISSING);
-    }
-    if key.len() > 512 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(KEY_INVALID);
-    }
-    Ok(key.to_owned())
-}
-
-fn api_key() -> Result<String, &'static str> {
-    let value = std::env::var(KEY_ENV).ok();
-    check_key(value.as_deref())
-}
-
-pub(crate) fn check_ready() -> Result<(), &'static str> {
-    api_key().map(|_| ())
 }
 
 fn listen_url(sample_rate: u32) -> String {
@@ -1126,6 +1086,7 @@ async fn run_session<P: ListenProvider>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::{KEY_INVALID, KEY_MISSING, check_key};
     use std::collections::VecDeque;
     use tokio::sync::mpsc::UnboundedSender;
 

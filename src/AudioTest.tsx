@@ -1,5 +1,15 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { FormEvent } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CredentialStatus,
+  credentialErrorMessage,
+  credentialStatus,
+  credentialStatusTexts,
+  deleteDeepgramKey,
+  isCredentialPresenceKnown,
+  saveDeepgramKey,
+} from "./credentials";
 import {
   applyCaptureChange,
   clearConsent,
@@ -7,6 +17,7 @@ import {
   consumeConsent,
   displayedConsent,
   initialConsent,
+  initialPending,
   isRemoteTranscription,
   latestSources,
   type Meter,
@@ -16,6 +27,7 @@ import {
   type Source,
   type Sources,
   setConsent,
+  setSourcePending,
   systemOutputs,
   transcriptionPhases,
   watchAudio,
@@ -88,7 +100,8 @@ export function AudioTest() {
   const [consent, setConsentState] = useState<ConsentState>(initialConsent);
   const [unavailable, setUnavailable] = useState(false);
   const [controlError, setControlError] = useState<string>();
-  const [pending, setPending] = useState<Source>();
+  const [pending, setPending] = useState(initialPending);
+  const pendingRef = useRef({ ...initialPending });
   const devices = {
     mic: useDevices("mic", status?.[0].meter),
     system: useDevices("system", status?.[1].meter),
@@ -98,6 +111,69 @@ export function AudioTest() {
   const clearIntent = useCallback((source: Source) => {
     setConsentState((previous) => clearConsent(previous, source));
   }, []);
+  const [credential, setCredential] = useState<CredentialStatus>();
+  const [credentialError, setCredentialError] = useState<string>();
+  const [credentialBusy, setCredentialBusy] = useState(true);
+  const keyInput = useRef<HTMLInputElement>(null);
+  const refreshCredential = useCallback(async () => {
+    setCredentialBusy(true);
+    try {
+      setCredential(await credentialStatus());
+      setCredentialError(undefined);
+    } catch (error) {
+      setCredentialError(credentialErrorMessage(error));
+    } finally {
+      setCredentialBusy(false);
+    }
+  }, []);
+  useEffect(() => {
+    refreshCredential();
+    return () => {
+      if (keyInput.current) keyInput.current.value = "";
+    };
+  }, [refreshCredential]);
+  const keychainKnown = isCredentialPresenceKnown(credential);
+  const keychainUnknown = !credentialBusy && !keychainKnown;
+  async function saveCredential(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input = keyInput.current;
+    const value = input?.value ?? "";
+    if (input) input.value = "";
+    if (!keychainKnown) {
+      setCredentialError("Credential status is unavailable. Refresh credential status before saving.");
+      return;
+    }
+    if (!value.trim()) {
+      setCredentialError("Enter a Deepgram API key to save.");
+      return;
+    }
+    setCredentialBusy(true);
+    setCredentialError(undefined);
+    try {
+      setCredential(await saveDeepgramKey(value));
+    } catch (error) {
+      setCredentialError(credentialErrorMessage(error));
+    } finally {
+      setCredentialBusy(false);
+    }
+  }
+  async function deleteCredential() {
+    if (keyInput.current) keyInput.current.value = "";
+    if (!keychainKnown || !credential?.keychain_stored) {
+      setCredentialError("Keychain state is unavailable. Refresh credential status before deleting.");
+      return;
+    }
+    setCredentialBusy(true);
+    setCredentialError(undefined);
+    try {
+      setCredential(await deleteDeepgramKey());
+    } catch (error) {
+      setCredentialError(credentialErrorMessage(error));
+    } finally {
+      setCredentialBusy(false);
+    }
+  }
+  const credentialTexts = credential ? credentialStatusTexts(credential) : undefined;
   const shouldListen =
     unavailable ||
     !status ||
@@ -120,9 +196,11 @@ export function AudioTest() {
   }, [shouldListen]);
 
   async function change(source: Source, active: boolean) {
+    if (pendingRef.current[source]) return;
     const { intended, next } = consumeConsent(consent, source, active);
     setConsentState(next);
-    setPending(source);
+    pendingRef.current[source] = true;
+    setPending((previous) => setSourcePending(previous, source, true));
     try {
       const outcome = await applyCaptureChange(
         source,
@@ -137,7 +215,8 @@ export function AudioTest() {
       setUnavailable(outcome.unavailable);
       setControlError(outcome.error);
     } finally {
-      setPending(undefined);
+      pendingRef.current[source] = false;
+      setPending((previous) => setSourcePending(previous, source, false));
     }
   }
 
@@ -157,7 +236,7 @@ export function AudioTest() {
       <p>
         Use headphones and authorized audio only. No audio is recorded or saved. A source stays
         local and meter-only unless you enable its Deepgram transcription opt-in before starting
-        it.
+        it; local meter-only capture never reads a key.
       </p>
       {unavailable && (
         <p role="alert">
@@ -165,6 +244,73 @@ export function AudioTest() {
         </p>
       )}
       {controlError && <p role="alert">{controlError}</p>}
+      <fieldset>
+        <legend>Deepgram credential</legend>
+        <p role="status">
+          {credentialTexts
+            ? credentialTexts.source
+            : credentialError
+              ? "Credential status unavailable."
+              : "Checking macOS Keychain credential status…"}
+        </p>
+        {credentialTexts && (
+          <>
+            <p>{credentialTexts.environment}</p>
+            <p>{credentialTexts.keychain}</p>
+          </>
+        )}
+        {credentialError && <p role="alert">{credentialError}</p>}
+        {keychainUnknown && (
+          <p>
+            macOS Keychain credential presence is unknown. Saving and deleting are disabled so an
+            existing entry cannot be overwritten silently; resolve Keychain access and refresh
+            credential status first.
+          </p>
+        )}
+        <form onSubmit={saveCredential}>
+          <p>
+            <label htmlFor="deepgram-key">Deepgram API key </label>
+            <input
+              id="deepgram-key"
+              ref={keyInput}
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              aria-describedby="deepgram-key-help"
+              disabled={credentialBusy || keychainUnknown}
+            />
+          </p>
+          <p id="deepgram-key-help">
+            Ephemeral entry: the key is sent only to the native process for this action, stored only
+            in this app's macOS Keychain entry, and never displayed again. The field clears after
+            Save, Replace or Delete.
+          </p>
+          <button type="submit" disabled={credentialBusy || keychainUnknown}>
+            {keychainUnknown
+              ? "Keychain state unknown"
+              : credential?.keychain_stored
+                ? "Replace key in Keychain"
+                : "Save key to Keychain"}
+          </button>
+        </form>
+        <p>
+          <button type="button" disabled={credentialBusy} onClick={refreshCredential}>
+            Refresh credential status
+          </button>{" "}
+          <button
+            type="button"
+            disabled={credentialBusy || keychainUnknown || !credential?.keychain_stored}
+            onClick={deleteCredential}
+          >
+            Delete key from Keychain
+          </button>
+        </p>
+        <p>
+          Deleting removes only this app's own Keychain entry. DEEPGRAM_API_KEY is never imported
+          and remains an independent override if set. Credential status checks only whether this
+          app's entry exists; it does not retrieve the saved key.
+        </p>
+      </fieldset>
       {sources.map(({ id, name, kind }, index) => {
         const current = status?.[index];
         const m = current?.meter;
@@ -179,7 +325,7 @@ export function AudioTest() {
             <label htmlFor={id}>{id === "mic" ? "Input" : "Output"} device </label>
             <select
               id={id}
-              disabled={active || !!pending || !list?.devices.length}
+              disabled={active || pending[id] || !list?.devices.length}
               value={selected}
               onChange={(event) => {
                 setSelection(event.target.value);
@@ -207,7 +353,7 @@ export function AudioTest() {
             </select>
             <button
               type="button"
-              disabled={active || !!pending}
+              disabled={active || pending[id]}
               onClick={() => {
                 clearIntent(id);
                 refresh();
@@ -227,7 +373,7 @@ export function AudioTest() {
                 <input
                   type="checkbox"
                   checked={checkboxChecked}
-                  disabled={active || !!pending || !device}
+                  disabled={active || pending[id] || !device}
                   onChange={(event) => {
                     const checked = event.currentTarget.checked;
                     setConsentState((previous) => setConsent(previous, id, checked));
@@ -240,8 +386,8 @@ export function AudioTest() {
               Off by default. When enabled, starting this source streams its audio off-device to
               Deepgram at api.deepgram.com for live English transcription; model-improvement
               opt-out is requested. Your Deepgram account's processing and retention terms apply.
-              No audio or transcript is recorded or saved by this app. Requires DEEPGRAM_API_KEY
-              in the environment.
+              No audio or transcript is recorded or saved by this app. Requires a Deepgram key
+              saved in the macOS Keychain or a DEEPGRAM_API_KEY environment override.
             </p>
             <p role="status">
               {unavailable ? "Status unknown" : m ? phases[m.phase] : "Checking…"} {m?.error}
@@ -258,13 +404,13 @@ export function AudioTest() {
             <button
               type="button"
               disabled={
-                !!pending ||
+                pending[id] ||
                 (!active && (unavailable || !m || !canStart)) ||
                 m?.phase === "stopping"
               }
               onClick={() => change(id, !active)}
             >
-              {pending === id ? "Updating…" : `${active ? "Stop" : "Start"} ${name.toLowerCase()}`}
+              {pending[id] ? "Updating…" : `${active ? "Stop" : "Start"} ${name.toLowerCase()}`}
             </button>
             <meter aria-label={`${name} peak`} max={100} value={percent} /> {percent}%
             {m && m.rate > 0 && (

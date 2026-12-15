@@ -8,7 +8,7 @@ Fluent Copilot is an open-source desktop project for professionals who want to c
 
 Our goal is to help people express their own ideas in the moment and practice afterward, so they need less assistance over time.
 
-> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) on one Intel Mac. The prototype requires macOS 14.6+. Live English transcription via Deepgram is implemented behind explicit per-source opt-in and awaits manual validation; translation, AI assistance and an installer are not available yet.
+> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) on one Intel Mac. The prototype requires macOS 14.6+. Live English transcription via Deepgram is implemented behind explicit per-source opt-in, and macOS Keychain credential storage is implemented; both await remaining manual validation. Translation, AI assistance and an installer are not available yet.
 
 ## What works today
 
@@ -19,6 +19,8 @@ Under **Output device**, select the device playing your authorized audio and pre
 Live English transcription is opt-in per source. Check **Transcribe microphone/system audio with Deepgram (English)** before pressing Start. The UI then discloses that this source's audio is streamed off-device to `wss://api.deepgram.com/v1/listen` under your Deepgram account terms (model-improvement opt-out requested with `mip_opt_out=true`). Leave the box unchecked for local meter-only capture; audio is never sent for a source without that opt-in. Opt-in is a per-source one-shot intent: it is consumed by that source's start attempt (cleared immediately even on immediate failure), prechecking both sources preserves the other's intent, and while active the checkbox reflects native remote transcription state; manual refresh or device change clears only that source. While remote transcription is connecting, listening or reconnecting, the source status shows that explicitly. Changing the opt-in requires stopping the source first. Leaving the box unchecked never constructs a provider session, converts PCM for upload or opens a network connection.
 
 Partial and finalized segments appear per source with a **Transcript lag (interim)** metric, while Stop and the meter stay above the bounded, scrollable transcript; no audio or transcript is recorded or saved. Stop cancels transcription directly and promptly, with no new audio sent after stop. Audio captured before the first connection opens (DNS/TLS/handshake) or during a reconnect is discarded and counted as dropped frames rather than replayed; reconnects are bounded and may leave a transcript gap. [Live STT status](docs/STATUS.md#fc-021--live-stt).
+
+**Deepgram credential:** In the **Deepgram credential** section you can explicitly save or replace a key in this app's own macOS Keychain entry (`local.fluentcopilot.desktop` / `deepgram-api-key`) or delete only that entry. The masked, uncontrolled entry is sent to the native process only for the save action and clears promptly; the app never displays the key again, returns it over IPC, logs it or stores it outside the Keychain entry. The status checks only whether this app's entry exists—without retrieving the saved key—and shows the effective source without showing the key: `DEEPGRAM_API_KEY` in the environment is a clearly labelled override that takes precedence and is never imported automatically; otherwise the saved Keychain entry is used. Missing, invalid or denied Keychain access returns a static error before capture starts with no silent fallback, and local meter-only capture works without a key or retrieving a saved password. If Keychain presence is unknown, saving and deleting are disabled so an existing entry cannot be overwritten silently. [Keychain credential status](docs/STATUS.md#fc-0211--macos-keychain-credential-storage).
 
 ## Roadmap
 
@@ -33,7 +35,7 @@ See the [milestone gates](docs/ROADMAP.md) for the evidence required at each ste
 
 Rust and Tauri 2 host a React 19 interface built with strict TypeScript and Vite. Assets are bundled locally. There is no HTTP server, account or telemetry. The only outbound connection is an opt-in WebSocket to Deepgram while at least one opted-in source is active. [Architecture](docs/ARCHITECTURE.md) describes the native audio pipeline and transcription session.
 
-Capture is visible, consensual and user-controlled, with no recording or transcript storage. **Bring Your Own Key (BYOK):** live transcription currently uses Deepgram, read only from the `DEEPGRAM_API_KEY` environment variable by the Rust process; it is never sent to the frontend, logged or stored by the app. You pay Deepgram directly for usage and its processing/retention terms apply. Without opt-in, no key is needed and no provider connection is made. Raw audio never crosses IPC.
+Capture is visible, consensual and user-controlled, with no recording or transcript storage. **Bring Your Own Key (BYOK):** live transcription currently uses Deepgram. You can save the key in this app's macOS Keychain entry, or set `DEEPGRAM_API_KEY` in the environment as a clearly labelled override that takes precedence and is never auto-imported. The Rust process handles the key and never returns it to the frontend, logs it, puts it in URLs or stores it outside that Keychain entry; credential status only checks entry presence without reading the password. You pay Deepgram directly for usage and its processing/retention terms apply. Without opt-in, no key is needed, no saved password is retrieved and no provider connection is made. Raw audio never crosses IPC.
 
 ## Local setup (Intel Mac)
 
@@ -50,7 +52,13 @@ pnpm install --frozen-lockfile
 pnpm check
 ```
 
-For live transcription, build first without the key (`pnpm check` or `pnpm build`), then pass your own key only to the already-built executable through a hidden zsh prompt. Avoid literal `export` commands (shell history), passing the key to build commands (including `pnpm dev`, which runs a frontend build), or storing it in frontend config:
+For live transcription, build first without any key (`pnpm check` or `pnpm build`). Then launch the already-built executable with the environment variable unset and enter your key in the app's masked **Deepgram credential** field to save it explicitly in macOS Keychain:
+
+```sh
+env -u DEEPGRAM_API_KEY ./src-tauri/target/debug/fluent-copilot
+```
+
+Alternatively, pass your own key only to the already-built executable through a hidden zsh prompt as the labelled environment override. Avoid literal `export` commands (shell history), passing the key to build commands (including `pnpm dev`, which runs a frontend build), or storing it in frontend config. The app never imports the environment override into the Keychain automatically:
 
 ```zsh
 read -s "DEEPGRAM_API_KEY?Deepgram API key (hidden): "; echo
@@ -83,7 +91,7 @@ pnpm dev
 
 This builds static assets and runs `tauri dev --no-dev-server`. Restart after frontend edits. Expect one **Fluent Copilot** window showing **Ready to start. Version 0.1.0** after the native response. A version verification error or a persistent checking message fails the check. Quit with Command-Q and confirm the terminal returns without errors (`echo $?` should print `0`).
 
-Vitest mocks IPC and provider messages. Only a manual run with your own authorized audio and Deepgram key checks live WebView, WebSocket, capture and teardown. For transcription, build without the key and launch the built executable with the hidden zsh prompt above instead of `pnpm dev`; follow the [FC-021 manual checks](docs/STATUS.md#fc-021--live-stt) and never use confidential audio or paste keys into logs or reports.
+Vitest mocks IPC and provider messages. Only a manual run with your own authorized audio and Deepgram key checks live WebView, Keychain prompts, WebSocket, capture and teardown. For transcription, build without the key and launch the built executable instead of `pnpm dev`, using either the Keychain field with `env -u DEEPGRAM_API_KEY` or the hidden zsh environment override above; follow the [FC-021 manual checks](docs/STATUS.md#fc-021--live-stt) and [FC-021.1 Keychain checks](docs/STATUS.md#fc-0211--macos-keychain-credential-storage), and never use confidential audio or paste keys into logs or reports.
 
 ## Contribute
 

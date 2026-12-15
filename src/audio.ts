@@ -319,6 +319,18 @@ export function displayedConsent(
   return active ? isRemoteTranscription(transcript) : state[source];
 }
 
+export type PendingState = Record<Source, boolean>;
+
+export const initialPending: PendingState = { mic: false, system: false };
+
+export function setSourcePending(
+  state: PendingState,
+  source: Source,
+  pending: boolean,
+): PendingState {
+  return state[source] === pending ? state : { ...state, [source]: pending };
+}
+
 export function controlErrorMessage(error: unknown): string {
   return typeof error === "string" && error.length > 0
     ? error
