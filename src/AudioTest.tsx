@@ -22,10 +22,8 @@ import {
   beginSourceRequest,
   captureControlMode,
   clearConsent,
-  clearTranslateConsent,
   type ConsentState,
   consumeConsent,
-  consumeTranslateConsent,
   controlErrorMessage,
   createRequestTracker,
   displayedConsent,
@@ -33,7 +31,6 @@ import {
   finishSourceRequest,
   initialConsent,
   initialPending,
-  initialTranslateConsent,
   isRemoteTranscription,
   isRemoteTranslation,
   latestSources,
@@ -46,11 +43,9 @@ import {
   type Sources,
   setConsent,
   setSourcePending,
-  setTranslateConsent,
   systemOutputs,
   translationForSegment,
   translationPhases,
-  type TranslateConsentState,
   transcriptionPhases,
   watchAudio,
 } from "./audio";
@@ -295,8 +290,7 @@ function useDevices(source: Source, meter?: Meter) {
 export function AudioTest() {
   const [status, setStatus] = useState<Sources>();
   const [consent, setConsentState] = useState<ConsentState>(initialConsent);
-  const [translateConsent, setTranslateConsentState] =
-    useState<TranslateConsentState>(initialTranslateConsent);
+  const [translateConsent, setTranslateConsentState] = useState<ConsentState>(initialConsent);
   const [unavailable, setUnavailable] = useState(false);
   const [controlError, setControlError] = useState<string>();
   const [pending, setPending] = useState(initialPending);
@@ -309,7 +303,7 @@ export function AudioTest() {
   const [pinError, setPinError] = useState(false);
   const clearIntent = useCallback((source: Source) => {
     setConsentState((previous) => clearConsent(previous, source));
-    setTranslateConsentState((previous) => clearTranslateConsent(previous, source));
+    setTranslateConsentState((previous) => clearConsent(previous, source));
   }, []);
   const shouldListen =
     unavailable ||
@@ -346,7 +340,7 @@ export function AudioTest() {
       const consumed = consumeConsent(consent, source, true);
       intended = consumed.intended;
       setConsentState(consumed.next);
-      const consumedTranslate = consumeTranslateConsent(translateConsent, source, intended);
+      const consumedTranslate = consumeConsent(translateConsent, source, intended);
       intendedTranslate = consumedTranslate.intended && intended;
       setTranslateConsentState(consumedTranslate.next);
     }
@@ -476,7 +470,7 @@ export function AudioTest() {
                     const checked = event.currentTarget.checked;
                     setConsentState((previous) => setConsent(previous, id, checked));
                     if (!checked) {
-                      setTranslateConsentState((previous) => clearTranslateConsent(previous, id));
+                      setTranslateConsentState((previous) => clearConsent(previous, id));
                     }
                   }}
                 />
@@ -501,9 +495,7 @@ export function AudioTest() {
                   aria-describedby={`${id}-translate-help`}
                   onChange={(event) => {
                     const checked = event.currentTarget.checked;
-                    setTranslateConsentState((previous) =>
-                      setTranslateConsent(previous, id, checked),
-                    );
+                    setTranslateConsentState((previous) => setConsent(previous, id, checked));
                   }}
                 />
                 Translate finalized {name.toLowerCase()} transcript to Spanish with OpenAI

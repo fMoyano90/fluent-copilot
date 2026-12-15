@@ -226,7 +226,7 @@ impl Slot {
             {
                 let mut state = translation.lock().unwrap_or_else(|e| e.into_inner());
                 if state.phase == TranslationPhase::Active {
-                    state.fail(session, "Translation stopped unexpectedly.");
+                    state.fail_terminal(session, "Translation stopped unexpectedly.");
                 }
             }
             worker_notifier.signal();
@@ -250,7 +250,7 @@ impl Slot {
                     self.translation
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .fail(session, "Could not start audio worker.");
+                        .fail_terminal(session, "Could not start audio worker.");
                 }
                 drop(status);
                 notifier.signal();

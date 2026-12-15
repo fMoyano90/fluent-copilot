@@ -104,25 +104,63 @@ trait TranslationProvider {
 
 struct OpenAi {
     client: OnceLock<Result<reqwest::Client, TranslationFailure>>,
+    #[cfg(test)]
+    endpoint: String,
+    #[cfg(test)]
+    timeout: Duration,
 }
 
 impl OpenAi {
     fn new() -> Self {
         Self {
             client: OnceLock::new(),
+            #[cfg(test)]
+            endpoint: ENDPOINT.to_owned(),
+            #[cfg(test)]
+            timeout: REQUEST_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn for_local_test(endpoint: String, timeout: Duration) -> Self {
+        Self {
+            client: OnceLock::new(),
+            endpoint,
+            timeout,
+        }
+    }
+
+    #[cfg(test)]
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    #[cfg(not(test))]
+    fn endpoint(&self) -> &str {
+        ENDPOINT
+    }
+
+    #[cfg(test)]
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    #[cfg(not(test))]
+    fn timeout(&self) -> Duration {
+        REQUEST_TIMEOUT
     }
 
     fn client(&self) -> Result<&reqwest::Client, TranslationFailure> {
         let result = self.client.get_or_init(|| {
             #[allow(deprecated)] // ring is the single pinned provider feature for rustls.
             let _ = rustls::crypto::ring::default_provider().install_default();
-            reqwest::Client::builder()
+            let builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(CONNECT_TIMEOUT)
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .map_err(|_| TranslationFailure::Network)
+                .timeout(self.timeout());
+            #[cfg(test)]
+            let builder = builder.no_proxy();
+            builder.build().map_err(|_| TranslationFailure::Network)
         });
         match result {
             Ok(client) => Ok(client),
@@ -221,7 +259,7 @@ impl TranslationProvider for OpenAi {
         let body = request_json(text)?;
         let client = self.client()?;
         let mut response = client
-            .post(ENDPOINT)
+            .post(self.endpoint())
             .header(reqwest::header::AUTHORIZATION, authorization_header(key)?)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
@@ -288,7 +326,7 @@ impl TranslationControl {
         mutate(
             &self.state,
             self.session,
-            |t| t.terminate(self.session, message),
+            |t| t.fail_terminal(self.session, message),
             &self.notifier,
         )
     }
@@ -400,7 +438,12 @@ impl TranslationSession {
         let key = match key {
             Ok(key) => key,
             Err(message) => {
-                mutate(&state, session, |t| t.fail(session, message), &notifier);
+                mutate(
+                    &state,
+                    session,
+                    |t| t.fail_terminal(session, message),
+                    &notifier,
+                );
                 return None;
             }
         };
@@ -421,7 +464,7 @@ impl TranslationSession {
                         mutate(
                             &worker_state,
                             session,
-                            |t| t.fail(session, "Could not start translation worker."),
+                            |t| t.fail_terminal(session, "Could not start translation worker."),
                             &worker_notifier,
                         );
                         return;
@@ -441,7 +484,7 @@ impl TranslationSession {
                     mutate(
                         &fallback_state,
                         session,
-                        |t| t.fail(session, "Translation worker stopped unexpectedly."),
+                        |t| t.fail_terminal(session, "Translation worker stopped unexpectedly."),
                         &fallback_notifier,
                     );
                 }
@@ -459,7 +502,7 @@ impl TranslationSession {
                 mutate(
                     &state,
                     session,
-                    |t| t.fail(session, "Could not start translation worker."),
+                    |t| t.fail_terminal(session, "Could not start translation worker."),
                     &notifier,
                 );
                 None
@@ -560,21 +603,8 @@ impl TranslationState {
         true
     }
 
-    pub(crate) fn fail(&mut self, session: u64, message: &'static str) -> bool {
-        if self.session != session || self.closed || self.phase == TranslationPhase::Off {
-            return false;
-        }
-        if self.phase == TranslationPhase::Failed && self.error == Some(message) {
-            return false;
-        }
-        self.phase = TranslationPhase::Failed;
-        self.error = Some(message);
-        self.touch();
-        true
-    }
-
-    pub(crate) fn terminate(&mut self, session: u64, message: &'static str) -> bool {
-        if self.session != session || self.closed || self.phase == TranslationPhase::Off {
+    pub(crate) fn fail_terminal(&mut self, session: u64, message: &'static str) -> bool {
+        if !self.active(session) {
             return false;
         }
         self.closed = true;
@@ -657,7 +687,7 @@ async fn run_worker<P: TranslationProvider + Send>(
                 mutate(
                     &state,
                     session,
-                    |t| t.fail(session, failure.message()),
+                    |t| t.fail_terminal(session, failure.message()),
                     &notifier,
                 );
                 return;
@@ -691,6 +721,8 @@ pub(crate) fn test_sink(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     struct FakeProvider {
         requests: Arc<Mutex<Vec<(String, String)>>>,
@@ -746,6 +778,241 @@ mod tests {
         })
         .await
         .expect("condition timed out");
+    }
+
+    const LOOPBACK_TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+    async fn bind_local_listener() -> (TcpListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(address.ip().is_loopback());
+        (listener, address)
+    }
+
+    fn local_provider(address: std::net::SocketAddr, timeout: Duration) -> OpenAi {
+        OpenAi::for_local_test(format!("http://{address}/v1/responses"), timeout)
+    }
+
+    async fn local_translate(provider: &OpenAi, text: &str) -> Result<String, TranslationFailure> {
+        tokio::time::timeout(
+            LOOPBACK_TEST_TIMEOUT,
+            provider.translate("synthetic-openai-key", text),
+        )
+        .await
+        .expect("loopback request timed out")
+    }
+
+    async fn assert_local_request(request_rx: tokio::sync::oneshot::Receiver<String>, text: &str) {
+        let request = tokio::time::timeout(LOOPBACK_TEST_TIMEOUT, request_rx)
+            .await
+            .expect("loopback request observation timed out")
+            .expect("loopback request was not observed");
+        assert!(request.starts_with("POST /v1/responses HTTP/1.1\r\n"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer synthetic-openai-key")
+        );
+        assert!(request.contains("\"reasoning\":{\"effort\":\"none\"}"));
+        assert!(request.contains(text));
+    }
+
+    async fn await_local_server(server: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(LOOPBACK_TEST_TIMEOUT, server)
+            .await
+            .expect("loopback server timed out")
+            .expect("loopback server task failed");
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                return String::from_utf8_lossy(&request).into_owned();
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(index) = request
+                .windows(4)
+                .position(|window| window == &b"\r\n\r\n"[..])
+            {
+                break index + 4;
+            }
+            assert!(request.len() < 16 * 1024, "test request headers too large");
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn write_parts(stream: &mut TcpStream, parts: &[&[u8]]) {
+        for part in parts {
+            if stream.write_all(part).await.is_err() {
+                return;
+            }
+        }
+        let _ = stream.flush().await;
+    }
+
+    #[tokio::test]
+    async fn openai_transport_rejects_declared_length_over_body_cap() {
+        let (listener, address) = bind_local_listener().await;
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut stream).await;
+            let _ = request_tx.send(request);
+            write_parts(
+                &mut stream,
+                &[
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n".as_slice(),
+                    b"{}".as_slice(),
+                ],
+            )
+            .await;
+        });
+        let provider = local_provider(address, Duration::from_secs(1));
+        let result = local_translate(&provider, "Synthetic final text.").await;
+        assert_eq!(result, Err(TranslationFailure::TooLarge));
+        assert_local_request(request_rx, "Synthetic final text.").await;
+        await_local_server(server).await;
+    }
+
+    #[tokio::test]
+    async fn openai_transport_rejects_cumulative_chunked_body_over_body_cap() {
+        let (listener, address) = bind_local_listener().await;
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut stream).await;
+            let _ = request_tx.send(request);
+            let first_size = format!("{:x}\r\n", MAX_RESPONSE_BYTES);
+            let first_body = vec![b'x'; MAX_RESPONSE_BYTES];
+            write_parts(
+                &mut stream,
+                &[
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".as_slice(),
+                    first_size.as_bytes(),
+                    first_body.as_slice(),
+                    b"\r\n1\r\nx\r\n0\r\n\r\n".as_slice(),
+                ],
+            )
+            .await;
+        });
+        let provider = local_provider(address, Duration::from_secs(1));
+        let result = local_translate(&provider, "Synthetic final text.").await;
+        assert_eq!(result, Err(TranslationFailure::TooLarge));
+        assert_local_request(request_rx, "Synthetic final text.").await;
+        await_local_server(server).await;
+    }
+
+    #[tokio::test]
+    async fn openai_transport_accepts_completed_response_at_exact_body_cap() {
+        let (listener, address) = bind_local_listener().await;
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let payload = serde_json::json!({
+            "status":"completed",
+            "output":[{"type":"message","content":[{"type":"output_text","text":"Hola sintético."}]}]
+        });
+        let mut body = serde_json::to_vec(&payload).unwrap();
+        assert!(body.len() < MAX_RESPONSE_BYTES);
+        body.resize(MAX_RESPONSE_BYTES, b' ');
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut stream).await;
+            let _ = request_tx.send(request);
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            write_parts(&mut stream, &[headers.as_bytes(), body.as_slice()]).await;
+        });
+        let provider = local_provider(address, Duration::from_secs(1));
+        let result = local_translate(&provider, "Synthetic final text.").await;
+        assert_eq!(result, Ok("Hola sintético.".into()));
+        assert_local_request(request_rx, "Synthetic final text.").await;
+        await_local_server(server).await;
+    }
+
+    #[tokio::test]
+    async fn openai_transport_does_not_follow_local_redirect() {
+        let (listener, address) = bind_local_listener().await;
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let location = format!("http://{address}/redirected");
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut stream).await;
+            let _ = request_tx.send(request);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            write_parts(&mut stream, &[response.as_bytes()]).await;
+            drop(stream);
+            if let Ok((mut second, _)) = listener.accept().await {
+                let _ = read_http_request(&mut second).await;
+                let payload = serde_json::json!({
+                    "status":"completed",
+                    "output":[{"content":[{"type":"output_text","text":"redirect followed"}]}]
+                });
+                let body = payload.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                write_parts(&mut second, &[response.as_bytes()]).await;
+            }
+        });
+        let provider = local_provider(address, Duration::from_secs(1));
+        let result = local_translate(&provider, "Synthetic final text.").await;
+        assert_eq!(result, Err(TranslationFailure::Redirect));
+        assert_local_request(request_rx, "Synthetic final text.").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn openai_transport_maps_request_timeout_to_static_timeout() {
+        let (listener, address) = bind_local_listener().await;
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_http_request(&mut stream).await;
+            let _ = request_tx.send(request);
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte).await;
+        });
+        let provider = local_provider(address, Duration::from_millis(250));
+        let result = local_translate(&provider, "Synthetic final text.").await;
+        assert_eq!(result, Err(TranslationFailure::Timeout));
+        assert_local_request(request_rx, "Synthetic final text.").await;
+        server.abort();
     }
 
     #[test]
@@ -924,7 +1191,7 @@ mod tests {
             !state
                 .lock()
                 .unwrap()
-                .fail(1, TranslationFailure::Timeout.message())
+                .fail_terminal(1, TranslationFailure::Timeout.message())
         );
         sink.enqueue(1, "late final".into());
         assert!(
@@ -936,6 +1203,49 @@ mod tests {
             let mut inner = state.lock().unwrap();
             inner.start_session(2, true);
             assert_eq!(inner.phase, TranslationPhase::Active);
+        }
+        assert!(!sink.terminate(STT_UNAVAILABLE));
+        assert_eq!(state.lock().unwrap().phase, TranslationPhase::Active);
+    }
+
+    #[test]
+    fn first_openai_failure_survives_stt_termination_with_stop_and_restart() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, _queue) = test_sink(Arc::clone(&state), notifier, cancel, 1);
+        let (first_error, first_sequence) = {
+            let mut inner = state.lock().unwrap();
+            assert!(inner.fail_terminal(1, TranslationFailure::Timeout.message()));
+            assert_eq!(inner.phase, TranslationPhase::Failed);
+            (inner.error, inner.sequence)
+        };
+        assert_eq!(first_error, Some(TranslationFailure::Timeout.message()));
+        assert!(!sink.terminate(STT_UNAVAILABLE));
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.phase, TranslationPhase::Failed);
+            assert_eq!(inner.error, first_error);
+            assert_eq!(inner.sequence, first_sequence);
+        }
+        {
+            let mut inner = state.lock().unwrap();
+            assert!(inner.stop(1));
+            assert_eq!(inner.phase, TranslationPhase::Off);
+            assert_eq!(inner.error, None);
+            inner.start_session(2, true);
+            assert_eq!(inner.phase, TranslationPhase::Active);
+            assert!(inner.fail_terminal(2, STT_UNAVAILABLE));
+            let first_stt_sequence = inner.sequence;
+            assert!(!inner.fail_terminal(2, TranslationFailure::Malformed.message()));
+            assert_eq!(inner.phase, TranslationPhase::Failed);
+            assert_eq!(inner.error, Some(STT_UNAVAILABLE));
+            assert_eq!(inner.sequence, first_stt_sequence);
+            assert!(inner.stop(2));
+            assert_eq!(inner.phase, TranslationPhase::Off);
+            inner.start_session(3, true);
+            assert_eq!(inner.phase, TranslationPhase::Active);
+            assert_eq!(inner.error, None);
         }
         assert!(!sink.terminate(STT_UNAVAILABLE));
         assert_eq!(state.lock().unwrap().phase, TranslationPhase::Active);
@@ -1130,13 +1440,13 @@ mod tests {
         inner.start_session(2, true);
         assert_eq!(inner.phase, TranslationPhase::Active);
         assert!(!inner.apply_result(1, 7, "stale".into(), 10));
-        assert!(!inner.fail(1, TranslationFailure::Malformed.message()));
+        assert!(!inner.fail_terminal(1, TranslationFailure::Malformed.message()));
         assert!(inner.segments.is_empty());
         assert!(inner.apply_result(2, 8, "fresco".into(), 25));
         assert_eq!(inner.latency_ms, Some(25));
         assert!(inner.stop(2));
         assert!(!inner.apply_result(2, 9, "late".into(), 30));
-        assert!(!inner.fail(2, TranslationFailure::Malformed.message()));
+        assert!(!inner.fail_terminal(2, TranslationFailure::Malformed.message()));
         assert_eq!(inner.segments.len(), 1);
         assert_eq!(inner.phase, TranslationPhase::Off);
     }

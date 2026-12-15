@@ -379,40 +379,13 @@ export function displayedConsent(
   return active ? isRemoteTranscription(transcript) : state[source];
 }
 
-export type TranslateConsentState = Record<Source, boolean>;
-
-export const initialTranslateConsent: TranslateConsentState = { mic: false, system: false };
-
-export function setTranslateConsent(
-  state: TranslateConsentState,
-  source: Source,
-  checked: boolean,
-): TranslateConsentState {
-  return state[source] === checked ? state : { ...state, [source]: checked };
-}
-
-export function clearTranslateConsent(
-  state: TranslateConsentState,
-  source: Source,
-): TranslateConsentState {
-  return setTranslateConsent(state, source, false);
-}
-
-export function consumeTranslateConsent(
-  state: TranslateConsentState,
-  source: Source,
-  active: boolean,
-): { intended: boolean; next: TranslateConsentState } {
-  return { intended: active && state[source], next: clearTranslateConsent(state, source) };
-}
-
 export function isRemoteTranslation(translation: Translation | undefined): boolean {
   return translation?.phase === "active";
 }
 
 export function displayedTranslateConsent(
   active: boolean,
-  state: TranslateConsentState,
+  state: ConsentState,
   source: Source,
   translation: Translation | undefined,
 ): boolean {

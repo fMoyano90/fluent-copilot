@@ -6,9 +6,7 @@ import {
   beginSourceRequest,
   captureControlMode,
   clearConsent,
-  clearTranslateConsent,
   consumeConsent,
-  consumeTranslateConsent,
   controlErrorMessage,
   createRequestTracker,
   displayedConsent,
@@ -16,7 +14,6 @@ import {
   finishSourceRequest,
   initialConsent,
   initialPending,
-  initialTranslateConsent,
   isRemoteTranscription,
   isRemoteTranslation,
   latestSources,
@@ -25,7 +22,6 @@ import {
   requestIsCurrent,
   setConsent,
   setSourcePending,
-  setTranslateConsent,
   type SourceStatus,
   type Sources,
   setCapture,
@@ -360,21 +356,48 @@ test("translation opt-in is one-shot per start, requires transcription and refle
     input: "0123456789abcdef",
     transcribe: true,
   });
-  const both = setTranslateConsent(setTranslateConsent(initialTranslateConsent, "mic", true), "system", true);
-  const started = consumeTranslateConsent(both, "mic", true);
+  const sttOnly = setConsent(initialConsent, "mic", true);
+  const translationOnly = setConsent(initialConsent, "system", true);
+  expect(sttOnly).toEqual({ mic: true, system: false });
+  expect(translationOnly).toEqual({ mic: false, system: true });
+  const both = setConsent(setConsent(initialConsent, "mic", true), "system", true);
+  const started = consumeConsent(both, "mic", true);
   expect(started).toEqual({ intended: true, next: { mic: false, system: true } });
-  expect(consumeTranslateConsent(both, "mic", false)).toEqual({
+  expect(consumeConsent(both, "mic", false)).toEqual({
     intended: false,
     next: { mic: false, system: true },
   });
-  expect(clearTranslateConsent(started.next, "system")).toEqual(initialTranslateConsent);
-  expect(setTranslateConsent(initialTranslateConsent, "mic", false)).toBe(initialTranslateConsent);
+  expect(clearConsent(started.next, "system")).toEqual(initialConsent);
+  expect(setConsent(initialConsent, "mic", false)).toBe(initialConsent);
+  expect(sttOnly).toEqual({ mic: true, system: false });
+  expect(translationOnly).toEqual({ mic: false, system: true });
   expect(isRemoteTranslation(translationFor(1, { phase: "active" }))).toBe(true);
   expect(isRemoteTranslation(translationFor(1, { phase: "failed" }))).toBe(false);
-  expect(displayedTranslateConsent(true, initialTranslateConsent, "mic", translationFor(1, { phase: "active" }))).toBe(true);
-  expect(displayedTranslateConsent(true, both, "mic", translationFor(1, { phase: "failed" }))).toBe(false);
+  expect(
+    displayedTranslateConsent(
+      true,
+      initialConsent,
+      "mic",
+      translationFor(1, { phase: "active" }),
+    ),
+  ).toBe(true);
+  expect(
+    displayedTranslateConsent(
+      true,
+      both,
+      "mic",
+      translationFor(1, { phase: "failed" }),
+    ),
+  ).toBe(false);
   expect(displayedTranslateConsent(false, both, "system", undefined)).toBe(true);
-  expect(displayedTranslateConsent(false, initialTranslateConsent, "mic", translationFor(1, { phase: "active" }))).toBe(false);
+  expect(
+    displayedTranslateConsent(
+      false,
+      initialConsent,
+      "mic",
+      translationFor(1, { phase: "active" }),
+    ),
+  ).toBe(false);
 
   const idle: Meter = { ...meter, phase: "idle", peak: 0 };
   vi.mocked(invoke).mockReset();
