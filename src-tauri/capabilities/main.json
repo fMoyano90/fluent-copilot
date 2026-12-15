@@ -1,6 +1,6 @@
 {
   "identifier": "main",
-  "description": "Local version, audio meter controls and optional window pinning.",
+  "description": "Local version, audio meter controls, Deepgram key management and optional window pinning.",
   "windows": ["main"],
   "permissions": [
     "allow-app-version",
@@ -8,6 +8,9 @@
     "allow-audio-status",
     "allow-microphone-inputs",
     "allow-system-outputs",
+    "allow-credential-status",
+    "allow-save-deepgram-key",
+    "allow-delete-deepgram-key",
     "core:window:allow-set-always-on-top"
   ]
 }

@@ -1,9 +1,8 @@
 pub mod microphone;
 pub mod system;
 
-use crate::transcription::{
-    self, Cancel, Session as TranscriptionSession, TranscribePhase, Transcript,
-};
+use crate::credentials;
+use crate::transcription::{Cancel, Session as TranscriptionSession, TranscribePhase, Transcript};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
@@ -118,10 +117,12 @@ struct Slot {
     transcript: Arc<Mutex<Transcript>>,
     cancel: Cancel,
     worker: Option<JoinHandle<()>>,
+    pending_start: Option<u64>,
 }
 
 impl Slot {
-    fn stop(&self) {
+    fn stop(&mut self) {
+        self.pending_start = None;
         self.cancel.cancel();
         let session = {
             let mut status = self.meter.lock().unwrap_or_else(|e| e.into_inner());
@@ -276,6 +277,16 @@ impl Notifier {
 struct Sessions {
     slots: [Slot; 2],
     closing: bool,
+    next_token: u64,
+}
+
+const START_PENDING: &str = "Capture start is already in progress.";
+const JOIN_FAILED: &str = "Could not wait for the previous capture worker.";
+
+enum StartStep {
+    JoinWorker(JoinHandle<()>),
+    Started,
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -325,10 +336,120 @@ impl Capture {
             let _ = worker.join();
         }
     }
+
+    fn stop_source(&self, source: Source) -> Result<(), &'static str> {
+        let mut sessions = self.sessions.lock().map_err(|_| "Controls unavailable")?;
+        if sessions.closing {
+            return Err("Window closing");
+        }
+        sessions.slots[source as usize].stop();
+        drop(sessions);
+        self.notifier.signal();
+        Ok(())
+    }
+
+    fn reserve_start(&self, source: Source) -> Result<u64, &'static str> {
+        let mut sessions = self.sessions.lock().map_err(|_| "Controls unavailable")?;
+        if sessions.closing {
+            return Err("Window closing");
+        }
+        if sessions.slots[source as usize].pending_start.is_some() {
+            return Err(START_PENDING);
+        }
+        let phase = sessions.slots[source as usize]
+            .meter
+            .lock()
+            .map_err(|_| "Meter unavailable")?
+            .phase;
+        if !matches!(phase, Phase::Idle | Phase::Failed) {
+            return Err("Capture is already active or stopping.");
+        }
+        let token = sessions.next_token.wrapping_add(1);
+        sessions.next_token = token;
+        sessions.slots[source as usize].pending_start = Some(token);
+        Ok(token)
+    }
+
+    fn release_start(&self, source: Source, token: u64) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut sessions.slots[source as usize];
+        if slot.pending_start == Some(token) {
+            slot.pending_start = None;
+        }
+    }
+
+    fn handle_join_result(
+        &self,
+        source: Source,
+        token: u64,
+        joined: bool,
+    ) -> Result<(), &'static str> {
+        if joined {
+            Ok(())
+        } else {
+            self.release_start(source, token);
+            Err(JOIN_FAILED)
+        }
+    }
+
+    fn start_reserved(
+        &self,
+        source: Source,
+        selected: &str,
+        transcribe: bool,
+        token: u64,
+        key: &mut Option<String>,
+    ) -> Result<StartStep, &'static str> {
+        let mut sessions = self.sessions.lock().map_err(|_| "Controls unavailable")?;
+        if sessions.closing {
+            let slot = &mut sessions.slots[source as usize];
+            if slot.pending_start == Some(token) {
+                slot.pending_start = None;
+            }
+            return Err("Window closing");
+        }
+        let slot = &mut sessions.slots[source as usize];
+        if slot.pending_start != Some(token) {
+            return Ok(StartStep::Cancelled);
+        }
+        let phase = slot.meter.lock().map_err(|_| "Meter unavailable")?.phase;
+        if !matches!(phase, Phase::Idle | Phase::Failed) {
+            slot.pending_start = None;
+            return Err("Capture is already active or stopping.");
+        }
+        if let Some(worker) = slot.worker.take() {
+            return Ok(StartStep::JoinWorker(worker));
+        }
+        let worker_key = key.take();
+        let key_device = selected.to_owned();
+        let result = slot.start(
+            source,
+            selected,
+            transcribe,
+            self.notifier.clone(),
+            move |meter, transcript, cancel, notifier| {
+                measure(
+                    source,
+                    &key_device,
+                    transcribe,
+                    worker_key,
+                    meter,
+                    transcript,
+                    cancel,
+                    notifier,
+                )
+            },
+        );
+        if slot.pending_start == Some(token) {
+            slot.pending_start = None;
+        }
+        result?;
+        Ok(StartStep::Started)
+    }
 }
 
 #[tauri::command]
-pub fn set_capture(
+pub async fn set_capture(
     state: tauri::State<'_, Capture>,
     source: Source,
     active: bool,
@@ -337,52 +458,34 @@ pub fn set_capture(
     transcribe: Option<bool>,
 ) -> Result<(), &'static str> {
     if !active {
-        let sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
-        if sessions.closing {
-            return Err("Window closing");
-        }
-        sessions.slots[source as usize].stop();
-        drop(sessions);
-        state.notifier.signal();
-        return Ok(());
+        return state.stop_source(source);
     }
     let transcribe = transcribe.unwrap_or(false);
-    if transcribe {
-        transcription::check_ready()?;
-    }
-    let selected = selection(source, input.as_deref(), output.as_deref())?;
+    let selected = selection(source, input.as_deref(), output.as_deref())?.to_owned();
+    let token = state.reserve_start(source)?;
+    let mut key = if transcribe {
+        match credentials::resolve_for_start().await {
+            Ok(key) => Some(key),
+            Err(error) => {
+                state.release_start(source, token);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     loop {
-        let old_worker = {
-            let mut sessions = state.sessions.lock().map_err(|_| "Controls unavailable")?;
-            if sessions.closing {
-                return Err("Window closing");
+        match state.start_reserved(source, &selected, transcribe, token, &mut key)? {
+            StartStep::Started | StartStep::Cancelled => return Ok(()),
+            StartStep::JoinWorker(worker) => {
+                // Join a finished worker off the async/UI runtime and outside locks.
+                let joined = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = worker.join();
+                })
+                .await
+                .is_ok();
+                state.handle_join_result(source, token, joined)?;
             }
-            let slot = &mut sessions.slots[source as usize];
-            let finished = matches!(
-                slot.meter.lock().map_err(|_| "Meter unavailable")?.phase,
-                Phase::Idle | Phase::Failed
-            );
-            if finished && slot.worker.is_some() {
-                slot.worker.take()
-            } else {
-                let key = selected.to_owned();
-                slot.start(
-                    source,
-                    selected,
-                    transcribe,
-                    state.notifier.clone(),
-                    move |meter, transcript, cancel, notifier| {
-                        measure(
-                            source, &key, transcribe, meter, transcript, cancel, notifier,
-                        )
-                    },
-                )?;
-                return Ok(());
-            }
-        };
-        if let Some(worker) = old_worker {
-            // Join a finished worker outside all capture/audio mutexes.
-            let _ = worker.join();
         }
     }
 }
@@ -469,10 +572,12 @@ fn stalled(
     Ok(gap >= Duration::from_secs(2))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure(
     source: Source,
     selected: &str,
     transcribe: bool,
+    key: Option<String>,
     meter: &Mutex<Meter>,
     transcript: Arc<Mutex<Transcript>>,
     cancel: Cancel,
@@ -553,12 +658,13 @@ fn measure(
     }
     let session = meter.lock().map_err(|_| "Meter unavailable")?.session;
     let transcription = if transcribe {
-        TranscriptionSession::start(
+        TranscriptionSession::start_with_key(
             session,
             rate,
             Arc::clone(&transcript),
             notifier.clone(),
             cancel.clone(),
+            key.ok_or(credentials::KEY_MISSING),
         )
     } else {
         None
@@ -1067,5 +1173,142 @@ mod tests {
         let state = slot.transcript.lock().unwrap();
         assert_eq!(state.phase, TranscribePhase::Failed);
         assert_eq!(state.error, Some("Transcription stopped unexpectedly."));
+    }
+
+    #[test]
+    fn pending_start_rejects_overlap_and_stop_or_shutdown_cancels_it() {
+        let capture = Capture::default();
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(capture.reserve_start(Source::Mic), Err(START_PENDING));
+        let system_token = capture.reserve_start(Source::System).unwrap();
+        assert_ne!(token, system_token);
+        capture.stop_source(Source::System).unwrap();
+        {
+            let sessions = capture.sessions.lock().unwrap();
+            assert_eq!(sessions.slots[0].pending_start, Some(token));
+            assert_eq!(sessions.slots[1].pending_start, None);
+        }
+        capture.stop_source(Source::Mic).unwrap();
+        let mut key = Some("synthetic-key".to_owned());
+        let step = capture
+            .start_reserved(Source::Mic, "0123456789abcdef", true, token, &mut key)
+            .unwrap();
+        assert!(matches!(step, StartStep::Cancelled));
+        assert_eq!(key.as_deref(), Some("synthetic-key"));
+        {
+            let sessions = capture.sessions.lock().unwrap();
+            let slot = &sessions.slots[0];
+            assert!(slot.worker.is_none());
+            assert_eq!(slot.meter.lock().unwrap().phase, Phase::Idle);
+        }
+
+        let next = capture.reserve_start(Source::Mic).unwrap();
+        assert_ne!(next, token);
+        assert!(matches!(
+            capture
+                .start_reserved(Source::Mic, "0123456789abcdef", true, token, &mut key,)
+                .unwrap(),
+            StartStep::Cancelled
+        ));
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(next),
+            "a stale start must not clear a newer reservation"
+        );
+        capture.shutdown();
+        {
+            let sessions = capture.sessions.lock().unwrap();
+            assert!(sessions.closing);
+            assert_eq!(sessions.slots[0].pending_start, None);
+            assert_eq!(sessions.slots[1].pending_start, None);
+        }
+        assert_eq!(capture.reserve_start(Source::Mic), Err("Window closing"));
+    }
+
+    #[test]
+    fn join_worker_step_keeps_reservation_until_cancelled_or_joined() {
+        let capture = Capture::default();
+        {
+            let mut sessions = capture.sessions.lock().unwrap();
+            sessions.slots[0]
+                .start(
+                    Source::Mic,
+                    "mic",
+                    false,
+                    capture.notifier.clone(),
+                    |_, _, _, _| Ok(()),
+                )
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let phase = capture.sessions.lock().unwrap().slots[0]
+                .meter
+                .lock()
+                .unwrap()
+                .phase;
+            if phase == Phase::Idle {
+                break;
+            }
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        let mut key = None;
+        let step = capture
+            .start_reserved(Source::Mic, "0123456789abcdef", false, token, &mut key)
+            .unwrap();
+        let worker = match step {
+            StartStep::JoinWorker(worker) => worker,
+            StartStep::Started | StartStep::Cancelled => panic!("expected finished worker"),
+        };
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(token)
+        );
+        capture.stop_source(Source::Mic).unwrap();
+        let _ = worker.join();
+        assert!(matches!(
+            capture
+                .start_reserved(Source::Mic, "0123456789abcdef", false, token, &mut key)
+                .unwrap(),
+            StartStep::Cancelled
+        ));
+        assert!(capture.sessions.lock().unwrap().slots[0].worker.is_none());
+
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(
+            capture.handle_join_result(Source::Mic, token, false),
+            Err(JOIN_FAILED)
+        );
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            None
+        );
+        assert_eq!(
+            capture.reserve_start(Source::Mic),
+            Ok(token.wrapping_add(1))
+        );
+    }
+
+    #[test]
+    fn join_success_keeps_reservation_and_stale_join_failure_does_not_clear_newer_one() {
+        let capture = Capture::default();
+        let token = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(capture.handle_join_result(Source::Mic, token, true), Ok(()));
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(token)
+        );
+        capture.stop_source(Source::Mic).unwrap();
+        let newer = capture.reserve_start(Source::Mic).unwrap();
+        assert_eq!(
+            capture.handle_join_result(Source::Mic, token, false),
+            Err(JOIN_FAILED)
+        );
+        assert_eq!(
+            capture.sessions.lock().unwrap().slots[0].pending_start,
+            Some(newer)
+        );
     }
 }

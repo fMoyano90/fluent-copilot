@@ -7,6 +7,21 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Desktop shell with a native version command, response validation and error handling.
-- Rust and TypeScript tests, local quality checks and a macOS CI workflow.
-- English and Spanish setup guides, community policies and issue and PR templates.
+- Verified desktop audio feasibility on one Intel Mac: independent microphone and system audio capture, simultaneous capture and device release (FC-POC-001).
+- Local microphone capture with input selection, macOS permission handling, visible level meter, bounded native queue with dropped-frame counts and recovery guidance for permission or device failures (FC-010).
+- Optional system audio capture using a CoreAudio process tap on a selected output, with output eligibility checks, route and format change handling and explicit permission errors (FC-011).
+- Real-time audio status IPC with independent microphone and system sessions, typed meter updates and no raw audio over IPC (FC-020).
+- Opt-in per-source live English transcription through Deepgram's fixed streaming endpoint, with partial and finalized segments, a **Transcript lag (interim)** metric, bounded retries and safe failure states (FC-021).
+- Deepgram credential management: save or replace a key in this app's own macOS Keychain entry, delete only that entry, and see the effective credential source without displaying the key. The masked entry clears promptly after save, replace or delete (FC-021.1).
+- English and Spanish setup guides, community policies, issue and PR templates, Rust and TypeScript tests, local quality checks and a macOS CI workflow.
 - AGPL-3.0-only licensing for the project.
+
+### Changed
+
+- Deepgram credentials now resolve from an explicit saved macOS Keychain entry, with `DEEPGRAM_API_KEY` in the environment acting as a clearly labelled override that is never imported automatically. Local meter-only capture needs no key.
+- Starting transcription reads the credential once per opt-in start; missing, invalid or denied Keychain access shows a static error before capture starts and never falls back silently. An explicitly set empty or whitespace-only `DEEPGRAM_API_KEY` is reported as an invalid override with fix/unset guidance instead of missing-key or Keychain fallback. Pending starts reject overlaps and are cancelled by Stop or shutdown without affecting an active other source, while Stop on the same source remains available while its start waits on Keychain.
+
+### Security
+
+- Audio leaves the device only after explicit per-source opt-in and start, under the user's Deepgram account terms, with model-improvement opt-out requested and no audio or transcript recorded or saved by the app.
+- Deepgram keys are never returned over IPC, logged, placed in URLs or echoed in errors; credential status checks only entry presence without retrieving the saved password, and stale status is invalidated after rejected refreshes or uncertain write failures so saving/deleting remain disabled while presence is unknown. Only allowlisted static credential errors are displayed; provider transcripts are treated as untrusted bounded data, redirects are not followed, and key-management commands are restricted to the local main window.

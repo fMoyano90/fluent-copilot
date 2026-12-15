@@ -5,6 +5,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "audio_status",
         "microphone_inputs",
         "system_outputs",
+        "credential_status",
+        "save_deepgram_key",
+        "delete_deepgram_key",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
     Ok(())

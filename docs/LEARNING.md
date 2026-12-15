@@ -8,6 +8,7 @@ Learn Rust and spoken English through real product development, not passive agen
 | FC-POC-001 / FC-010 / FC-011 | Borrowing, callbacks, lifetimes, RAII/Drop, Send/Sync, OS resource lifecycles |
 | FC-020 | Bounded channels, threads vs async tasks, backpressure, cancellation |
 | FC-021 | Traits at provider boundaries, async IO, serialization, error propagation |
+| FC-021.1 | Safe OS bindings, blocking work off runtime threads, OSStatus mapping, secret-free DTOs, test fakes |
 | FC-030 / FC-040 | Tokio tasks, context/state, stream handling, stale-result cancellation |
 | FC-050 / FC-060 | Domain enums, invariants, testable policy, secret management |
 | FC-065 / FC-070 | cfg targets, native dependencies, profiling, packaging |

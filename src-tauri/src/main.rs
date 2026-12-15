@@ -3,6 +3,8 @@
 #[cfg(target_os = "macos")]
 mod audio;
 #[cfg(target_os = "macos")]
+mod credentials;
+#[cfg(target_os = "macos")]
 mod transcription;
 
 // Tauri embeds Info.plist in dev mode only; the standalone spike also needs usage strings.
@@ -27,7 +29,10 @@ fn main() -> tauri::Result<()> {
             audio::microphone::microphone_inputs,
             audio::system::system_outputs,
             audio::set_capture,
-            audio::audio_status
+            audio::audio_status,
+            credentials::credential_status,
+            credentials::save_deepgram_key,
+            credentials::delete_deepgram_key
         ])
         .on_window_event(|window, event| {
             if matches!(

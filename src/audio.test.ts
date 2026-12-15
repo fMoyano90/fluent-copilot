@@ -3,16 +3,23 @@ import { expect, test, vi } from "vitest";
 import {
   applyCaptureChange,
   audioStatus,
+  beginSourceRequest,
+  captureControlMode,
   clearConsent,
   consumeConsent,
   controlErrorMessage,
+  createRequestTracker,
   displayedConsent,
+  finishSourceRequest,
   initialConsent,
+  initialPending,
   isRemoteTranscription,
   latestSources,
   type Meter,
   microphoneInputs,
+  requestIsCurrent,
   setConsent,
+  setSourcePending,
   type SourceStatus,
   type Sources,
   setCapture,
@@ -278,13 +285,15 @@ test("immediate failed start clears only that source consent and returns control
   const started = consumeConsent(both, "mic", true);
   const idle: Meter = { ...meter, phase: "idle", sequence: 5, peak: 0 };
   vi.mocked(invoke).mockReset();
+  const missingKey =
+    "No Deepgram API key is available. Save one in the macOS Keychain or set DEEPGRAM_API_KEY.";
   vi.mocked(invoke)
-    .mockRejectedValueOnce("Set DEEPGRAM_API_KEY in the environment before enabling transcription.")
+    .mockRejectedValueOnce(missingKey)
     .mockResolvedValueOnce(events(idle, idle));
   const outcome = await applyCaptureChange("mic", true, "0123456789abcdef", started.intended);
   expect(outcome).toEqual({
     sources: [source(idle), source(idle)],
-    error: "Set DEEPGRAM_API_KEY in the environment before enabling transcription.",
+    error: missingKey,
     unavailable: false,
   });
   expect(displayedConsent(false, started.next, "mic", undefined)).toBe(false);
@@ -303,6 +312,64 @@ test("manual refresh or device change clears only the affected source consent", 
   expect(clearConsent(both, "system")).toEqual({ mic: true, system: false });
   expect(clearConsent(both, "mic")).toEqual({ mic: false, system: true });
   expect(clearConsent(initialConsent, "mic")).toBe(initialConsent);
+});
+
+test("per-source pending flags isolate concurrent source changes", () => {
+  const micPending = setSourcePending(initialPending, "mic", "start");
+  expect(micPending).toEqual({ mic: "start", system: null });
+  expect(setSourcePending(micPending, "mic", "start")).toBe(micPending);
+  const bothPending = setSourcePending(micPending, "system", "start");
+  expect(bothPending).toEqual({ mic: "start", system: "start" });
+  const systemDone = setSourcePending(bothPending, "system", null);
+  expect(systemDone).toEqual({ mic: "start", system: null });
+  expect(setSourcePending(systemDone, "mic", null)).toEqual(initialPending);
+});
+
+test("pending start allows an immediate same-source stop and rejects double requests", () => {
+  const tracker = createRequestTracker();
+  const start = beginSourceRequest(tracker, "mic", "start");
+  if (start === null) throw new Error("start should be accepted");
+  expect(beginSourceRequest(tracker, "mic", "start")).toBeNull();
+  const stop = beginSourceRequest(tracker, "mic", "stop");
+  if (stop === null) throw new Error("stop should be accepted while start is pending");
+  expect(stop).not.toBe(start);
+  expect(beginSourceRequest(tracker, "mic", "stop")).toBeNull();
+  expect(requestIsCurrent(tracker, "mic", start)).toBe(false);
+  expect(finishSourceRequest(tracker, "mic", start)).toBe(false);
+  expect(tracker.pending.mic).toBe("stop");
+  expect(requestIsCurrent(tracker, "mic", stop)).toBe(true);
+  expect(finishSourceRequest(tracker, "mic", stop)).toBe(true);
+  expect(tracker.pending.mic).toBeNull();
+});
+
+test("stale completions after stop or newer start are ignored and sources stay independent", () => {
+  const tracker = createRequestTracker();
+  const first = beginSourceRequest(tracker, "mic", "start");
+  if (first === null) throw new Error("start should be accepted");
+  const stop = beginSourceRequest(tracker, "mic", "stop");
+  if (stop === null) throw new Error("stop should be accepted");
+  expect(finishSourceRequest(tracker, "mic", first)).toBe(false);
+  expect(tracker.pending.mic).toBe("stop");
+  expect(finishSourceRequest(tracker, "mic", stop)).toBe(true);
+  const newer = beginSourceRequest(tracker, "mic", "start");
+  if (newer === null) throw new Error("newer start should be accepted");
+  expect(finishSourceRequest(tracker, "mic", first)).toBe(false);
+  expect(tracker.pending.mic).toBe("start");
+  const system = beginSourceRequest(tracker, "system", "start");
+  if (system === null) throw new Error("system start should be accepted");
+  expect(system).not.toBe(newer);
+  expect(tracker.pending).toEqual({ mic: "start", system: "start" });
+  expect(finishSourceRequest(tracker, "mic", newer)).toBe(true);
+  expect(tracker.pending).toEqual({ mic: null, system: "start" });
+});
+
+test("control mode exposes Stop while a start is pending on the same source", () => {
+  expect(captureControlMode(false, null)).toBe("start");
+  expect(captureControlMode(true, null)).toBe("stop");
+  expect(captureControlMode(false, "start")).toBe("stop");
+  expect(captureControlMode(true, "start")).toBe("stop");
+  expect(captureControlMode(false, "stop")).toBe("busy");
+  expect(captureControlMode(true, "stop")).toBe("busy");
 });
 
 test("active checkbox reflects native remote phases after reload and ignores stale intent", () => {
@@ -326,7 +393,9 @@ test("active checkbox reflects native remote phases after reload and ignores sta
 });
 
 test("capture change errors use safe controlError text and report unavailable status", async () => {
-  expect(controlErrorMessage("Set DEEPGRAM_API_KEY")).toBe("Set DEEPGRAM_API_KEY");
+  expect(controlErrorMessage("macOS Keychain access was denied.")).toBe(
+    "macOS Keychain access was denied.",
+  );
   expect(controlErrorMessage(new Error("raw"))).toBe("Could not update audio capture controls.");
   expect(controlErrorMessage("")).toBe("Could not update audio capture controls.");
   vi.mocked(invoke).mockReset();

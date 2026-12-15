@@ -8,7 +8,7 @@ Fluent Copilot es un proyecto de escritorio de código abierto para profesionale
 
 Queremos ayudar a las personas a expresar sus propias ideas en el momento y a practicar después, para que cada vez necesiten menos asistencia.
 
-> **Desarrollo inicial:** El mantenedor [validó la captura experimental de audio](docs/STATUS.md#fc-poc-001) en un Mac Intel. El prototipo requiere macOS 14.6 o posterior. La transcripción de inglés en vivo con Deepgram está implementada con activación explícita por fuente y espera validación manual; todavía no hay traducción, asistencia con IA ni instalador.
+> **Desarrollo inicial:** El mantenedor [validó la captura experimental de audio](docs/STATUS.md#fc-poc-001) en un Mac Intel. El prototipo requiere macOS 14.6 o posterior. La transcripción de inglés en vivo con Deepgram está implementada con activación explícita por fuente y el almacenamiento de credenciales en el Llavero de macOS está implementado; ambos esperan validación manual pendiente. Todavía no hay traducción, asistencia con IA ni instalador.
 
 ## Qué funciona hoy
 
@@ -19,6 +19,8 @@ En **Output device**, elige el dispositivo que reproduce tu audio autorizado y p
 La transcripción de inglés en vivo es opcional por fuente. Marca **Transcribe microphone/system audio with Deepgram (English)** antes de pulsar Start. La interfaz avisa que el audio de esa fuente se envía fuera del equipo a `wss://api.deepgram.com/v1/listen` bajo los términos de tu cuenta de Deepgram (con exclusión de mejora del modelo solicitada mediante `mip_opt_out=true`). Deja la casilla desmarcada para captura local solo de medidor; el audio nunca se envía si no activas la transcripción para esa fuente. El consentimiento es una intención de un solo uso por fuente: se consume en el intento de inicio de esa fuente (se limpia de inmediato incluso si falla al instante), premarcar ambas fuentes conserva la intención de la otra y, mientras está activa, la casilla refleja el estado remoto nativo; refrescar o cambiar de dispositivo limpia solo esa fuente. Mientras la transcripción remota está conectando, escuchando o reconectando, el estado de la fuente lo indica explícitamente. Para cambiar la opción debes detener la fuente. Sin la casilla marcada no se crea sesión con el proveedor, no se convierte PCM para envío ni se abre conexión de red.
 
 Aparecen segmentos parciales y finales por fuente con la métrica **Transcript lag (interim)**, mientras Stop y el medidor permanecen encima de la transcripción acotada y desplazable; no se graba ni guarda audio ni transcripción. Stop cancela la transcripción directamente y con prontitud, sin enviar audio nuevo después de detenerse. El audio capturado antes de abrir la primera conexión (DNS/TLS/handshake) o durante una reconexión se descarta y cuenta como frames descartados en vez de reproducirse; los reintentos son acotados y pueden dejar un vacío en la transcripción. [Estado de FC-021](docs/STATUS.md#fc-021--live-stt).
+
+**Credencial de Deepgram:** En la sección **Deepgram credential** puedes guardar o reemplazar explícitamente una clave en la entrada propia de esta app en el Llavero de macOS (`local.fluentcopilot.desktop` / `deepgram-api-key`) o eliminar solo esa entrada. El campo enmascarado y no controlado se envía al proceso nativo solo para la acción de guardar y se limpia de inmediato; la app no vuelve a mostrar la clave, no la devuelve por IPC, no la registra ni la almacena fuera de esa entrada del Llavero. El estado comprueba solo si existe la entrada de esta app —sin recuperar la clave guardada— y muestra la fuente efectiva sin mostrar la clave: `DEEPGRAM_API_KEY` en el entorno es una sobrescritura claramente etiquetada que tiene prioridad y nunca se importa automáticamente; un valor definido explícitamente vacío o solo con espacios se informa como sobrescritura inválida con indicaciones para corregirla o quitarla, y nunca recurre al Llavero. Si no existe, se usa la entrada guardada en el Llavero. Si falta la clave, es inválida o se deniega el acceso al Llavero, aparece un error estático antes de iniciar la captura sin respaldo silencioso; la captura local solo de medidor funciona sin clave ni recuperar una contraseña guardada. Si se desconoce la presencia en el Llavero (incluida una actualización rechazada o un fallo incierto al guardar/eliminar), guardar y eliminar quedan deshabilitados para no sobrescribir en silencio una entrada existente. [Estado de la credencial en Llavero](docs/STATUS.md#fc-0211--macos-keychain-credential-storage).
 
 ## Hoja de ruta
 
@@ -33,7 +35,7 @@ Consulta los [criterios de cada hito](docs/ROADMAP.md).
 
 Rust y Tauri 2 alojan una interfaz React 19 compilada con TypeScript estricto y Vite. Los recursos se empaquetan localmente. No hay servidor HTTP, cuentas ni telemetría. La única conexión saliente es un WebSocket opcional a Deepgram mientras al menos una fuente con transcripción activada está en marcha. La [arquitectura](docs/ARCHITECTURE.md) describe el procesamiento de audio nativo y la sesión de transcripción.
 
-La captura es visible, consentida y controlada por el usuario, sin guardar grabaciones ni transcripciones. **Bring Your Own Key (BYOK):** la transcripción en vivo usa Deepgram y lee la clave solo desde la variable de entorno `DEEPGRAM_API_KEY` en el proceso Rust; nunca llega al frontend, no se registra ni se almacena en la app. Le pagas directamente a Deepgram por el consumo y aplican sus términos de procesamiento y retención. Sin activación y clave no se necesita ninguna clave ni se conecta con el proveedor. El audio sin procesar nunca pasa por IPC.
+La captura es visible, consentida y controlada por el usuario, sin guardar grabaciones ni transcripciones. **Bring Your Own Key (BYOK):** la transcripción en vivo usa Deepgram. Puedes guardar la clave en la entrada propia de esta app en el Llavero de macOS o definir `DEEPGRAM_API_KEY` en el entorno como una sobrescritura claramente etiquetada que tiene prioridad y nunca se importa automáticamente. El proceso Rust maneja la clave y nunca la devuelve al frontend, no la registra, no la incluye en URLs ni la almacena fuera de esa entrada del Llavero; el estado de la credencial solo comprueba si la entrada existe sin leer la contraseña. Le pagas directamente a Deepgram por el consumo y aplican sus términos de procesamiento y retención. Sin activación no se necesita clave, no se recupera una contraseña guardada ni se conecta con el proveedor. El audio sin procesar nunca pasa por IPC.
 
 ## Desarrollo local (Mac Intel)
 
@@ -50,7 +52,13 @@ pnpm install --frozen-lockfile
 pnpm check
 ```
 
-Para transcripción en vivo, compila primero sin la clave (`pnpm check` o `pnpm build`) y luego entrega tu propia clave solo al ejecutable ya compilado mediante una lectura oculta de zsh. Evita comandos `export` literales (historial de shell), pasar la clave a comandos de compilación (incluido `pnpm dev`, que compila el frontend) o guardarla en configuración del frontend:
+Para transcripción en vivo, compila primero sin ninguna clave (`pnpm check` o `pnpm build`). Luego lanza el ejecutable ya compilado sin la variable de entorno y escribe tu clave en el campo enmascarado **Deepgram credential** de la app para guardarla explícitamente en el Llavero de macOS:
+
+```sh
+env -u DEEPGRAM_API_KEY ./src-tauri/target/debug/fluent-copilot
+```
+
+Como alternativa, entrega tu propia clave solo al ejecutable ya compilado mediante una lectura oculta de zsh como sobrescritura de entorno claramente etiquetada. Evita comandos `export` literales (historial de shell), pasar la clave a comandos de compilación (incluido `pnpm dev`, que compila el frontend) o guardarla en configuración del frontend. La app nunca importa automáticamente la sobrescritura de entorno al Llavero:
 
 ```zsh
 read -s "DEEPGRAM_API_KEY?Deepgram API key (hidden): "; echo
@@ -83,7 +91,7 @@ pnpm dev
 
 Se compilan los recursos estáticos y se ejecuta `tauri dev --no-dev-server`. Reinicia tras editar la interfaz. Deberías ver una ventana **Fluent Copilot** con **Ready to start. Version 0.1.0**. Un error o una verificación que nunca termina indican un fallo. Sal con Command-Q y comprueba que `echo $?` devuelva `0`.
 
-Vitest simula IPC y mensajes del proveedor. Solo una ejecución manual con tu audio autorizado y tu clave Deepgram comprueba la WebView, el WebSocket, la captura y el cierre. Para transcripción, compila sin la clave y lanza el ejecutable con la lectura oculta de zsh en lugar de `pnpm dev`; sigue las [pruebas manuales de FC-021](docs/STATUS.md#fc-021--live-stt) y nunca uses audio confidencial ni pegues claves en registros o reportes.
+Vitest simula IPC y mensajes del proveedor. Solo una ejecución manual con tu audio autorizado y tu clave Deepgram comprueba la WebView, los diálogos del Llavero, el WebSocket, la captura y el cierre. Para transcripción, compila sin la clave y lanza el ejecutable en lugar de `pnpm dev`, usando el campo del Llavero con `env -u DEEPGRAM_API_KEY` o la sobrescritura de entorno con lectura oculta de zsh; sigue las [pruebas manuales de FC-021](docs/STATUS.md#fc-021--live-stt) y las [pruebas del Llavero de FC-021.1](docs/STATUS.md#fc-0211--macos-keychain-credential-storage), y nunca uses audio confidencial ni pegues claves en registros o reportes.
 
 ## Contribuciones
 
