@@ -168,6 +168,11 @@ impl OpenAi {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn client_is_initialized(&self) -> bool {
+        self.client.get().is_some()
+    }
+
     pub(crate) async fn post_responses(
         &self,
         key: &str,

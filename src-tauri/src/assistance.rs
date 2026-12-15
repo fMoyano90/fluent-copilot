@@ -299,9 +299,18 @@ impl AssistanceInner {
     }
 }
 
-#[derive(Default)]
 pub struct Assistance {
     inner: Mutex<AssistanceInner>,
+    provider: OpenAiProvider,
+}
+
+impl Default for Assistance {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(AssistanceInner::default()),
+            provider: OpenAiProvider::new(),
+        }
+    }
 }
 
 impl Assistance {
@@ -439,14 +448,13 @@ pub async fn request_assistance(
     action: AssistanceAction,
     text: String,
 ) -> Result<AssistanceResult, &'static str> {
-    let provider = OpenAiProvider::new();
     state
         .request(
             request_id,
             action,
             text,
             credentials::resolve_openai_for_start(),
-            &provider,
+            &state.provider,
         )
         .await
 }
@@ -690,6 +698,118 @@ mod tests {
             .unwrap();
         assert_eq!(result, Err(CANCELLED));
         assert_eq!(provider.requests().len(), 1);
+        assert!(!service.is_active());
+    }
+
+    #[tokio::test]
+    async fn managed_assistance_keeps_one_lazy_provider_without_storing_request_data() {
+        let service = Arc::new(Assistance::default());
+        assert!(!service.provider.client.client_is_initialized());
+        let provider_ptr = &service.provider as *const OpenAiProvider;
+        let pending = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .request(
+                        11,
+                        AssistanceAction::Reply,
+                        "Synthetic context.".into(),
+                        std::future::pending::<Result<String, &'static str>>(),
+                        &service.provider,
+                    )
+                    .await
+            })
+        };
+        wait_until(|| service.is_active()).await;
+        assert_eq!(provider_ptr, &service.provider as *const OpenAiProvider);
+        assert!(!service.provider.client.client_is_initialized());
+        service.cancel(11);
+        let stopped = tokio::time::timeout(Duration::from_millis(200), pending)
+            .await
+            .expect("cancel waited for managed provider")
+            .unwrap();
+        assert_eq!(stopped, Err(CANCELLED));
+        assert_eq!(provider_ptr, &service.provider as *const OpenAiProvider);
+        assert!(!service.provider.client.client_is_initialized());
+    }
+
+    #[tokio::test]
+    async fn late_cancel_after_finish_blocks_only_old_id_and_fresh_id_is_accepted() {
+        const OLD_ID: u64 = 9_007_199_254_740_991;
+        const FRESH_ID: u64 = 4_503_599_627_370_000;
+        const PRE_CANCELLED_ID: u64 = 123_456_789;
+        let service = Assistance::default();
+        let provider = FakeProvider::new(vec![
+            FakeReply::Immediate(Ok(AssistanceResult::Idea {
+                english: "Synthetic old accepted.".into(),
+            })),
+            FakeReply::Immediate(Ok(AssistanceResult::Idea {
+                english: "Synthetic fresh accepted.".into(),
+            })),
+        ]);
+        let first = service
+            .request(
+                OLD_ID,
+                AssistanceAction::Idea,
+                "Old synthetic idea.".into(),
+                ready_key(),
+                &provider,
+            )
+            .await;
+        assert_eq!(
+            first,
+            Ok(AssistanceResult::Idea {
+                english: "Synthetic old accepted.".into(),
+            })
+        );
+        assert!(!service.is_active());
+
+        service.cancel(OLD_ID);
+        let fresh = service
+            .request(
+                FRESH_ID,
+                AssistanceAction::Idea,
+                "Fresh synthetic idea.".into(),
+                ready_key(),
+                &provider,
+            )
+            .await;
+        assert_eq!(
+            fresh,
+            Ok(AssistanceResult::Idea {
+                english: "Synthetic fresh accepted.".into(),
+            })
+        );
+        assert_eq!(provider.requests().len(), 2);
+
+        assert_eq!(
+            service
+                .request(
+                    OLD_ID,
+                    AssistanceAction::Idea,
+                    "Old id retry.".into(),
+                    ready_key(),
+                    &provider,
+                )
+                .await,
+            Err(CANCELLED)
+        );
+        assert_eq!(provider.requests().len(), 2);
+
+        service.cancel(PRE_CANCELLED_ID);
+        assert_eq!(
+            service
+                .request(
+                    PRE_CANCELLED_ID,
+                    AssistanceAction::Idea,
+                    "Pre-cancelled synthetic idea.".into(),
+                    ready_key(),
+                    &provider,
+                )
+                .await,
+            Err(CANCELLED)
+        );
+        assert_eq!(provider.requests().len(), 2);
         assert!(!service.is_active());
     }
 

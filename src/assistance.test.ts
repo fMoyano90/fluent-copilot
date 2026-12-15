@@ -11,9 +11,11 @@ import {
   contextFromTranscriptSegment,
   createAssistanceTracker,
   finishAssistanceRequest,
+  generateRequestId,
   parseAssistanceIdea,
   parseAssistanceReply,
   requestAssistance,
+  type RequestIdEntropy,
   validateAssistanceInput,
 } from "./assistance";
 
@@ -25,6 +27,16 @@ function deferred<T>() {
     resolve = done;
   });
   return { promise, resolve };
+}
+
+function controlledEntropy(ids: number[]): RequestIdEntropy {
+  let index = 0;
+  return (words) => {
+    const id = ids[index] ?? 1;
+    index += 1;
+    words[1] = id % 0x100000000;
+    words[0] = (id - words[1]) / 0x100000000;
+  };
 }
 
 test("disclosure and transcript copy are explicit, manual and bounded", () => {
@@ -58,9 +70,39 @@ test("only the active action's own field edit invalidates or cancels it", () => 
   expect(actionUsesField("idea", "context")).toBe(false);
 });
 
-test("validates input locally without issuing requests", async () => {
+test("request ids use fresh full safe positive 53-bit entropy", () => {
+  expect(
+    generateRequestId((words) => {
+      words[0] = 0;
+      words[1] = 0;
+    }),
+  ).toBe(1);
+  expect(
+    generateRequestId((words) => {
+      words[0] = 0xffffffff;
+      words[1] = 0xffffffff;
+    }),
+  ).toBe(Number.MAX_SAFE_INTEGER);
+  expect(
+    generateRequestId((words) => {
+      words[0] = 1;
+      words[1] = 42;
+    }),
+  ).toBe(0x10000002a);
+  const generated = generateRequestId();
+  expect(Number.isSafeInteger(generated)).toBe(true);
+  expect(generated).toBeGreaterThan(0);
+  expect(generated).toBeLessThanOrEqual(Number.MAX_SAFE_INTEGER);
+});
+
+test("validates input locally without issuing requests or generating ids", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
+  let entropyCalls = 0;
+  const entropy: RequestIdEntropy = (words) => {
+    entropyCalls += 1;
+    words[1] = 1;
+  };
   expect(validateAssistanceInput("reply", "")).toBe("Enter a context or question first.");
   expect(validateAssistanceInput("idea", "   ")).toBe("Type your idea in Spanish first.");
   expect(validateAssistanceInput("reply", "x".repeat(4096))).toBeUndefined();
@@ -72,13 +114,19 @@ test("validates input locally without issuing requests", async () => {
     "under 4096 characters",
   );
   expect(validateAssistanceInput("idea", "á".repeat(4096))).toBeUndefined();
-  const empty = await requestAssistance(tracker, "reply", "  ");
+  const empty = await requestAssistance(tracker, "reply", "  ", entropy);
   expect(empty).toEqual({ current: true, error: "Enter a context or question first." });
-  const tooLong = await requestAssistance(tracker, "idea", ` ${"x".repeat(4096)}`);
+  const tooLong = await requestAssistance(
+    tracker,
+    "idea",
+    ` ${"x".repeat(4096)}`,
+    entropy,
+  );
   expect(tooLong).toEqual({
     current: true,
     error: "Keep the Spanish idea under 4096 characters.",
   });
+  expect(entropyCalls).toBe(0);
   expect(invoke).not.toHaveBeenCalled();
   expect(tracker.active).toBeNull();
 });
@@ -86,14 +134,22 @@ test("validates input locally without issuing requests", async () => {
 test("both flows send only explicit request id, action and text and validate minimal response fields", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
+  const replyId = 1001;
+  const ideaId = 1002;
+  const malformedId = 1003;
   vi.mocked(invoke).mockResolvedValueOnce({
     kind: "reply",
     english: " Synthetic reply. ",
     spanish: " Respuesta sintética. ",
   });
-  const reply = await requestAssistance(tracker, "reply", "Synthetic context.");
+  const reply = await requestAssistance(
+    tracker,
+    "reply",
+    "Synthetic context.",
+    controlledEntropy([replyId]),
+  );
   expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
-    requestId: 1,
+    requestId: replyId,
     action: "reply",
     text: "Synthetic context.",
   });
@@ -111,9 +167,14 @@ test("both flows send only explicit request id, action and text and validate min
     kind: "idea",
     english: "Synthetic spoken English.",
   });
-  const idea = await requestAssistance(tracker, "idea", "Idea sintética.");
+  const idea = await requestAssistance(
+    tracker,
+    "idea",
+    "Idea sintética.",
+    controlledEntropy([ideaId]),
+  );
   expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
-    requestId: 2,
+    requestId: ideaId,
     action: "idea",
     text: "Idea sintética.",
   });
@@ -151,16 +212,37 @@ test("both flows send only explicit request id, action and text and validate min
     expect(() => parseAssistanceIdea(invalid)).toThrow(assistanceErrors.invalidResponse);
   }
   vi.mocked(invoke).mockResolvedValueOnce({ kind: "idea", english: "Synthetic." });
-  const malformed = await requestAssistance(tracker, "reply", "Synthetic context.");
+  const malformed = await requestAssistance(
+    tracker,
+    "reply",
+    "Synthetic context.",
+    controlledEntropy([malformedId]),
+  );
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: malformedId,
+    action: "reply",
+    text: "Synthetic context.",
+  });
   expect(malformed).toEqual({ current: true, error: assistanceErrors.invalidResponse });
 });
 
 test("only allowlisted static errors are displayed without echoing raw values", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
+  const requestId = 2001;
   const known = "OpenAI reported insufficient credits. Check your OpenAI plan and billing.";
   vi.mocked(invoke).mockRejectedValueOnce(known);
-  const outcome = await requestAssistance(tracker, "reply", "Synthetic context.");
+  const outcome = await requestAssistance(
+    tracker,
+    "reply",
+    "Synthetic context.",
+    controlledEntropy([requestId]),
+  );
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId,
+    action: "reply",
+    text: "Synthetic context.",
+  });
   expect(outcome).toEqual({ current: true, error: known });
   expect(
     assistanceErrorMessage(
@@ -186,15 +268,22 @@ test("only allowlisted static errors are displayed without echoing raw values", 
 test("cancelling or editing invalidates in-flight requests and ignores late results", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
+  const requestId = 3001;
   const pending = deferred<unknown>();
   const cancelPending = deferred<unknown>();
   vi.mocked(invoke)
     .mockReturnValueOnce(pending.promise)
     .mockReturnValueOnce(cancelPending.promise);
-  const outcomePromise = requestAssistance(tracker, "reply", "Synthetic context.");
+  const outcomePromise = requestAssistance(
+    tracker,
+    "reply",
+    "Synthetic context.",
+    controlledEntropy([requestId]),
+  );
   expect(tracker.active?.action).toBe("reply");
+  expect(tracker.active?.requestId).toBe(requestId);
   const cancelling = cancelAssistance(tracker);
-  expect(invoke).toHaveBeenLastCalledWith("cancel_assistance", { requestId: 1 });
+  expect(invoke).toHaveBeenLastCalledWith("cancel_assistance", { requestId });
   pending.resolve({
     kind: "reply",
     english: "Late synthetic reply.",
@@ -212,27 +301,40 @@ test("cancelling or editing invalidates in-flight requests and ignores late resu
 test("request-scoped cancel and retries ignore stale late cancel or results", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
+  const firstId = 4001;
+  const retryId = 4002;
   const first = deferred<unknown>();
   const cancelFirst = deferred<unknown>();
   vi.mocked(invoke)
     .mockReturnValueOnce(first.promise)
     .mockReturnValueOnce(cancelFirst.promise);
-  const firstOutcome = requestAssistance(tracker, "reply", "First context.");
+  const firstOutcome = requestAssistance(
+    tracker,
+    "reply",
+    "First context.",
+    controlledEntropy([firstId]),
+  );
   expect(invoke).toHaveBeenNthCalledWith(1, "request_assistance", {
-    requestId: 1,
+    requestId: firstId,
     action: "reply",
     text: "First context.",
   });
   const cancelling = cancelAssistance(tracker);
-  expect(invoke).toHaveBeenNthCalledWith(2, "cancel_assistance", { requestId: 1 });
+  expect(invoke).toHaveBeenNthCalledWith(2, "cancel_assistance", { requestId: firstId });
   const retry = deferred<unknown>();
   vi.mocked(invoke).mockReturnValueOnce(retry.promise);
-  const retryOutcome = requestAssistance(tracker, "reply", "First context.");
+  const retryOutcome = requestAssistance(
+    tracker,
+    "reply",
+    "First context.",
+    controlledEntropy([retryId]),
+  );
   expect(invoke).toHaveBeenNthCalledWith(3, "request_assistance", {
-    requestId: 3,
+    requestId: retryId,
     action: "reply",
     text: "First context.",
   });
+  expect(retryId).not.toBe(firstId);
   retry.resolve({
     kind: "reply",
     english: "Retry reply.",
@@ -253,21 +355,96 @@ test("request-scoped cancel and retries ignore stale late cancel or results", as
   expect(tracker.active).toBeNull();
 });
 
+test("fresh request ids decouple reload generation from delayed old cancel", async () => {
+  vi.mocked(invoke).mockReset();
+  const oldId = 6_000_000_000_000_001;
+  const newId = 6_000_000_000_000_002;
+  const firstTracker = createAssistanceTracker();
+  const firstPending = deferred<unknown>();
+  const oldCancel = deferred<unknown>();
+  vi.mocked(invoke)
+    .mockReturnValueOnce(firstPending.promise)
+    .mockReturnValueOnce(oldCancel.promise);
+  const firstOutcome = requestAssistance(
+    firstTracker,
+    "reply",
+    "Old context.",
+    controlledEntropy([oldId]),
+  );
+  expect(firstTracker.generation).toBe(1);
+  expect(invoke).toHaveBeenNthCalledWith(1, "request_assistance", {
+    requestId: oldId,
+    action: "reply",
+    text: "Old context.",
+  });
+  const cancelling = cancelAssistance(firstTracker);
+  expect(invoke).toHaveBeenNthCalledWith(2, "cancel_assistance", { requestId: oldId });
+  firstPending.resolve({
+    kind: "reply",
+    english: "Old reply.",
+    spanish: "Viejo.",
+  });
+  await expect(firstOutcome).resolves.toEqual({ current: false });
+
+  const secondTracker = createAssistanceTracker();
+  expect(secondTracker.generation).toBe(0);
+  const secondPending = deferred<unknown>();
+  vi.mocked(invoke).mockReturnValueOnce(secondPending.promise);
+  const secondOutcome = requestAssistance(
+    secondTracker,
+    "reply",
+    "New context.",
+    controlledEntropy([newId]),
+  );
+  expect(secondTracker.generation).toBe(1);
+  expect(invoke).toHaveBeenNthCalledWith(3, "request_assistance", {
+    requestId: newId,
+    action: "reply",
+    text: "New context.",
+  });
+  expect(newId).not.toBe(oldId);
+  secondPending.resolve({
+    kind: "reply",
+    english: "New reply.",
+    spanish: "Nuevo.",
+  });
+  await expect(secondOutcome).resolves.toEqual({
+    current: true,
+    result: { kind: "reply", english: "New reply.", spanish: "Nuevo." },
+  });
+  oldCancel.resolve(undefined);
+  await cancelling;
+  expect(secondTracker.active).toBeNull();
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
 test("a newer request supersedes an older one and stale completion is rejected", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
+  const firstId = 5001;
+  const secondId = 5002;
   const first = deferred<unknown>();
   const second = deferred<unknown>();
   vi.mocked(invoke).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-  const firstOutcome = requestAssistance(tracker, "reply", "First synthetic context.");
-  const secondOutcome = requestAssistance(tracker, "idea", "Segunda idea sintética.");
+  const firstOutcome = requestAssistance(
+    tracker,
+    "reply",
+    "First synthetic context.",
+    controlledEntropy([firstId]),
+  );
+  const secondOutcome = requestAssistance(
+    tracker,
+    "idea",
+    "Segunda idea sintética.",
+    controlledEntropy([secondId]),
+  );
   expect(invoke).toHaveBeenNthCalledWith(1, "request_assistance", {
-    requestId: 1,
+    requestId: firstId,
     action: "reply",
     text: "First synthetic context.",
   });
   expect(invoke).toHaveBeenNthCalledWith(2, "request_assistance", {
-    requestId: 2,
+    requestId: secondId,
     action: "idea",
     text: "Segunda idea sintética.",
   });
@@ -285,10 +462,15 @@ test("a newer request supersedes an older one and stale completion is rejected",
   expect(tracker.active).toBeNull();
 
   const staleTracker = createAssistanceTracker();
-  const oldGeneration = beginAssistanceRequest(staleTracker, "reply");
-  const newGeneration = beginAssistanceRequest(staleTracker, "idea");
-  expect(oldGeneration).not.toBe(newGeneration);
-  expect(assistanceRequestIsCurrent(staleTracker, oldGeneration)).toBe(false);
-  expect(finishAssistanceRequest(staleTracker, oldGeneration)).toBe(false);
-  expect(finishAssistanceRequest(staleTracker, newGeneration)).toBe(true);
+  const oldToken = beginAssistanceRequest(
+    staleTracker,
+    "reply",
+    controlledEntropy([5003]),
+  );
+  const newToken = beginAssistanceRequest(staleTracker, "idea", controlledEntropy([5004]));
+  expect(oldToken.generation).not.toBe(newToken.generation);
+  expect(oldToken.requestId).not.toBe(newToken.requestId);
+  expect(assistanceRequestIsCurrent(staleTracker, oldToken.generation)).toBe(false);
+  expect(finishAssistanceRequest(staleTracker, oldToken.generation)).toBe(false);
+  expect(finishAssistanceRequest(staleTracker, newToken.generation)).toBe(true);
 });

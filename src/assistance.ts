@@ -122,9 +122,35 @@ export function parseAssistanceIdea(value: unknown): AssistanceIdea {
   return { kind: "idea", english: english.trim() };
 }
 
+export type RequestIdEntropy = (words: Uint32Array) => void;
+
+function cryptoRequestIdEntropy(words: Uint32Array): void {
+  crypto.getRandomValues(words);
+}
+
+export function generateRequestId(entropy: RequestIdEntropy = cryptoRequestIdEntropy): number {
+  const words = new Uint32Array(2);
+  entropy(words);
+  const high = words[0] & 0x1fffff;
+  const low = words[1];
+  const value = high * 0x100000000 + low;
+  return value > 0 ? value : 1;
+}
+
+export interface AssistanceActiveRequest {
+  generation: number;
+  requestId: number;
+  action: AssistanceAction;
+}
+
 export interface AssistanceTracker {
   generation: number;
-  active: { generation: number; action: AssistanceAction } | null;
+  active: AssistanceActiveRequest | null;
+}
+
+export interface AssistanceRequestToken {
+  generation: number;
+  requestId: number;
 }
 
 export function createAssistanceTracker(): AssistanceTracker {
@@ -134,11 +160,13 @@ export function createAssistanceTracker(): AssistanceTracker {
 export function beginAssistanceRequest(
   tracker: AssistanceTracker,
   action: AssistanceAction,
-): number {
+  entropy: RequestIdEntropy = cryptoRequestIdEntropy,
+): AssistanceRequestToken {
   const generation = tracker.generation + 1;
+  const requestId = generateRequestId(entropy);
   tracker.generation = generation;
-  tracker.active = { generation, action };
-  return generation;
+  tracker.active = { generation, requestId, action };
+  return { generation, requestId };
 }
 
 export function assistanceRequestIsCurrent(
@@ -178,13 +206,14 @@ export async function requestAssistance(
   tracker: AssistanceTracker,
   action: AssistanceAction,
   text: string,
+  entropy: RequestIdEntropy = cryptoRequestIdEntropy,
 ): Promise<AssistanceOutcome> {
   const invalid = validateAssistanceInput(action, text);
   if (invalid) return { current: true, error: invalid };
-  const generation = beginAssistanceRequest(tracker, action);
+  const { generation, requestId } = beginAssistanceRequest(tracker, action, entropy);
   try {
     const data = await invoke<unknown>("request_assistance", {
-      requestId: generation,
+      requestId,
       action,
       text,
     });
@@ -203,7 +232,7 @@ export async function cancelAssistance(tracker: AssistanceTracker): Promise<void
   const active = tracker.active;
   if (!cancelAssistanceRequest(tracker) || !active) return;
   try {
-    await invoke("cancel_assistance", { requestId: active.generation });
+    await invoke("cancel_assistance", { requestId: active.requestId });
   } catch {
     // The local generation is already stale, so any late result is ignored.
   }
