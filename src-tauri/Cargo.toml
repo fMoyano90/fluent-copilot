@@ -10,3 +10,9 @@ tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
 tauri = { version = "=2.13.1", features = [] }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "=0.18.2"
+macos-privacy = { version = "=0.1.0", default-features = false }
+rtrb = "=0.4.1"

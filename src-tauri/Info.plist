@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Capture the selected microphone while you practice speaking. No audio is saved or sent.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Measure audio from all apps on the default output during your local test. No audio is saved or sent.</string>
+</dict>
+</plist>

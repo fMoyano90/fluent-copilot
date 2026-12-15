@@ -1,6 +1,8 @@
 # Architecture — Rust + Tauri 2 + React
 
-The accepted shell uses `src/` and one Rust binary crate in `src-tauri/`. Only the main local window can invoke `app_version`. No daemon, HTTP listener or cloud backend is required. Native audio and all downstream processing below remain proposals.
+The shell uses `src/` and one Rust binary crate in `src-tauri/`. The local main window can invoke `app_version`, `microphone_inputs`, `set_capture` and `audio_status`. No daemon, HTTP listener or cloud backend is required. The [audio spike](STATUS.md#fc-poc-001) demonstrated independent and simultaneous capture via CPAL and CoreAudio taps on one Intel Mac.
+
+FC-010 keeps microphone enumeration and authorization in `src-tauri/src/audio/microphone.rs`. Device names and process-local keys stay inside the local app. Explicit start resolves the selected input after permission checks. Each stream worker owns its CPAL stream and drains a bounded PCM queue; only status and meter data return from the capture loop. System capture remains experimental.
 
 ## Stack and version policy
 Rust stable, Cargo, Tauri 2, React/Vite/strict TypeScript, Node supported LTS + pnpm; pin compatible toolchains/lockfiles after inspecting actual host (macOS Intel, SDK, deployment target). Start with official Tauri scaffold. Vitest, Rust tests, rustfmt, Clippy. Tailwind/shadcn when UI warrants. Tokio, serde, reqwest and a maintained async WebSocket library when real integrations require them. CPAL is a microphone candidate; native output capture is a distinct feasibility problem. Deepgram STT and OpenAI-compatible text adapter candidates, with model/provider choices configurable later. No provider keys for bootstrap/spike.

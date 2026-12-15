@@ -1,6 +1,12 @@
 {
   "identifier": "main",
-  "description": "Read the native version from the local main window.",
+  "description": "Local version, audio meter controls and optional window pinning.",
   "windows": ["main"],
-  "permissions": ["allow-app-version"]
+  "permissions": [
+    "allow-app-version",
+    "allow-set-capture",
+    "allow-audio-status",
+    "allow-microphone-inputs",
+    "core:window:allow-set-always-on-top"
+  ]
 }

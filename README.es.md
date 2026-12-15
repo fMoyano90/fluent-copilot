@@ -8,16 +8,16 @@ Fluent Copilot es un proyecto de escritorio de código abierto para profesionale
 
 Queremos ayudar a las personas a expresar sus propias ideas en el momento y a practicar después, para que cada vez necesiten menos asistencia.
 
-> **Desarrollo inicial:** La aplicación base funciona en el Mac Intel del mantenedor. Todavía no hay captura de audio, transcripción, traducción ni asistencia con IA. No se ha publicado un instalador.
+> **Desarrollo inicial:** El mantenedor [validó la captura experimental de audio](docs/STATUS.md#fc-poc-001) en un Mac Intel. El prototipo requiere macOS 14.6 o posterior. Todavía no hay transcripción, traducción, asistencia con IA ni instalador.
 
 ## Qué funciona hoy
 
-Una ventana local muestra la versión nativa o un error de verificación. React valida la respuesta de un único comando Rust mediante IPC de Tauri. El mantenedor comprobó manualmente la ventana, la respuesta real y el cierre limpio.
+Elige un micrófono en **Input device** y pulsa **Start microphone** para solicitar acceso y medir tu voz. Detén la captura antes de cambiar de dispositivo. Usa **Refresh inputs** tras reconectar un micrófono o cambiar los permisos. Se [verificaron la captura de micrófono y la recuperación en un Mac Intel](docs/STATUS.md#fc-010--microphone-capture). La captura experimental del sistema incluye todas las aplicaciones en la salida predeterminada; usa audífonos y contenido autorizado. El audio sin procesar nunca pasa por IPC.
 
 ## Hoja de ruta
 
-1. Probar el micrófono y el audio del sistema por separado y juntos en macOS Intel.
-2. Si resulta viable, implementar controles explícitos de captura, transcripción en tiempo real y traducción del inglés al español.
+1. Micrófono y audio del sistema probados por separado y juntos en un Mac Intel.
+2. Implementar controles de captura para producción, transcripción en tiempo real y traducción del inglés al español.
 3. Permitir solicitar sugerencias breves de respuesta y practicar la expresión oral de forma independiente.
 4. Evaluar otras plataformas y la distribución después de probar dispositivos reales.
 

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { AudioTest } from "./AudioTest";
 import { appVersion } from "./version";
 
 function App() {
@@ -16,6 +17,7 @@ function App() {
     <main>
       <h1>Fluent Copilot</h1>
       <output>{status}</output>
+      <AudioTest />
     </main>
   );
 }

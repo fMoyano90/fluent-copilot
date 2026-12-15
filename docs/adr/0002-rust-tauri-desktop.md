@@ -1,6 +1,6 @@
 # ADR 0002 — Rust + Tauri desktop-first
 
-Status: direction approved by maintainer; feasibility pending. Supersedes Go/React web ADR 0001. If existing repo has that ADR, keep as superseded history.
+Status: direction approved by maintainer; [audio feasibility confirmed on the tested Intel Mac](../STATUS.md#fc-poc-001). Supersedes Go/React web ADR 0001.
 
 ## Context and decision
 A desktop copilot needs native audio capture, visible compact windows, simple local installation and efficient continuous processing. Maintainer wants Rust and English learning. Choose Tauri 2 + Rust + React/TS, no local server or Go sidecar. IPC only across shell boundary, native core decoupled where practical. Keep future provider adapters independent. Validate native macOS Intel capture before product investment.

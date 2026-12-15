@@ -1,14 +1,53 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "macos")]
+mod audio;
+
+// Tauri embeds Info.plist in dev mode only; the standalone spike also needs usage strings.
+#[cfg(all(target_os = "macos", not(dev)))]
+tauri::embed_plist::embed_info_plist!("../Info.plist");
+
+#[cfg(target_os = "macos")]
+use tauri::Manager;
+
 #[tauri::command]
 fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
 fn main() -> tauri::Result<()> {
-    tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![app_version])
-        .run(tauri::generate_context!())
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(audio::Capture::default())
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            audio::microphone::microphone_inputs,
+            audio::set_capture,
+            audio::audio_status
+        ])
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+            ) {
+                window.state::<audio::Capture>().shutdown();
+            }
+        });
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.invoke_handler(tauri::generate_handler![app_version]);
+    builder
+        .build(tauri::generate_context!())?
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if matches!(
+                _event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                _app.state::<audio::Capture>().shutdown();
+            }
+        });
+    Ok(())
 }
 
 #[cfg(test)]

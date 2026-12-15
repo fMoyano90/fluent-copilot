@@ -6,7 +6,70 @@
 - Adapted `create-tauri-app@4.7.5` React TS template. One local window, static Vite assets, restrictive CSP and only `allow-app-version` for `main`. Rust returns Cargo's version; React validates a numeric triplet before showing readiness.
 - FC-001: public source setup approved under [AGPL-3.0-only](../LICENSE). No binary release.
 
-## Local build evidence
+## FC-010 — microphone capture
+
+**PASS — accepted by the maintainer on the tested Intel Mac.** The maintainer initially saw the previous “Local audio test” interface. After quitting and launching `./src-tauri/target/debug/fluent-copilot`, the current “Local audio capture” interface listed multiple inputs, showed microphone access allowed and reported signals on both sources. The reason the older interface was visible was not established. FC-011 has not started.
+
+| Source | Format | Frames observed | Queue drops at observation |
+|---|---|---:|---:|
+| Microphone | 48,000 Hz, mono, f32 | 868,352 | 0 |
+| System | 48,000 Hz, stereo, f32 | 772,608 | 0 |
+
+- Select an input or refresh the list while stopped. The system default is listed first when available. The app uses a process-local identifier rather than exposing CoreAudio UIDs. It does not persist device choices or fall back to another device at start.
+- `macos-privacy` 0.1.0 (MIT OR Apache-2.0, default features disabled) supplies safe Rust access to AVFoundation microphone authorization. Only explicit start can request permission. Denial, restrictions or unknown access block opening. The worker rechecks access every second while active. Cancellation stops waiting for a response; the OS dialog itself may remain.
+- CPAL and the bounded 250 ms PCM queue remain native. Two seconds without frames flags a stall; five seconds without microphone frames ends the session. Silent PCM is valid. A disconnected device or stream error requires an explicit restart. The system source remains experimental.
+- Local `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0 after correcting a React hook lint failure. `pnpm lint`, `pnpm test` (7 passed, mock IPC), `pnpm build` including `pnpm typecheck`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (9 passed), `cargo check --locked` and `cargo build --locked --features tauri/custom-protocol` all exited 0. `RUSTUP_HOME="$PWD/.rustup-local" cargo build --manifest-path src-tauri/Cargo.toml --locked` and `plutil -lint src-tauri/Info.plist` also exited 0.
+
+### Manual acceptance and reproduction steps
+
+The maintainer confirmed the remaining checks passed: speech after ten seconds of silence, three stop/start cycles, switching inputs, permission denial and restoration, applicable external device checks, and device release on exit.
+
+From the project root run `export RUSTUP_HOME="$PWD/.rustup-local"` then `pnpm dev`. Use your own speech. No recordings are needed.
+
+1. With system capture stopped, speak, pause for over five seconds and resume. Check the meter, frame count and dropped frames.
+2. Stop and restart three times. Verify counters freeze on stop, reset on restart and the microphone indicator clears on stop.
+3. Deny or revoke microphone access in macOS Privacy & Security, then restore it. Relaunch if macOS requests it. Refresh inputs and verify that a new explicit start is required.
+4. If available, select an external microphone, unplug it and confirm capture does not switch to another input. Reconnect, refresh and retry. Report any unavailable scenarios.
+5. With headphones, confirm the experimental system meter still works independently. Close during microphone capture and verify release; repeat with Command-Q.
+
+## FC-POC-001
+
+**PASS — audio feasibility on the maintainer's Intel Mac.** The maintainer manually confirmed independent microphone capture, independent system capture, simultaneous capture and device release. This result applies to the tested setup only. The following notes describe the original spike.
+
+### Implementation and limits
+
+- Intel `x86_64-apple-darwin`, macOS 26.6.2 (25G83), Xcode 16.4, SDK 15.5, Rust 1.97.1. The SDK declares `AudioHardwareCreateProcessTap` from 14.2; [CPAL 0.18.2](https://docs.rs/crate/cpal/0.18.2/source/README.md) requires 14.6+ for loopback. Deployment minimum set to 14.6 for the spike, not a compatibility claim.
+- CPAL (Apache-2.0) opens the default microphone or a private CoreAudio process tap and temporary aggregate device on stream 0 of the default output. All processes on that output are in scope, not a selected app. No video. Output devices advertising input are rejected because CPAL would choose input instead of a tap. Stop and restart after route changes. No virtual driver or second backend.
+- Each source uses an independent `rtrb` 0.4.1 queue (MIT OR Apache-2.0), interleaved f32 at the default rate and channel count (8–192 kHz, 1–8 channels). Capacity is floor(rate / 4) frames, about 250 ms; at 48 kHz stereo, 12,000 frames or 96,000 bytes. Full queue: reject the incoming block and count its frames. Counts describe processed frames and local queue drops, not OS losses.
+- Workers measure absolute peak across channels every 100 ms. React reads snapshots about every 150 ms while active. Serde (MIT OR Apache-2.0) serializes only status, format, levels and counters. No audio storage or network. Stop releases the stream on its worker; closing requests both stops and joins workers. A pending OS permission dialog may require a response before shutdown completes.
+- Permission strings are embedded. Explicit permission errors are shown when reported. No independent OS authorization query: zero samples cannot distinguish silence from denied access; “Signal observed” means nonzero PCM occurred in this session. No frames for 2 s is a separate stalled state. Record the actual macOS prompt and app/terminal attribution.
+
+### Local evidence
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0: `pnpm lint` (7 files), `pnpm test` (5 passed, mocked IPC), `pnpm build` including `pnpm typecheck` (37 modules), then in `src-tauri/`: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (5 passed including synthetic PCM, overflow, lifecycle and stall recovery), `cargo check --locked`, `cargo build --locked --features tauri/custom-protocol` (all 0).
+
+`RUSTUP_HOME="$PWD/.rustup-local" cargo build --manifest-path src-tauri/Cargo.toml --locked` and `plutil -lint src-tauri/Info.plist` exited 0. `file`, `xcrun vtool -show-build`, `nm -u` and Mach-O plist inspection confirmed x86_64, minimum 14.6, SDK 15.5, tap create/destroy imports and both usage descriptions. These checks do not verify actual signal or teardown.
+
+### Manual evidence sheet
+
+Run `export RUSTUP_HOME="$PWD/.rustup-local"` then `pnpm dev` from the root. Close unrelated audio apps, use headphones, and play only authorized practice material. Do not submit recordings or conversation content. Note the system prompt, input/output type, peak range, frame count, Hz, channels, drops and whether playback stays normal. Read final counters before starting the next session.
+
+| Test | Expected observation | Actual |
+|---|---|---|
+| Launch and idle, 60 s | Both stopped; note CPU % and memory in Activity Monitor for the app and WebView | Pending |
+| Microphone only | Speak, pause, speak. Mic follows voice; system stays stopped | Independent capture confirmed |
+| System only | Stop mic first. Play/pause through headphones; output follows playback, not speech. Playback remains audible | Independent capture confirmed |
+| Both, 60 s | Alternate voice and playback, then overlap. Record both counters, drops, CPU % and memory with the same process selection | Simultaneous capture confirmed; duration and metrics not reported |
+| Silence | Levels decay; distinguish zero PCM from stalled frame counts | Pending |
+| Deny and restore each permission | Check Privacy & Security → Microphone and Screen & System Audio Recording. Note prompts, error or silence; restart if requested and retest | Pending |
+| Missing/disconnected device | Stop, disconnect an external device and retry; note fallback or failure. If unavailable to test, record why | Pending |
+| Three start/stop cycles | Each counter resets on start and freezes on stop. Stopping one leaves the other responsive | Pending |
+| Close while active | Check window close and Command-Q separately; confirm capture indicators clear and normal playback continues | Device release confirmed; exit paths not reported separately |
+| Optional window pin | Toggle on/off over another ordinary window. Report separately from audio | Pending |
+
+Pending rows indicate missing evidence, not failures. Window pinning is separate from audio feasibility. Production capture requires explicit approval.
+
+## FC-000 local build evidence
 
 - `sw_vers`: macOS 26.6.2 (25G83); `uname -m`: x86_64; `sysctl -n machdep.cpu.brand_string`: Intel Core i9-9880H.
 - `xcode-select -p`: `/Applications/Xcode.app/Contents/Developer`; Xcode 16.4 (16F6), CLT installed, SDK 15.5, Apple clang 17.0.0 (clang-1700.0.13.5).
@@ -30,7 +93,7 @@ FC-000 `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0. Local checks only
 
 `file src-tauri/target/debug/fluent-copilot`: `Mach-O 64-bit executable x86_64`. `xcrun vtool -show-build` reports minimum 10.13 and SDK 15.5; `otool -L` confirms WebKit linkage. Binary metadata does not establish support for older systems.
 
-**Manual acceptance:** the maintainer confirmed the FC-000 checklist, including one window, live `Ready to start. Version 0.1.0` and clean exit. Automated IPC tests use mocks. Packaging, capture and other platforms remain unverified. FC-POC-001 requires separate approval.
+**Manual acceptance:** the maintainer confirmed the FC-000 checklist, including one window, live `Ready to start. Version 0.1.0` and clean exit. Automated IPC tests use mocks. See FC-POC-001 above for subsequent device testing.
 
 ## FC-001 pre-publication evidence
 

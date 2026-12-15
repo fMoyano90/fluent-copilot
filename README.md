@@ -8,16 +8,16 @@ Fluent Copilot is an open-source desktop project for professionals who want to c
 
 Our goal is to help people express their own ideas in the moment and practice afterward, so they need less assistance over time.
 
-> **Early development:** The desktop shell works on the maintainer's Intel Mac. There is no audio capture, transcription, translation or AI assistance yet. No installer has been released.
+> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) on one Intel Mac. The prototype requires macOS 14.6+. No transcription, translation, AI assistance or installer is available.
 
 ## What works today
 
-One local window displays the native app version or a verification error. React validates the response from a single Rust command over Tauri IPC. The window, live response and clean shutdown were checked manually by the maintainer.
+Choose a microphone under **Input device** and press **Start microphone** to request access and measure your voice. Stop before changing devices. Use **Refresh inputs** after reconnecting a microphone or changing permissions. [Microphone capture and recovery were verified on one Intel Mac](docs/STATUS.md#fc-010--microphone-capture). Experimental system capture covers all apps on the default output; use headphones and authorized content. Raw audio never crosses IPC.
 
 ## Roadmap
 
-1. Test microphone and system audio separately and together on macOS Intel.
-2. If feasible, build explicit capture controls, streaming transcription and English-to-Spanish translation.
+1. Microphone and system audio tested separately and together on one Intel Mac.
+2. Build production capture controls, streaming transcription and English-to-Spanish translation.
 3. Let users request short response suggestions and practice speaking independently.
 4. Evaluate other platforms and distribution after device testing.
 

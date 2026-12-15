@@ -1,0 +1,48 @@
+body {
+  font:
+    1rem / 1.4 system-ui,
+    sans-serif;
+  color: #172932;
+  background: #f6f9fa;
+}
+main {
+  max-width: 46rem;
+  margin: 1rem auto;
+  padding: 0 1rem;
+}
+h1,
+h2,
+p {
+  margin: 0.4rem 0;
+}
+h2 {
+  margin-top: 1rem;
+}
+fieldset {
+  min-width: 0;
+  margin: 0.75rem 0;
+  border: 1px solid #849ca5;
+  background: white;
+  font-variant-numeric: tabular-nums;
+}
+legend,
+[role="status"] {
+  font-weight: 600;
+}
+button,
+select {
+  font: inherit;
+  padding: 0.35rem 0.7rem;
+  max-width: 100%;
+}
+select {
+  margin: 0.25rem 0.5rem 0.25rem 0;
+}
+meter {
+  width: 40%;
+  margin-left: 0.5rem;
+  vertical-align: middle;
+}
+[role="alert"] {
+  color: #982609;
+}
