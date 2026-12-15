@@ -10,7 +10,9 @@
 
 **Implemented; awaiting review and manual acceptance.** Native workers drain separate bounded PCM queues. The UI receives the latest typed meter events, tracks elapsed stream time and ignores older sessions and duplicate or late sequences. Intermediate readings may be skipped by design. PCM stays native.
 
-`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0 on macOS Intel: lint, 11 Vitest tests (mock IPC), typecheck, Vite build, rustfmt, Clippy with warnings denied, 16 Rust tests, Cargo check and custom-protocol build. Synthetic stereo tests exercise wraparound, overload and recovery. Worker tests cover cancellation, coalesced notifications and independent restarts. No GUI or hardware run by the agent.
+Review follow-up: `audio_status({ wait })` now uses a versioned condition variable instead of a capacity-one channel with a non-blocking receiver lock, so overlapping waits sleep instead of polling and shutdown wakes them immediately without waiting for the timeout. A restart joins the finished worker before reuse; starts and worker spawn failures signal waiters. The frontend loop is extracted as `watchAudio` and tested for one in-flight request, cleanup during pending requests and late replies.
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0 on macOS Intel: lint, 13 Vitest tests (mock IPC), typecheck, Vite build, rustfmt, Clippy with warnings denied, 18 Rust tests, Cargo check and custom-protocol build. Synthetic stereo tests exercise wraparound, overload and recovery. Worker tests cover concurrent waiters, start notifications, simultaneous failures, cancellation, pending-reader wake on shutdown and independent restarts. No GUI or hardware run by the agent.
 
 ### Manual acceptance pending
 

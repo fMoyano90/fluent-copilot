@@ -150,6 +150,28 @@ export async function audioStatus(wait = false): Promise<Meters> {
   return [result[0].meter, result[1].meter];
 }
 
+export function watchAudio(onReading: (meters: Meters | null) => void): () => void {
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  async function refresh(wait: boolean) {
+    try {
+      const next = await audioStatus(wait);
+      if (cancelled) return;
+      onReading(next);
+      timer = setTimeout(() => refresh(true), 0);
+    } catch {
+      if (cancelled) return;
+      onReading(null);
+      timer = setTimeout(() => refresh(false), 500);
+    }
+  }
+  refresh(false);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+  };
+}
+
 export function latestMeters(previous: Meters | undefined, incoming: Meters): Meters {
   if (!previous) return incoming;
   function latest(current: Meter, next: Meter) {

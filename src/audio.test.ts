@@ -5,8 +5,10 @@ import {
   latestMeters,
   type Meter,
   microphoneInputs,
+  type Meters,
   setCapture,
   systemOutputs,
+  watchAudio,
 } from "./audio";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -33,6 +35,66 @@ function events(mic: unknown, system: unknown) {
     { source: "system", meter: system },
   ];
 }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test("long polling keeps one request in flight and ignores replies after cleanup", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.mocked(invoke).mockReset();
+    const initial = deferred<unknown>();
+    const waiting = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(initial.promise).mockReturnValueOnce(waiting.promise);
+    const readings: (Meters | null)[] = [];
+    const stop = watchAudio((next) => readings.push(next));
+    initial.resolve(events(meter, meter));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(invoke).toHaveBeenLastCalledWith("audio_status", { wait: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(invoke).toHaveBeenCalledTimes(2);
+    stop();
+    waiting.resolve(events({ ...meter, sequence: 5 }, meter));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(readings).toEqual([[meter, meter]]);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a late change snapshot cannot overwrite a newer watcher reading", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.mocked(invoke).mockReset();
+    const changed = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(changed.promise);
+    const pendingChange = audioStatus();
+    const initial = deferred<unknown>();
+    const waiting = deferred<unknown>();
+    vi.mocked(invoke).mockReturnValueOnce(initial.promise).mockReturnValueOnce(waiting.promise);
+    let view: Meters | undefined;
+    const stop = watchAudio((next) => {
+      if (next) view = latestMeters(view, next);
+    });
+    initial.resolve(events({ ...meter, session: 2, sequence: 1 }, meter));
+    await vi.advanceTimersByTimeAsync(0);
+    changed.resolve(events({ ...meter, session: 1 }, meter));
+    if (!view) throw new Error("Missing watcher reading");
+    view = latestMeters(view, await pendingChange);
+    expect(view[0].session).toBe(2);
+    stop();
+    waiting.resolve(events(meter, meter));
+    await vi.advanceTimersByTimeAsync(1000);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 test("late updates cannot revive stopped sources or overwrite a newer session", () => {
   const stopped: Meter = { ...meter, sequence: 5, phase: "idle", peak: 0 };

@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     hash::{BuildHasher, RandomState},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
-        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -128,12 +127,19 @@ impl Slot {
         &mut self,
         source: Source,
         selected: &str,
-        changed: mpsc::SyncSender<()>,
-        run: impl FnOnce(&Mutex<Meter>, &mpsc::SyncSender<()>) -> Result<(), &'static str>
-        + Send
-        + 'static,
+        notifier: Notifier,
+        run: impl FnOnce(&Mutex<Meter>, &Notifier) -> Result<(), &'static str> + Send + 'static,
     ) -> Result<(), &'static str> {
         let mut status = self.meter.lock().map_err(|_| "Meter unavailable")?;
+        if !matches!(status.phase, Phase::Idle | Phase::Failed) {
+            return Err("Capture is already active or stopping.");
+        }
+        if let Some(worker) = self.worker.take() {
+            // A finished worker may still be signalling; join it before reusing the slot.
+            drop(status);
+            let _ = worker.join();
+            status = self.meter.lock().map_err(|_| "Meter unavailable")?;
+        }
         if !status.start() {
             return Err("Capture is already active or stopping.");
         }
@@ -142,21 +148,72 @@ impl Slot {
             Source::System => status.output = Some(selected.into()),
         }
         let meter = Arc::clone(&self.meter);
+        let worker_notifier = notifier.clone();
         let worker = thread::Builder::new().spawn(move || {
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&meter, &changed)))
-                    .unwrap_or(Err("Audio worker stopped unexpectedly. Restart capture."));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&meter, &worker_notifier)
+            }))
+            .unwrap_or(Err("Audio worker stopped unexpectedly. Restart capture."));
             meter
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .finish(result);
-            let _ = changed.try_send(());
+            worker_notifier.signal();
         });
         match worker {
-            Ok(handle) => self.worker = Some(handle),
-            Err(_) => status.finish(Err("Could not start audio worker.")),
+            Ok(handle) => {
+                self.worker = Some(handle);
+                drop(status);
+                notifier.signal();
+            }
+            Err(_) => {
+                status.finish(Err("Could not start audio worker."));
+                drop(status);
+                notifier.signal();
+            }
         }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    version: u64,
+    closing: bool,
+}
+
+#[derive(Clone, Default)]
+struct Notifier(Arc<(Mutex<Changes>, Condvar)>);
+
+impl Notifier {
+    fn signal(&self) {
+        self.update(false);
+    }
+
+    fn close(&self) {
+        self.update(true);
+    }
+
+    fn update(&self, closing: bool) {
+        let (lock, changed) = &*self.0;
+        let mut changes = lock.lock().unwrap_or_else(|e| e.into_inner());
+        changes.version = changes.version.wrapping_add(1);
+        changes.closing |= closing;
+        changed.notify_all();
+    }
+
+    fn version(&self) -> u64 {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).version
+    }
+
+    fn wait_for_change(&self, seen: u64, timeout: Duration) {
+        let (lock, changed) = &*self.0;
+        let changes = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = changed
+            .wait_timeout_while(changes, timeout, |changes| {
+                !changes.closing && changes.version == seen
+            })
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -166,22 +223,10 @@ struct Sessions {
     closing: bool,
 }
 
+#[derive(Default)]
 pub struct Capture {
     sessions: Mutex<Sessions>,
-    changed: mpsc::SyncSender<()>,
-    pending: Arc<Mutex<mpsc::Receiver<()>>>,
-}
-
-impl Default for Capture {
-    fn default() -> Self {
-        // A slow UI needs one wakeup, not a backlog of obsolete levels.
-        let (changed, pending) = mpsc::sync_channel(1);
-        Self {
-            sessions: Mutex::default(),
-            changed,
-            pending: Arc::new(Mutex::new(pending)),
-        }
-    }
+    notifier: Notifier,
 }
 
 #[derive(Serialize)]
@@ -209,7 +254,7 @@ impl Capture {
     pub fn shutdown(&self) {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.closing = true;
-        let _ = self.changed.try_send(());
+        self.notifier.close();
         for slot in &sessions.slots {
             slot.stop();
         }
@@ -236,7 +281,7 @@ pub fn set_capture(
     let slot = &mut sessions.slots[source as usize];
     if !active {
         slot.stop();
-        let _ = state.changed.try_send(());
+        state.notifier.signal();
         return Ok(());
     }
     let selected = selection(source, input.as_deref(), output.as_deref())?;
@@ -244,8 +289,8 @@ pub fn set_capture(
     slot.start(
         source,
         selected,
-        state.changed.clone(),
-        move |meter, changed| measure(source, &key, meter, changed),
+        state.notifier.clone(),
+        move |meter, notifier| measure(source, &key, meter, notifier),
     )
 }
 
@@ -255,11 +300,10 @@ pub async fn audio_status(
     wait: bool,
 ) -> Result<[AudioEvent; 2], &'static str> {
     if wait {
-        let pending = Arc::clone(&state.pending);
+        let notifier = state.notifier.clone();
+        let seen = notifier.version();
         tauri::async_runtime::spawn_blocking(move || {
-            if let Ok(rx) = pending.try_lock() {
-                let _ = rx.recv_timeout(Duration::from_millis(500));
-            }
+            notifier.wait_for_change(seen, Duration::from_millis(500));
         })
         .await
         .map_err(|_| "Audio updates unavailable")?;
@@ -329,7 +373,7 @@ fn measure(
     source: Source,
     selected: &str,
     meter: &Mutex<Meter>,
-    changed: &mpsc::SyncSender<()>,
+    notifier: &Notifier,
 ) -> Result<(), &'static str> {
     if meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping {
         return Ok(());
@@ -431,7 +475,7 @@ fn measure(
         status.frames += (count / width) as u64;
         status.observe(level, stalled(source, &mut last_data, count, now)?);
         drop(status);
-        let _ = changed.try_send(());
+        notifier.signal();
     }
     Ok(())
 }
@@ -477,33 +521,100 @@ mod tests {
     }
 
     #[test]
-    fn slow_reader_receives_latest_state_after_coalesced_worker_exits() {
+    fn starting_a_session_wakes_waiters_before_any_samples() {
         let capture = Capture::default();
+        let seen = capture.notifier.version();
+        let (release, gate) = std::sync::mpsc::sync_channel(1);
         let mut sessions = capture.sessions.lock().unwrap();
-        for _ in 0..3 {
-            let slot = &mut sessions.slots[0];
-            slot.start(Source::Mic, "mic", capture.changed.clone(), |_, _| {
-                Err("lost")
+        let slot = &mut sessions.slots[0];
+        slot.start(Source::Mic, "mic", capture.notifier.clone(), move |_, _| {
+            let _ = gate.recv();
+            Err("lost")
+        })
+        .unwrap();
+        assert!(capture.notifier.version() > seen);
+        assert_eq!(slot.meter.lock().unwrap().phase, Phase::Starting);
+        release.send(()).unwrap();
+        slot.worker.take().unwrap().join().unwrap();
+        assert_eq!(slot.meter.lock().unwrap().phase, Phase::Failed);
+    }
+
+    #[test]
+    fn multiple_waiters_sleep_until_a_change_and_all_wake() {
+        let notifier = Notifier::default();
+        let seen = notifier.version();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let notifier = notifier.clone();
+                let ready_tx = ready_tx.clone();
+                let done_tx = done_tx.clone();
+                thread::spawn(move || {
+                    ready_tx.send(()).unwrap();
+                    notifier.wait_for_change(seen, Duration::from_secs(2));
+                    done_tx.send(()).unwrap();
+                })
             })
-            .unwrap();
+            .collect();
+        for _ in 0..2 {
+            ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        assert!(done_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        notifier.signal();
+        for _ in 0..2 {
+            done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn simultaneous_failures_are_visible_to_a_waiting_reader() {
+        let capture = Capture::default();
+        let notifier = capture.notifier.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        {
+            let mut sessions = capture.sessions.lock().unwrap();
+            for (slot, source) in sessions.slots.iter_mut().zip([Source::Mic, Source::System]) {
+                let barrier = Arc::clone(&barrier);
+                slot.start(source, "test", notifier.clone(), move |_, _| {
+                    barrier.wait();
+                    Err("lost")
+                })
+                .unwrap();
+            }
+        }
+        let seen = notifier.version();
+        let reader_notifier = notifier.clone();
+        let reader = thread::spawn(move || {
+            let started = Instant::now();
+            reader_notifier.wait_for_change(seen, Duration::from_secs(2));
+            started.elapsed()
+        });
+        thread::sleep(Duration::from_millis(30));
+        barrier.wait();
+        let mut sessions = capture.sessions.lock().unwrap();
+        for slot in &mut sessions.slots {
             slot.worker.take().unwrap().join().unwrap();
         }
-        let pending = capture.pending.lock().unwrap();
-        assert_eq!(pending.try_recv(), Ok(()));
-        assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(reader.join().unwrap() < Duration::from_secs(1));
         let [mic, system] = sessions.snapshot().unwrap();
-        assert_eq!(mic.meter.session, 3);
-        assert_eq!(mic.meter.phase, Phase::Failed);
-        assert_eq!(system.meter.session, 0);
+        for event in [mic, system] {
+            assert_eq!(event.meter.session, 1);
+            assert_eq!(event.meter.phase, Phase::Failed);
+            assert_eq!(event.meter.error, Some("lost"));
+        }
     }
 
     #[test]
     fn output_failure_and_restart_leave_microphone_running() {
         let mut mic = Slot::default();
         let mut system = Slot::default();
+        let notifier = Notifier::default();
         let (ready, signal) = std::sync::mpsc::sync_channel(1);
-        let (changed, _pending) = mpsc::sync_channel(1);
-        mic.start(Source::Mic, "mic", changed.clone(), move |meter, _| {
+        mic.start(Source::Mic, "mic", notifier.clone(), move |meter, _| {
             meter.lock().unwrap().observe(0.4, false);
             ready.send(()).unwrap();
             while meter.lock().unwrap().phase != Phase::Stopping {
@@ -514,18 +625,19 @@ mod tests {
         .unwrap();
         signal.recv_timeout(Duration::from_secs(2)).unwrap();
         system
-            .start(Source::System, "one", changed.clone(), |_, _| {
+            .start(Source::System, "one", notifier.clone(), |_, _| {
                 Err(system::DENIED)
             })
             .unwrap();
         system.worker.take().unwrap().join().unwrap();
         assert_eq!(system.meter.lock().unwrap().phase, Phase::Failed);
         system
-            .start(Source::System, "two", changed, |_, _| Ok(()))
+            .start(Source::System, "two", notifier, |_, _| Ok(()))
             .unwrap();
         system.worker.take().unwrap().join().unwrap();
         let output = system.meter.lock().unwrap();
         assert_eq!(output.output.as_deref(), Some("two"));
+        assert_eq!(output.session, 2);
         assert!(output.input.is_none() && output.error.is_none());
         assert_eq!(mic.meter.lock().unwrap().phase, Phase::Running);
         mic.stop();
@@ -559,7 +671,7 @@ mod tests {
             let mut sessions = capture.sessions.lock().unwrap();
             for (slot, source) in sessions.slots.iter_mut().zip([Source::Mic, Source::System]) {
                 let ready = ready.clone();
-                slot.start(source, "test", capture.changed.clone(), move |meter, _| {
+                slot.start(source, "test", capture.notifier.clone(), move |meter, _| {
                     meter.lock().unwrap().observe(0.25, false);
                     ready.send(()).unwrap();
                     thread::park_timeout(Duration::from_secs(2));
@@ -570,7 +682,7 @@ mod tests {
                 })
                 .unwrap();
                 assert!(
-                    slot.start(source, "test", capture.changed.clone(), |_, _| Ok(()))
+                    slot.start(source, "test", capture.notifier.clone(), |_, _| Ok(()))
                         .is_err()
                 );
             }
@@ -578,7 +690,22 @@ mod tests {
         for _ in 0..2 {
             signals.recv_timeout(Duration::from_secs(2)).unwrap();
         }
+        let seen = capture.notifier.version();
+        let notifier = capture.notifier.clone();
+        let (woke, waiter_done) = std::sync::mpsc::sync_channel(1);
+        let waiter = thread::spawn(move || {
+            let started = Instant::now();
+            notifier.wait_for_change(seen, Duration::from_secs(10));
+            woke.send(started.elapsed()).unwrap();
+        });
+        thread::sleep(Duration::from_millis(30));
         capture.shutdown();
+        let elapsed = waiter_done.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "pending reader slept {elapsed:?}"
+        );
+        waiter.join().unwrap();
         capture.shutdown();
         let sessions = capture.sessions.lock().unwrap();
         assert!(sessions.closing);

@@ -11,6 +11,7 @@ import {
   type Source,
   setCapture,
   systemOutputs,
+  watchAudio,
 } from "./audio";
 import "./audio.css";
 
@@ -90,26 +91,14 @@ export function AudioTest() {
 
   useEffect(() => {
     if (!shouldListen) return;
-    let cancelled = false;
-    let timer: number;
-    async function refresh(wait: boolean) {
-      try {
-        const next = await audioStatus(wait);
-        if (cancelled) return;
+    return watchAudio((next) => {
+      if (next) {
         setMeters((previous) => latestMeters(previous, next));
         setUnavailable(false);
-        timer = window.setTimeout(() => refresh(true), 0);
-      } catch {
-        if (cancelled) return;
+      } else {
         setUnavailable(true);
-        timer = window.setTimeout(() => refresh(false), 500);
       }
-    }
-    refresh(false);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
+    });
   }, [shouldListen]);
 
   async function change(source: Source, active: boolean) {
