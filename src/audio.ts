@@ -19,6 +19,12 @@ export const transcriptionPhases = {
   failed: "Transcription failed",
 };
 
+export const translationPhases = {
+  off: "Translation off",
+  active: "Remote translation active · finalized English text is being sent to OpenAI",
+  failed: "Translation failed",
+};
+
 export interface Meter {
   session: number;
   sequence: number;
@@ -54,9 +60,25 @@ export interface Transcript {
   latency_ms: number | null;
 }
 
+export interface TranslatedSegment {
+  segment_id: number;
+  text: string;
+}
+
+export interface Translation {
+  session: number;
+  sequence: number;
+  phase: keyof typeof translationPhases;
+  segments: TranslatedSegment[];
+  error: string | null;
+  dropped_segments: number;
+  latency_ms: number | null;
+}
+
 export interface SourceStatus {
   meter: Meter;
   transcription: Transcript;
+  translation: Translation;
 }
 
 const deviceKey = /^[0-9a-f]{16}$/;
@@ -180,10 +202,33 @@ function isTranscript(value: unknown): value is Transcript {
   );
 }
 
+function isTranslatedSegment(value: unknown): value is TranslatedSegment {
+  if (!value || typeof value !== "object") return false;
+  const s = value as Record<string, unknown>;
+  return isCount(s.segment_id) && typeof s.text === "string";
+}
+
+function isTranslation(value: unknown): value is Translation {
+  if (!value || typeof value !== "object") return false;
+  const t = value as Record<string, unknown>;
+  return (
+    isCount(t.session) &&
+    isCount(t.sequence) &&
+    typeof t.phase === "string" &&
+    Object.hasOwn(translationPhases, t.phase) &&
+    Array.isArray(t.segments) &&
+    t.segments.every(isTranslatedSegment) &&
+    (t.error === null || typeof t.error === "string") &&
+    isCount(t.dropped_segments) &&
+    (t.latency_ms === null || isCount(t.latency_ms))
+  );
+}
+
 interface AudioEvent {
   source: Source;
   meter: Meter;
   transcription: Transcript;
+  translation: Translation;
 }
 
 function isEvent(value: unknown, source: Source): value is AudioEvent {
@@ -197,6 +242,9 @@ function isEvent(value: unknown, source: Source): value is AudioEvent {
     "transcription" in value &&
     isTranscript(value.transcription) &&
     value.transcription.session === value.meter.session &&
+    "translation" in value &&
+    isTranslation(value.translation) &&
+    value.translation.session === value.meter.session &&
     (source === "mic" ? value.meter.output : value.meter.input) === null
   );
 }
@@ -216,6 +264,7 @@ export async function audioStatus(wait = false): Promise<Sources> {
   const read = (event: AudioEvent): SourceStatus => ({
     meter: event.meter,
     transcription: event.transcription,
+    translation: event.translation,
   });
   return [read(result[0]), read(result[1])];
 }
@@ -252,9 +301,15 @@ export function latestSources(previous: Sources | undefined, incoming: Sources):
       next.transcription.sequence > current.transcription.sequence
         ? next.transcription
         : current.transcription;
-    return meter === current.meter && transcription === current.transcription
+    const translation =
+      next.translation.sequence > current.translation.sequence
+        ? next.translation
+        : current.translation;
+    return meter === current.meter &&
+      transcription === current.transcription &&
+      translation === current.translation
       ? current
-      : { meter, transcription };
+      : { meter, transcription, translation };
   }
   const mic = latest(previous[0], incoming[0]);
   const system = latest(previous[1], incoming[1]);
@@ -266,16 +321,21 @@ export function setCapture(
   active: boolean,
   selected?: string,
   transcribe = false,
+  translate = false,
 ) {
   if (!active) return invoke<void>("set_capture", { source, active });
   if (!selected || !deviceKey.test(selected)) {
     throw new Error(source === "mic" ? "Select a microphone" : "Select an output");
+  }
+  if (translate && !transcribe) {
+    throw new Error("Enable English transcription before Spanish translation");
   }
   return invoke<void>("set_capture", {
     source,
     active,
     [source === "mic" ? "input" : "output"]: selected,
     ...(transcribe ? { transcribe: true } : {}),
+    ...(transcribe && translate ? { translate: true } : {}),
   });
 }
 export interface ConsentState {
@@ -317,6 +377,53 @@ export function displayedConsent(
   transcript: Transcript | undefined,
 ): boolean {
   return active ? isRemoteTranscription(transcript) : state[source];
+}
+
+export type TranslateConsentState = Record<Source, boolean>;
+
+export const initialTranslateConsent: TranslateConsentState = { mic: false, system: false };
+
+export function setTranslateConsent(
+  state: TranslateConsentState,
+  source: Source,
+  checked: boolean,
+): TranslateConsentState {
+  return state[source] === checked ? state : { ...state, [source]: checked };
+}
+
+export function clearTranslateConsent(
+  state: TranslateConsentState,
+  source: Source,
+): TranslateConsentState {
+  return setTranslateConsent(state, source, false);
+}
+
+export function consumeTranslateConsent(
+  state: TranslateConsentState,
+  source: Source,
+  active: boolean,
+): { intended: boolean; next: TranslateConsentState } {
+  return { intended: active && state[source], next: clearTranslateConsent(state, source) };
+}
+
+export function isRemoteTranslation(translation: Translation | undefined): boolean {
+  return translation?.phase === "active";
+}
+
+export function displayedTranslateConsent(
+  active: boolean,
+  state: TranslateConsentState,
+  source: Source,
+  translation: Translation | undefined,
+): boolean {
+  return active ? isRemoteTranslation(translation) : state[source];
+}
+
+export function translationForSegment(
+  translation: Translation | undefined,
+  segmentId: number,
+): string | undefined {
+  return translation?.segments.find((segment) => segment.segment_id === segmentId)?.text;
 }
 
 export type CaptureOperation = "start" | "stop";
@@ -402,9 +509,10 @@ export async function applyCaptureChange(
   active: boolean,
   selected: string | undefined,
   intended: boolean,
+  intendedTranslate = false,
 ): Promise<ChangeOutcome> {
   try {
-    await setCapture(source, active, selected, intended);
+    await setCapture(source, active, selected, intended, intendedTranslate);
     return { sources: await audioStatus(), unavailable: false };
   } catch (error) {
     const message = controlErrorMessage(error);

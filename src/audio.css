@@ -63,3 +63,7 @@ meter {
 .transcript li {
   overflow-wrap: anywhere;
 }
+.translation {
+  display: block;
+  margin-left: 1rem;
+}

@@ -3,6 +3,7 @@ pub mod system;
 
 use crate::credentials;
 use crate::transcription::{Cancel, Session as TranscriptionSession, TranscribePhase, Transcript};
+use crate::translation::{TranslationPhase, TranslationSession, TranslationState};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
@@ -115,6 +116,7 @@ impl Meter {
 struct Slot {
     meter: Arc<Mutex<Meter>>,
     transcript: Arc<Mutex<Transcript>>,
+    translation: Arc<Mutex<TranslationState>>,
     cancel: Cancel,
     worker: Option<JoinHandle<()>>,
     pending_start: Option<u64>,
@@ -133,6 +135,10 @@ impl Slot {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .stop(session);
+        self.translation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stop(session);
         if let Some(worker) = &self.worker {
             worker.thread().unpark();
         }
@@ -143,6 +149,7 @@ impl Slot {
         source: Source,
         selected: &str,
         transcribe: bool,
+        translate: bool,
         notifier: Notifier,
         run: impl FnOnce(
             &Mutex<Meter>,
@@ -166,6 +173,7 @@ impl Slot {
         }
         let cancel = Cancel::default();
         self.cancel = cancel.clone();
+        let translate = transcribe && translate;
         {
             let mut state = self
                 .transcript
@@ -177,9 +185,17 @@ impl Slot {
                 state.begin(status.session);
             }
         }
+        {
+            let mut state = self
+                .translation
+                .lock()
+                .map_err(|_| "Translation unavailable")?;
+            state.start_session(status.session, translate);
+        }
         let session = status.session;
         let meter = Arc::clone(&self.meter);
         let transcript = Arc::clone(&self.transcript);
+        let translation = Arc::clone(&self.translation);
         let worker_notifier = notifier.clone();
         let worker_cancel = cancel.clone();
         let worker = thread::Builder::new().spawn(move || {
@@ -207,6 +223,12 @@ impl Slot {
                     state.fail(session, "Transcription stopped unexpectedly.");
                 }
             }
+            {
+                let mut state = translation.lock().unwrap_or_else(|e| e.into_inner());
+                if state.phase == TranslationPhase::Active {
+                    state.fail(session, "Translation stopped unexpectedly.");
+                }
+            }
             worker_notifier.signal();
         });
         match worker {
@@ -220,6 +242,12 @@ impl Slot {
                 status.finish(Err("Could not start audio worker."));
                 if transcribe {
                     self.transcript
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .fail(session, "Could not start audio worker.");
+                }
+                if translate {
+                    self.translation
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .fail(session, "Could not start audio worker.");
@@ -283,6 +311,13 @@ struct Sessions {
 const START_PENDING: &str = "Capture start is already in progress.";
 const JOIN_FAILED: &str = "Could not wait for the previous capture worker.";
 
+fn validate_opt_ins(transcribe: bool, translate: bool) -> Result<(), &'static str> {
+    if translate && !transcribe {
+        return Err("Spanish translation requires English transcription for this source.");
+    }
+    Ok(())
+}
+
 enum StartStep {
     JoinWorker(JoinHandle<()>),
     Started,
@@ -300,6 +335,7 @@ pub struct AudioEvent {
     source: Source,
     meter: Meter,
     transcription: Transcript,
+    translation: TranslationState,
 }
 
 fn selection<'a>(
@@ -392,13 +428,16 @@ impl Capture {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_reserved(
         &self,
         source: Source,
         selected: &str,
         transcribe: bool,
+        translate: bool,
         token: u64,
         key: &mut Option<String>,
+        openai_key: &mut Option<String>,
     ) -> Result<StartStep, &'static str> {
         let mut sessions = self.sessions.lock().map_err(|_| "Controls unavailable")?;
         if sessions.closing {
@@ -421,20 +460,26 @@ impl Capture {
             return Ok(StartStep::JoinWorker(worker));
         }
         let worker_key = key.take();
+        let worker_openai_key = openai_key.take();
         let key_device = selected.to_owned();
+        let translation = Arc::clone(&slot.translation);
         let result = slot.start(
             source,
             selected,
             transcribe,
+            translate,
             self.notifier.clone(),
             move |meter, transcript, cancel, notifier| {
                 measure(
                     source,
                     &key_device,
                     transcribe,
+                    translate,
                     worker_key,
+                    worker_openai_key,
                     meter,
                     transcript,
+                    translation,
                     cancel,
                     notifier,
                 )
@@ -446,6 +491,13 @@ impl Capture {
         result?;
         Ok(StartStep::Started)
     }
+
+    fn start_is_pending(&self, source: Source, token: u64) -> bool {
+        let Ok(sessions) = self.sessions.lock() else {
+            return false;
+        };
+        !sessions.closing && sessions.slots[source as usize].pending_start == Some(token)
+    }
 }
 
 #[tauri::command]
@@ -456,11 +508,14 @@ pub async fn set_capture(
     input: Option<String>,
     output: Option<String>,
     transcribe: Option<bool>,
+    translate: Option<bool>,
 ) -> Result<(), &'static str> {
     if !active {
         return state.stop_source(source);
     }
     let transcribe = transcribe.unwrap_or(false);
+    let translate = translate.unwrap_or(false);
+    validate_opt_ins(transcribe, translate)?;
     let selected = selection(source, input.as_deref(), output.as_deref())?.to_owned();
     let token = state.reserve_start(source)?;
     let mut key = if transcribe {
@@ -474,8 +529,30 @@ pub async fn set_capture(
     } else {
         None
     };
+    if !state.start_is_pending(source, token) {
+        return Ok(());
+    }
+    let mut openai_key = if translate {
+        match credentials::resolve_openai_for_start().await {
+            Ok(key) => Some(key),
+            Err(error) => {
+                state.release_start(source, token);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     loop {
-        match state.start_reserved(source, &selected, transcribe, token, &mut key)? {
+        match state.start_reserved(
+            source,
+            &selected,
+            transcribe,
+            translate,
+            token,
+            &mut key,
+            &mut openai_key,
+        )? {
             StartStep::Started | StartStep::Cancelled => return Ok(()),
             StartStep::JoinWorker(worker) => {
                 // Join a finished worker off the async/UI runtime and outside locks.
@@ -521,10 +598,16 @@ impl Sessions {
                 .lock()
                 .map(|t| t.clone())
                 .map_err(|_| "Transcript unavailable")?;
+            let translation = self.slots[source as usize]
+                .translation
+                .lock()
+                .map(|t| t.clone())
+                .map_err(|_| "Translation unavailable")?;
             Ok(AudioEvent {
                 source,
                 meter,
                 transcription,
+                translation,
             })
         };
         Ok([read(Source::Mic)?, read(Source::System)?])
@@ -577,9 +660,12 @@ fn measure(
     source: Source,
     selected: &str,
     transcribe: bool,
+    translate: bool,
     key: Option<String>,
+    openai_key: Option<String>,
     meter: &Mutex<Meter>,
     transcript: Arc<Mutex<Transcript>>,
+    translation_state: Arc<Mutex<TranslationState>>,
     cancel: Cancel,
     notifier: &Notifier,
 ) -> Result<(), &'static str> {
@@ -657,6 +743,19 @@ fn measure(
         return Ok(());
     }
     let session = meter.lock().map_err(|_| "Meter unavailable")?.session;
+    let translate = transcribe && translate;
+    let mut translation = if translate {
+        TranslationSession::start_with_key(
+            session,
+            Arc::clone(&translation_state),
+            notifier.clone(),
+            cancel.clone(),
+            openai_key.ok_or(credentials::OPENAI_KEY_MISSING),
+        )
+    } else {
+        None
+    };
+    let translation_sink = translation.as_mut().and_then(TranslationSession::sink);
     let transcription = if transcribe {
         TranscriptionSession::start_with_key(
             session,
@@ -665,6 +764,7 @@ fn measure(
             notifier.clone(),
             cancel.clone(),
             key.ok_or(credentials::KEY_MISSING),
+            translation_sink,
         )
     } else {
         None
@@ -790,6 +890,7 @@ mod tests {
             Source::Mic,
             "mic",
             false,
+            false,
             capture.notifier.clone(),
             move |_, _, _, _| {
                 let _ = gate.recv();
@@ -852,6 +953,7 @@ mod tests {
                     source,
                     "test",
                     false,
+                    false,
                     notifier.clone(),
                     move |_, _, _, _| {
                         barrier.wait();
@@ -895,6 +997,7 @@ mod tests {
             Source::Mic,
             "mic",
             false,
+            false,
             notifier.clone(),
             move |meter, _, _, _| {
                 meter.lock().unwrap().observe(0.4, false);
@@ -912,6 +1015,7 @@ mod tests {
                 Source::System,
                 "one",
                 false,
+                false,
                 notifier.clone(),
                 |_, _, _, _| Err(system::DENIED),
             )
@@ -919,7 +1023,14 @@ mod tests {
         system.worker.take().unwrap().join().unwrap();
         assert_eq!(system.meter.lock().unwrap().phase, Phase::Failed);
         system
-            .start(Source::System, "two", false, notifier, |_, _, _, _| Ok(()))
+            .start(
+                Source::System,
+                "two",
+                false,
+                false,
+                notifier,
+                |_, _, _, _| Ok(()),
+            )
             .unwrap();
         system.worker.take().unwrap().join().unwrap();
         let output = system.meter.lock().unwrap();
@@ -964,6 +1075,7 @@ mod tests {
                     source,
                     "test",
                     false,
+                    false,
                     capture.notifier.clone(),
                     move |meter, _, _, _| {
                         meter.lock().unwrap().observe(0.25, false);
@@ -980,6 +1092,7 @@ mod tests {
                     slot.start(
                         source,
                         "test",
+                        false,
                         false,
                         capture.notifier.clone(),
                         |_, _, _, _| Ok(())
@@ -1097,6 +1210,7 @@ mod tests {
             Source::Mic,
             "mic",
             true,
+            false,
             notifier,
             move |_, _, cancel, _| {
                 ready.send(()).unwrap();
@@ -1136,6 +1250,7 @@ mod tests {
             Source::System,
             "output",
             false,
+            false,
             notifier,
             move |_, transcript, cancel, _| {
                 let state = transcript.lock().unwrap();
@@ -1160,11 +1275,65 @@ mod tests {
     }
 
     #[test]
+    fn translation_requires_transcription_and_stops_with_the_source() {
+        assert!(validate_opt_ins(false, true).is_err());
+        assert!(validate_opt_ins(false, false).is_ok());
+        assert!(validate_opt_ins(true, false).is_ok());
+        assert!(validate_opt_ins(true, true).is_ok());
+        let mut slot = Slot::default();
+        let notifier = Notifier::default();
+        let (ready, gate) = std::sync::mpsc::sync_channel(1);
+        slot.start(
+            Source::Mic,
+            "mic",
+            true,
+            true,
+            notifier,
+            move |_, _, _, _| {
+                let _ = ready.send(());
+                let _ = gate.recv();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            slot.translation.lock().unwrap().phase,
+            TranslationPhase::Active
+        );
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        slot.stop();
+        assert_eq!(
+            slot.translation.lock().unwrap().phase,
+            TranslationPhase::Off
+        );
+        let _ = gate.send(());
+        slot.worker.take().unwrap().join().unwrap();
+        assert_eq!(
+            slot.translation.lock().unwrap().phase,
+            TranslationPhase::Off
+        );
+        let mut meter_only = Slot::default();
+        let notifier = Notifier::default();
+        meter_only
+            .start(Source::Mic, "mic", false, true, notifier, |_, _, _, _| {
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            meter_only.translation.lock().unwrap().phase,
+            TranslationPhase::Off
+        );
+        meter_only.worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
     fn enabled_worker_start_failure_is_visible_in_transcript() {
         let mut slot = Slot::default();
         let notifier = Notifier::default();
-        slot.start(Source::Mic, "mic", true, notifier, |_, _, _, _| Err("lost"))
-            .unwrap();
+        slot.start(Source::Mic, "mic", true, false, notifier, |_, _, _, _| {
+            Err("lost")
+        })
+        .unwrap();
         assert_eq!(
             slot.transcript.lock().unwrap().phase,
             TranscribePhase::Connecting
@@ -1190,11 +1359,21 @@ mod tests {
         }
         capture.stop_source(Source::Mic).unwrap();
         let mut key = Some("synthetic-key".to_owned());
+        let mut openai_key = Some("synthetic-openai-key".to_owned());
         let step = capture
-            .start_reserved(Source::Mic, "0123456789abcdef", true, token, &mut key)
+            .start_reserved(
+                Source::Mic,
+                "0123456789abcdef",
+                true,
+                true,
+                token,
+                &mut key,
+                &mut openai_key,
+            )
             .unwrap();
         assert!(matches!(step, StartStep::Cancelled));
         assert_eq!(key.as_deref(), Some("synthetic-key"));
+        assert_eq!(openai_key.as_deref(), Some("synthetic-openai-key"));
         {
             let sessions = capture.sessions.lock().unwrap();
             let slot = &sessions.slots[0];
@@ -1206,7 +1385,15 @@ mod tests {
         assert_ne!(next, token);
         assert!(matches!(
             capture
-                .start_reserved(Source::Mic, "0123456789abcdef", true, token, &mut key,)
+                .start_reserved(
+                    Source::Mic,
+                    "0123456789abcdef",
+                    true,
+                    true,
+                    token,
+                    &mut key,
+                    &mut openai_key,
+                )
                 .unwrap(),
             StartStep::Cancelled
         ));
@@ -1235,6 +1422,7 @@ mod tests {
                     Source::Mic,
                     "mic",
                     false,
+                    false,
                     capture.notifier.clone(),
                     |_, _, _, _| Ok(()),
                 )
@@ -1255,8 +1443,17 @@ mod tests {
         }
         let token = capture.reserve_start(Source::Mic).unwrap();
         let mut key = None;
+        let mut openai_key = None;
         let step = capture
-            .start_reserved(Source::Mic, "0123456789abcdef", false, token, &mut key)
+            .start_reserved(
+                Source::Mic,
+                "0123456789abcdef",
+                false,
+                false,
+                token,
+                &mut key,
+                &mut openai_key,
+            )
             .unwrap();
         let worker = match step {
             StartStep::JoinWorker(worker) => worker,
@@ -1270,7 +1467,15 @@ mod tests {
         let _ = worker.join();
         assert!(matches!(
             capture
-                .start_reserved(Source::Mic, "0123456789abcdef", false, token, &mut key)
+                .start_reserved(
+                    Source::Mic,
+                    "0123456789abcdef",
+                    false,
+                    false,
+                    token,
+                    &mut key,
+                    &mut openai_key,
+                )
                 .unwrap(),
             StartStep::Cancelled
         ));

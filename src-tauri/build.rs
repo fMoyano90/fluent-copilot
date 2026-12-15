@@ -8,6 +8,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "credential_status",
         "save_deepgram_key",
         "delete_deepgram_key",
+        "openai_credential_status",
+        "save_openai_key",
+        "delete_openai_key",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
     Ok(())

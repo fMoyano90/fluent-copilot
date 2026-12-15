@@ -1,4 +1,5 @@
 use crate::audio::Notifier;
+use crate::translation::{STT_UNAVAILABLE, TranslationSink};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use std::{
@@ -332,12 +333,12 @@ impl Cancel {
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn subscribe(&self) -> watch::Receiver<bool> {
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
         self.wake.subscribe()
     }
 
     // Stop takes the same short lock before returning, so no enqueue can start after it.
-    fn run_if_active(&self, run: impl FnOnce()) -> bool {
+    pub(crate) fn run_if_active(&self, run: impl FnOnce()) -> bool {
         let stopped = self.stopped.lock().unwrap_or_else(|e| e.into_inner());
         if *stopped {
             return false;
@@ -357,6 +358,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with_key(
         session: u64,
         sample_rate: u32,
@@ -364,13 +366,18 @@ impl Session {
         notifier: Notifier,
         cancel: Cancel,
         key: Result<String, &'static str>,
+        translation: Option<TranslationSink>,
     ) -> Option<Self> {
         if cancel.is_cancelled() {
             return None;
         }
+        let translation_control = translation.as_ref().map(TranslationSink::control);
         let key = match key {
             Ok(key) => key,
             Err(message) => {
+                if let Some(control) = &translation_control {
+                    control.terminate(STT_UNAVAILABLE);
+                }
                 mutate(
                     &transcript,
                     session,
@@ -390,6 +397,7 @@ impl Session {
         let worker_cancel = cancel.clone();
         let fallback_state = Arc::clone(&transcript);
         let fallback_notifier = notifier.clone();
+        let worker_translation_control = translation_control.clone();
         let spawn = thread::Builder::new()
             .name("deepgram-stt".into())
             .spawn(move || {
@@ -398,6 +406,9 @@ impl Session {
                         .enable_all()
                         .build()
                     else {
+                        if let Some(control) = &worker_translation_control {
+                            control.terminate(STT_UNAVAILABLE);
+                        }
                         mutate(
                             &worker_state,
                             session,
@@ -416,9 +427,13 @@ impl Session {
                         session,
                         sample_rate,
                         RetryPolicy::default(),
+                        translation,
                     ));
                 }));
                 if outcome.is_err() {
+                    if let Some(control) = &worker_translation_control {
+                        control.terminate(STT_UNAVAILABLE);
+                    }
                     mutate(
                         &fallback_state,
                         session,
@@ -437,6 +452,9 @@ impl Session {
                 session,
             }),
             Err(_) => {
+                if let Some(control) = &translation_control {
+                    control.terminate(STT_UNAVAILABLE);
+                }
                 mutate(
                     &transcript,
                     session,
@@ -752,7 +770,7 @@ fn retry_delay(policy: &RetryPolicy, attempt: u8) -> Duration {
     policy.retry_base.saturating_mul(1 << shift)
 }
 
-async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     loop {
         if *cancel.borrow_and_update() {
             return;
@@ -791,6 +809,7 @@ fn discard_queued(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_provider_text(
     raw: &str,
     session: u64,
@@ -799,22 +818,55 @@ fn handle_provider_text(
     sample_rate: u32,
     transcript: &Mutex<Transcript>,
     notifier: &Notifier,
+    translation: Option<&TranslationSink>,
 ) {
     let message = parse_message(raw);
     if matches!(message, ProviderMessage::Ignored) {
         return;
     }
+    let candidate_final = matches!(
+        &message,
+        ProviderMessage::Result(result) if result.is_final && !result.text.is_empty()
+    );
     let sent_ms = sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
+    let mut finalized = None;
     let changed = {
         let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
-        match message {
+        let changed = match message {
             ProviderMessage::Result(result) => state.apply_result(session, result, sent_ms, dedupe),
             ProviderMessage::Error => state.provider_error(session),
             ProviderMessage::Ignored => false,
+        };
+        // An accepted non-empty final is always appended last and has a unique stable id.
+        if changed
+            && candidate_final
+            && translation.is_some()
+            && let Some(segment) = state.finals.last()
+        {
+            finalized = Some((segment.id, segment.text.clone()));
         }
+        changed
     };
+    if let Some((segment_id, text)) = finalized
+        && let Some(sink) = translation
+    {
+        sink.enqueue(segment_id, text);
+    }
     if changed {
         notifier.signal();
+    }
+}
+
+fn fail_terminal(
+    transcript: &Mutex<Transcript>,
+    session: u64,
+    message: &'static str,
+    notifier: &Notifier,
+    translation: Option<&TranslationSink>,
+) {
+    mutate(transcript, session, |t| t.fail(session, message), notifier);
+    if let Some(sink) = translation {
+        sink.terminate(STT_UNAVAILABLE);
     }
 }
 
@@ -861,6 +913,7 @@ async fn run_session<P: ListenProvider>(
     session: u64,
     sample_rate: u32,
     policy: RetryPolicy,
+    translation: Option<TranslationSink>,
 ) {
     let mut cancel = cancel.subscribe();
     let ready = {
@@ -891,11 +944,12 @@ async fn run_session<P: ListenProvider>(
             Ok(Err(failure)) => {
                 discard_queued(&mut audio, &transcript, session, &notifier);
                 if !failure.retryable() {
-                    mutate(
+                    fail_terminal(
                         &transcript,
                         session,
-                        |t| t.fail(session, failure.message()),
+                        failure.message(),
                         &notifier,
+                        translation.as_ref(),
                     );
                     return;
                 }
@@ -915,11 +969,12 @@ async fn run_session<P: ListenProvider>(
                         return;
                     }
                     RetryWait::Exhausted => {
-                        mutate(
+                        fail_terminal(
                             &transcript,
                             session,
-                            |t| t.fail(session, LOST_AFTER_RETRIES),
+                            LOST_AFTER_RETRIES,
                             &notifier,
+                            translation.as_ref(),
                         );
                         return;
                     }
@@ -943,11 +998,12 @@ async fn run_session<P: ListenProvider>(
                         return;
                     }
                     RetryWait::Exhausted => {
-                        mutate(
+                        fail_terminal(
                             &transcript,
                             session,
-                            |t| t.fail(session, LOST_AFTER_RETRIES),
+                            LOST_AFTER_RETRIES,
                             &notifier,
+                            translation.as_ref(),
                         );
                         return;
                     }
@@ -983,6 +1039,7 @@ async fn run_session<P: ListenProvider>(
                                 sample_rate,
                                 &transcript,
                                 &notifier,
+                                translation.as_ref(),
                             );
                         }
                         Frame::Activity => last_received = Instant::now(),
@@ -1071,11 +1128,12 @@ async fn run_session<P: ListenProvider>(
                 return;
             }
             RetryWait::Exhausted => {
-                mutate(
+                fail_terminal(
                     &transcript,
                     session,
-                    |t| t.fail(session, LOST_AFTER_RETRIES),
+                    LOST_AFTER_RETRIES,
                     &notifier,
+                    translation.as_ref(),
                 );
                 return;
             }
@@ -1087,6 +1145,7 @@ async fn run_session<P: ListenProvider>(
 mod tests {
     use super::*;
     use crate::credentials::{KEY_INVALID, KEY_MISSING, check_key};
+    use crate::translation::{TranslationPhase, TranslationState, test_sink};
     use std::collections::VecDeque;
     use tokio::sync::mpsc::UnboundedSender;
 
@@ -1556,6 +1615,7 @@ mod tests {
             1,
             16000,
             policy,
+            None,
         ));
         Harness {
             audio,
@@ -1820,6 +1880,7 @@ mod tests {
             notifier.clone(),
             cancel,
             Err(KEY_MISSING),
+            None,
         );
         assert!(session.is_none());
         {
@@ -1837,6 +1898,7 @@ mod tests {
             notifier.clone(),
             closed_cancel,
             Ok("synthetic-key".into()),
+            None,
         );
         assert!(canceled.is_none(), "canceled start must not spawn a worker");
         {
@@ -1909,6 +1971,7 @@ mod tests {
             1,
             16000,
             test_policy(),
+            None,
         )
         .await;
         assert!(handles_rx.try_recv().is_err());
@@ -2098,5 +2161,250 @@ mod tests {
         let state = h.state.lock().unwrap().clone();
         assert_eq!(state.phase, TranscribePhase::Off);
         assert_eq!(state.dropped_frames, 0);
+    }
+
+    #[test]
+    fn final_transcript_path_enqueues_only_accepted_unique_finals_with_matching_ids() {
+        let (state, notifier) = started(1);
+        let translation_state = Arc::new(Mutex::new(TranslationState::default()));
+        translation_state.lock().unwrap().start_session(1, true);
+        let cancel = Cancel::default();
+        let (sink, mut queue) = test_sink(
+            Arc::clone(&translation_state),
+            notifier.clone(),
+            cancel.clone(),
+            1,
+        );
+        let mut dedupe = Dedupe::default();
+        let mut deliver = |final_: bool, start: f64, duration: f64, text: &str| {
+            handle_provider_text(
+                &result_json(final_, start, duration, text),
+                1,
+                &mut dedupe,
+                0,
+                16000,
+                &state,
+                &notifier,
+                Some(&sink),
+            );
+        };
+        deliver(false, 0.0, 0.5, "partial only");
+        deliver(true, 0.5, 0.2, "");
+        assert!(
+            queue.try_recv().is_err(),
+            "partial and empty final enqueue nothing"
+        );
+        deliver(true, 1.0, 0.5, "same words");
+        deliver(true, 1.0, 0.5, "same words");
+        deliver(true, 2.0, 0.5, "same words");
+        let finals = state.lock().unwrap().finals.clone();
+        assert_eq!(finals.len(), 2);
+        assert_eq!(finals[0].text, "same words");
+        assert_eq!(finals[1].text, "same words");
+        assert_ne!(finals[0].id, finals[1].id);
+        assert_eq!(finals[0].start_ms, 1000);
+        assert_eq!(finals[1].start_ms, 2000);
+        let first = queue.try_recv().unwrap();
+        let second = queue.try_recv().unwrap();
+        assert!(
+            queue.try_recv().is_err(),
+            "duplicates and partials must not enqueue"
+        );
+        assert_eq!(first.segment_id, finals[0].id);
+        assert_eq!(first.text, "same words");
+        assert_eq!(second.segment_id, finals[1].id);
+        assert_eq!(second.text, "same words");
+        assert_eq!(
+            translation_state.lock().unwrap().phase,
+            TranslationPhase::Active
+        );
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[test]
+    fn transcription_start_failure_terminates_translation_and_closes_sink() {
+        let translation_state = Arc::new(Mutex::new(TranslationState::default()));
+        translation_state.lock().unwrap().start_session(1, true);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, mut queue) = test_sink(
+            Arc::clone(&translation_state),
+            notifier.clone(),
+            cancel.clone(),
+            1,
+        );
+        let transcript = Arc::new(Mutex::new(Transcript::default()));
+        {
+            let mut t = transcript.lock().unwrap();
+            t.start_session(1);
+            assert!(t.begin(1));
+        }
+        let session = Session::start_with_key(
+            1,
+            16000,
+            Arc::clone(&transcript),
+            notifier,
+            cancel.clone(),
+            Err(KEY_MISSING),
+            Some(sink),
+        );
+        assert!(session.is_none());
+        {
+            let t = transcript.lock().unwrap();
+            assert_eq!(t.phase, TranscribePhase::Failed);
+            assert_eq!(t.error, Some(KEY_MISSING));
+        }
+        {
+            let tr = translation_state.lock().unwrap();
+            assert_eq!(tr.phase, TranslationPhase::Failed);
+            assert_eq!(tr.error, Some(STT_UNAVAILABLE));
+        }
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_stt_failure_marks_translation_failed_without_cancelling_shared_token() {
+        let translation_state = Arc::new(Mutex::new(TranslationState::default()));
+        translation_state.lock().unwrap().start_session(1, true);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, mut queue) = test_sink(
+            Arc::clone(&translation_state),
+            notifier.clone(),
+            cancel.clone(),
+            1,
+        );
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        {
+            let mut t = state.lock().unwrap();
+            t.start_session(1);
+            assert!(t.begin(1));
+        }
+        let (_audio_tx, audio_rx) = mpsc::channel(1);
+        let (handles_tx, mut handles_rx) = mpsc::unbounded_channel();
+        let provider = FakeProvider {
+            outcomes: Arc::new(Mutex::new(VecDeque::from([Err(ConnectFailure::Auth)]))),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            handles: handles_tx,
+            send_mode: SendMode::Normal,
+        };
+        run_session(
+            provider,
+            ListenRequest {
+                url: listen_url(16000),
+                key: "synthetic-key".into(),
+            },
+            audio_rx,
+            cancel.clone(),
+            Arc::clone(&state),
+            notifier,
+            1,
+            16000,
+            test_policy(),
+            Some(sink),
+        )
+        .await;
+        assert!(handles_rx.try_recv().is_err());
+        {
+            let t = state.lock().unwrap();
+            assert_eq!(t.phase, TranscribePhase::Failed);
+            assert_eq!(t.error, Some(KEY_REJECTED));
+        }
+        {
+            let tr = translation_state.lock().unwrap();
+            assert_eq!(tr.phase, TranslationPhase::Failed);
+            assert_eq!(tr.error, Some(STT_UNAVAILABLE));
+        }
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_keeps_translation_active_until_retry_exhaustion_terminates_it() {
+        let translation_state = Arc::new(Mutex::new(TranslationState::default()));
+        translation_state.lock().unwrap().start_session(1, true);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, mut queue) = test_sink(
+            Arc::clone(&translation_state),
+            notifier.clone(),
+            cancel.clone(),
+            1,
+        );
+        let state = Arc::new(Mutex::new(Transcript::default()));
+        {
+            let mut t = state.lock().unwrap();
+            t.start_session(1);
+            assert!(t.begin(1));
+        }
+        let mut policy = test_policy();
+        policy.max_reconnects = 1;
+        policy.retry_base = Duration::from_millis(10);
+        let (_audio_tx, audio_rx) = mpsc::channel(1);
+        let (handles_tx, mut handles_rx) = mpsc::unbounded_channel();
+        let provider = FakeProvider {
+            outcomes: Arc::new(Mutex::new(VecDeque::from([Ok(()), Ok(()), Ok(())]))),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            handles: handles_tx,
+            send_mode: SendMode::Normal,
+        };
+        let worker_state = Arc::clone(&state);
+        let task = tokio::spawn(run_session(
+            provider,
+            ListenRequest {
+                url: listen_url(16000),
+                key: "synthetic-key".into(),
+            },
+            audio_rx,
+            cancel.clone(),
+            worker_state,
+            notifier,
+            1,
+            16000,
+            policy,
+            Some(sink),
+        ));
+        let first = next_handle(&mut handles_rx).await;
+        wait_until(|| state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        drop(first.incoming);
+        wait_until(|| state.lock().unwrap().phase == TranscribePhase::Reconnecting).await;
+        assert_eq!(
+            translation_state.lock().unwrap().phase,
+            TranslationPhase::Active,
+            "reconnect must not terminate translation"
+        );
+        let second = next_handle(&mut handles_rx).await;
+        wait_until(|| state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        assert_eq!(
+            translation_state.lock().unwrap().phase,
+            TranslationPhase::Active
+        );
+        drop(second.incoming);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("retry exhaustion did not finish STT")
+            .unwrap();
+        {
+            let t = state.lock().unwrap();
+            assert_eq!(t.phase, TranscribePhase::Failed);
+            assert_eq!(t.error, Some(LOST_AFTER_RETRIES));
+        }
+        {
+            let tr = translation_state.lock().unwrap();
+            assert_eq!(tr.phase, TranslationPhase::Failed);
+            assert_eq!(tr.error, Some(STT_UNAVAILABLE));
+        }
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
     }
 }

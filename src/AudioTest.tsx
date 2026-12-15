@@ -2,29 +2,40 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { FormEvent } from "react";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
+  type CredentialStatus,
   credentialErrorMessage,
   credentialStateReducer,
   credentialStatus,
   credentialStatusTexts,
   deleteDeepgramKey,
+  deleteOpenaiKey,
   initialCredentialState,
   isCredentialPresenceKnown,
+  openaiCredentialErrorMessage,
+  openaiCredentialStatus,
+  openaiCredentialStatusTexts,
   saveDeepgramKey,
+  saveOpenaiKey,
 } from "./credentials";
 import {
   applyCaptureChange,
   beginSourceRequest,
   captureControlMode,
   clearConsent,
+  clearTranslateConsent,
   type ConsentState,
   consumeConsent,
+  consumeTranslateConsent,
   controlErrorMessage,
   createRequestTracker,
   displayedConsent,
+  displayedTranslateConsent,
   finishSourceRequest,
   initialConsent,
   initialPending,
+  initialTranslateConsent,
   isRemoteTranscription,
+  isRemoteTranslation,
   latestSources,
   type Meter,
   microphoneInputs,
@@ -35,7 +46,11 @@ import {
   type Sources,
   setConsent,
   setSourcePending,
+  setTranslateConsent,
   systemOutputs,
+  translationForSegment,
+  translationPhases,
+  type TranslateConsentState,
   transcriptionPhases,
   watchAudio,
 } from "./audio";
@@ -45,6 +60,181 @@ const sources = [
   { id: "mic", name: "Microphone", kind: "input" },
   { id: "system", name: "System audio", kind: "output" },
 ] as const;
+
+interface CredentialConfig {
+  id: "deepgram" | "openai";
+  legend: string;
+  keyLabel: string;
+  missingKeyError: string;
+  help: string;
+  deleteHint: string;
+  readStatus: () => Promise<CredentialStatus>;
+  save: (key: string) => Promise<CredentialStatus>;
+  remove: () => Promise<CredentialStatus>;
+  errorMessage: (error: unknown) => string;
+  statusTexts: (status: CredentialStatus) => {
+    source: string;
+    environment: string;
+    keychain: string;
+  };
+}
+
+const deepgramCredential: CredentialConfig = {
+  id: "deepgram",
+  legend: "Deepgram credential",
+  keyLabel: "Deepgram API key",
+  missingKeyError: "Enter a Deepgram API key to save.",
+  help: "Ephemeral entry: the key is sent only to the native process for this action, stored only in this app's macOS Keychain entry, and never displayed again. The field clears after Save, Replace or Delete.",
+  deleteHint:
+    "Deleting removes only this app's own Keychain entry. DEEPGRAM_API_KEY is never imported and remains an independent override if set. Credential status checks only whether this app's entry exists; it does not retrieve the saved key.",
+  readStatus: credentialStatus,
+  save: saveDeepgramKey,
+  remove: deleteDeepgramKey,
+  errorMessage: credentialErrorMessage,
+  statusTexts: credentialStatusTexts,
+};
+
+const openaiCredential: CredentialConfig = {
+  id: "openai",
+  legend: "OpenAI credential",
+  keyLabel: "OpenAI API key",
+  missingKeyError: "Enter an OpenAI API key to save.",
+  help: "Ephemeral entry: the key is sent only to the native process for this action, stored only in this app's macOS Keychain entry, and never displayed again. The field clears after Save, Replace or Delete.",
+  deleteHint:
+    "Deleting removes only this app's own Keychain entry. OPENAI_API_KEY is never imported and remains an independent override if set. Credential status checks only whether this app's entry exists; it does not retrieve the saved key.",
+  readStatus: openaiCredentialStatus,
+  save: saveOpenaiKey,
+  remove: deleteOpenaiKey,
+  errorMessage: openaiCredentialErrorMessage,
+  statusTexts: openaiCredentialStatusTexts,
+};
+
+function CredentialFieldset({ config }: { config: CredentialConfig }) {
+  const { id, readStatus, save, remove, errorMessage, statusTexts, missingKeyError } = config;
+  const [state, dispatch] = useReducer(credentialStateReducer, initialCredentialState);
+  const credential = state.status;
+  const credentialError = state.error;
+  const credentialBusy = state.busy;
+  const keyInput = useRef<HTMLInputElement>(null);
+  const refreshCredential = useCallback(async () => {
+    dispatch({ type: "begin" });
+    try {
+      dispatch({ type: "success", status: await readStatus() });
+    } catch (error) {
+      dispatch({ type: "failure", error: errorMessage(error) });
+    }
+  }, [readStatus, errorMessage]);
+  useEffect(() => {
+    refreshCredential();
+    return () => {
+      if (keyInput.current) keyInput.current.value = "";
+    };
+  }, [refreshCredential]);
+  const keychainKnown = isCredentialPresenceKnown(credential);
+  const keychainUnknown = !credentialBusy && !keychainKnown;
+  async function saveCredential(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input = keyInput.current;
+    const value = input?.value ?? "";
+    if (input) input.value = "";
+    if (!keychainKnown) {
+      dispatch({
+        type: "reject",
+        error: "Credential status is unavailable. Refresh credential status before saving.",
+      });
+      return;
+    }
+    if (!value.trim()) {
+      dispatch({ type: "reject", error: missingKeyError });
+      return;
+    }
+    dispatch({ type: "begin" });
+    try {
+      dispatch({ type: "success", status: await save(value) });
+    } catch (error) {
+      dispatch({ type: "failure", error: errorMessage(error) });
+    }
+  }
+  async function deleteCredential() {
+    if (keyInput.current) keyInput.current.value = "";
+    if (!keychainKnown || !credential?.keychain_stored) {
+      dispatch({
+        type: "reject",
+        error: "Keychain state is unavailable. Refresh credential status before deleting.",
+      });
+      return;
+    }
+    dispatch({ type: "begin" });
+    try {
+      dispatch({ type: "success", status: await remove() });
+    } catch (error) {
+      dispatch({ type: "failure", error: errorMessage(error) });
+    }
+  }
+  const texts = credential ? statusTexts(credential) : undefined;
+  const inputId = `${id}-key`;
+  return (
+    <fieldset>
+      <legend>{config.legend}</legend>
+      <p role="status">
+        {texts
+          ? texts.source
+          : credentialError
+            ? "Credential status unavailable."
+            : "Checking macOS Keychain credential status…"}
+      </p>
+      {texts && (
+        <>
+          <p>{texts.environment}</p>
+          <p>{texts.keychain}</p>
+        </>
+      )}
+      {credentialError && <p role="alert">{credentialError}</p>}
+      {keychainUnknown && (
+        <p>
+          macOS Keychain credential presence is unknown. Saving and deleting are disabled so an
+          existing entry cannot be overwritten silently; resolve Keychain access and refresh
+          credential status first.
+        </p>
+      )}
+      <form onSubmit={saveCredential}>
+        <p>
+          <label htmlFor={inputId}>{config.keyLabel} </label>
+          <input
+            id={inputId}
+            ref={keyInput}
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby={`${inputId}-help`}
+            disabled={credentialBusy || keychainUnknown}
+          />
+        </p>
+        <p id={`${inputId}-help`}>{config.help}</p>
+        <button type="submit" disabled={credentialBusy || keychainUnknown}>
+          {keychainUnknown
+            ? "Keychain state unknown"
+            : credential?.keychain_stored
+              ? "Replace key in Keychain"
+              : "Save key to Keychain"}
+        </button>
+      </form>
+      <p>
+        <button type="button" disabled={credentialBusy} onClick={refreshCredential}>
+          Refresh credential status
+        </button>{" "}
+        <button
+          type="button"
+          disabled={credentialBusy || keychainUnknown || !credential?.keychain_stored}
+          onClick={deleteCredential}
+        >
+          Delete key from Keychain
+        </button>
+      </p>
+      <p>{config.deleteHint}</p>
+    </fieldset>
+  );
+}
 
 async function listDevices(source: Source) {
   if (source === "system") {
@@ -105,6 +295,8 @@ function useDevices(source: Source, meter?: Meter) {
 export function AudioTest() {
   const [status, setStatus] = useState<Sources>();
   const [consent, setConsentState] = useState<ConsentState>(initialConsent);
+  const [translateConsent, setTranslateConsentState] =
+    useState<TranslateConsentState>(initialTranslateConsent);
   const [unavailable, setUnavailable] = useState(false);
   const [controlError, setControlError] = useState<string>();
   const [pending, setPending] = useState(initialPending);
@@ -117,78 +309,16 @@ export function AudioTest() {
   const [pinError, setPinError] = useState(false);
   const clearIntent = useCallback((source: Source) => {
     setConsentState((previous) => clearConsent(previous, source));
+    setTranslateConsentState((previous) => clearTranslateConsent(previous, source));
   }, []);
-  const [credentialState, dispatchCredential] = useReducer(
-    credentialStateReducer,
-    initialCredentialState,
-  );
-  const credential = credentialState.status;
-  const credentialError = credentialState.error;
-  const credentialBusy = credentialState.busy;
-  const keyInput = useRef<HTMLInputElement>(null);
-  const refreshCredential = useCallback(async () => {
-    dispatchCredential({ type: "begin" });
-    try {
-      dispatchCredential({ type: "success", status: await credentialStatus() });
-    } catch (error) {
-      dispatchCredential({ type: "failure", error: credentialErrorMessage(error) });
-    }
-  }, []);
-  useEffect(() => {
-    refreshCredential();
-    return () => {
-      if (keyInput.current) keyInput.current.value = "";
-    };
-  }, [refreshCredential]);
-  const keychainKnown = isCredentialPresenceKnown(credential);
-  const keychainUnknown = !credentialBusy && !keychainKnown;
-  async function saveCredential(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const input = keyInput.current;
-    const value = input?.value ?? "";
-    if (input) input.value = "";
-    if (!keychainKnown) {
-      dispatchCredential({
-        type: "reject",
-        error: "Credential status is unavailable. Refresh credential status before saving.",
-      });
-      return;
-    }
-    if (!value.trim()) {
-      dispatchCredential({ type: "reject", error: "Enter a Deepgram API key to save." });
-      return;
-    }
-    dispatchCredential({ type: "begin" });
-    try {
-      dispatchCredential({ type: "success", status: await saveDeepgramKey(value) });
-    } catch (error) {
-      dispatchCredential({ type: "failure", error: credentialErrorMessage(error) });
-    }
-  }
-  async function deleteCredential() {
-    if (keyInput.current) keyInput.current.value = "";
-    if (!keychainKnown || !credential?.keychain_stored) {
-      dispatchCredential({
-        type: "reject",
-        error: "Keychain state is unavailable. Refresh credential status before deleting.",
-      });
-      return;
-    }
-    dispatchCredential({ type: "begin" });
-    try {
-      dispatchCredential({ type: "success", status: await deleteDeepgramKey() });
-    } catch (error) {
-      dispatchCredential({ type: "failure", error: credentialErrorMessage(error) });
-    }
-  }
-  const credentialTexts = credential ? credentialStatusTexts(credential) : undefined;
   const shouldListen =
     unavailable ||
     !status ||
     status.some(
-      ({ meter, transcription }) =>
+      ({ meter, transcription, translation }) =>
         (meter.phase !== "idle" && meter.phase !== "failed") ||
-        (transcription.phase !== "off" && transcription.phase !== "failed"),
+        (transcription.phase !== "off" && transcription.phase !== "failed") ||
+        (translation.phase !== "off" && translation.phase !== "failed"),
     );
 
   useEffect(() => {
@@ -211,10 +341,14 @@ export function AudioTest() {
     const token = beginSourceRequest(tracker, source, operation);
     if (token === null) return;
     let intended = false;
+    let intendedTranslate = false;
     if (operation === "start") {
       const consumed = consumeConsent(consent, source, true);
       intended = consumed.intended;
       setConsentState(consumed.next);
+      const consumedTranslate = consumeTranslateConsent(translateConsent, source, intended);
+      intendedTranslate = consumedTranslate.intended && intended;
+      setTranslateConsentState(consumedTranslate.next);
     }
     setPending((previous) => setSourcePending(previous, source, operation));
     try {
@@ -223,6 +357,7 @@ export function AudioTest() {
         operation === "start",
         devices[source].selected,
         intended,
+        intendedTranslate,
       );
       if (!requestIsCurrent(tracker, source, token)) return;
       if (outcome.sources) {
@@ -259,7 +394,8 @@ export function AudioTest() {
       <p>
         Use headphones and authorized audio only. No audio is recorded or saved. A source stays
         local and meter-only unless you enable its Deepgram transcription opt-in before starting
-        it; local meter-only capture never reads a key.
+        it; local meter-only capture never reads a key. Optional Spanish translation sends only
+        finalized English transcript text to OpenAI after its own per-start opt-in.
       </p>
       {unavailable && (
         <p role="alert">
@@ -267,82 +403,20 @@ export function AudioTest() {
         </p>
       )}
       {controlError && <p role="alert">{controlError}</p>}
-      <fieldset>
-        <legend>Deepgram credential</legend>
-        <p role="status">
-          {credentialTexts
-            ? credentialTexts.source
-            : credentialError
-              ? "Credential status unavailable."
-              : "Checking macOS Keychain credential status…"}
-        </p>
-        {credentialTexts && (
-          <>
-            <p>{credentialTexts.environment}</p>
-            <p>{credentialTexts.keychain}</p>
-          </>
-        )}
-        {credentialError && <p role="alert">{credentialError}</p>}
-        {keychainUnknown && (
-          <p>
-            macOS Keychain credential presence is unknown. Saving and deleting are disabled so an
-            existing entry cannot be overwritten silently; resolve Keychain access and refresh
-            credential status first.
-          </p>
-        )}
-        <form onSubmit={saveCredential}>
-          <p>
-            <label htmlFor="deepgram-key">Deepgram API key </label>
-            <input
-              id="deepgram-key"
-              ref={keyInput}
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
-              aria-describedby="deepgram-key-help"
-              disabled={credentialBusy || keychainUnknown}
-            />
-          </p>
-          <p id="deepgram-key-help">
-            Ephemeral entry: the key is sent only to the native process for this action, stored only
-            in this app's macOS Keychain entry, and never displayed again. The field clears after
-            Save, Replace or Delete.
-          </p>
-          <button type="submit" disabled={credentialBusy || keychainUnknown}>
-            {keychainUnknown
-              ? "Keychain state unknown"
-              : credential?.keychain_stored
-                ? "Replace key in Keychain"
-                : "Save key to Keychain"}
-          </button>
-        </form>
-        <p>
-          <button type="button" disabled={credentialBusy} onClick={refreshCredential}>
-            Refresh credential status
-          </button>{" "}
-          <button
-            type="button"
-            disabled={credentialBusy || keychainUnknown || !credential?.keychain_stored}
-            onClick={deleteCredential}
-          >
-            Delete key from Keychain
-          </button>
-        </p>
-        <p>
-          Deleting removes only this app's own Keychain entry. DEEPGRAM_API_KEY is never imported
-          and remains an independent override if set. Credential status checks only whether this
-          app's entry exists; it does not retrieve the saved key.
-        </p>
-      </fieldset>
+      <CredentialFieldset config={deepgramCredential} />
+      <CredentialFieldset config={openaiCredential} />
       {sources.map(({ id, name, kind }, index) => {
         const current = status?.[index];
         const m = current?.meter;
         const t = current?.transcription;
+        const tr = current?.translation;
         const { list, selected, device, active, refresh, setSelection, canStart } = devices[id];
         const buttonMode = captureControlMode(active, pending[id]);
         const percent = unavailable ? 0 : Math.round((m?.peak ?? 0) * 1000) / 10;
         const remoteActive = isRemoteTranscription(t);
+        const translationActive = isRemoteTranslation(tr);
         const checkboxChecked = displayedConsent(active, consent, id, t);
+        const translateChecked = displayedTranslateConsent(active, translateConsent, id, tr);
         return (
           <fieldset key={id}>
             <legend>{name}</legend>
@@ -401,6 +475,9 @@ export function AudioTest() {
                   onChange={(event) => {
                     const checked = event.currentTarget.checked;
                     setConsentState((previous) => setConsent(previous, id, checked));
+                    if (!checked) {
+                      setTranslateConsentState((previous) => clearTranslateConsent(previous, id));
+                    }
                   }}
                 />
                 Transcribe {name.toLowerCase()} with Deepgram (English)
@@ -412,6 +489,34 @@ export function AudioTest() {
               opt-out is requested. Your Deepgram account's processing and retention terms apply.
               No audio or transcript is recorded or saved by this app. Requires a Deepgram key
               saved in the macOS Keychain or a DEEPGRAM_API_KEY environment override.
+            </p>
+            <p>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={translateChecked}
+                  disabled={
+                    active || pending[id] !== null || !device || !checkboxChecked
+                  }
+                  aria-describedby={`${id}-translate-help`}
+                  onChange={(event) => {
+                    const checked = event.currentTarget.checked;
+                    setTranslateConsentState((previous) =>
+                      setTranslateConsent(previous, id, checked),
+                    );
+                  }}
+                />
+                Translate finalized {name.toLowerCase()} transcript to Spanish with OpenAI
+              </label>
+            </p>
+            <p id={`${id}-translate-help`}>
+              Off by default and requires English transcription above. When enabled, only finalized
+              English transcript text for this source (never audio or partial text) is sent
+              off-device to OpenAI at api.openai.com for Spanish translation. Your OpenAI account's
+              processing and retention terms and charges apply. No conversation history or tools
+              are sent, and storage is disabled (store:false). Requires an OpenAI key saved in the
+              macOS Keychain or an OPENAI_API_KEY environment override. English transcription and
+              meters continue independently if translation fails or its queue is full.
             </p>
             <p role="status">
               {unavailable ? "Status unknown" : m ? phases[m.phase] : "Checking…"} {m?.error}
@@ -446,10 +551,7 @@ export function AudioTest() {
                 {m.frames} frames · {m.dropped} dropped
               </p>
             )}
-            <p
-              role="status"
-              className={remoteActive ? "remote-active" : undefined}
-            >
+            <p role="status" className={remoteActive ? "remote-active" : undefined}>
               {unavailable
                 ? "Transcription status unknown"
                 : t
@@ -466,6 +568,22 @@ export function AudioTest() {
                 t.dropped_frames > 0 &&
                 ` · ${t.dropped_frames} frames dropped before transcription`}
             </p>
+            <p role="status" className={translationActive ? "remote-active" : undefined}>
+              {unavailable
+                ? "Translation status unknown"
+                : tr
+                  ? `Translation: ${translationPhases[tr.phase]}`
+                  : "Translation: Checking…"}
+              {!unavailable && tr?.error && ` · ${tr.error}`}
+              {!unavailable &&
+                tr &&
+                tr.latency_ms !== null &&
+                ` · Translation latency (last completed): ${tr.latency_ms} ms`}
+              {!unavailable &&
+                tr &&
+                tr.dropped_segments > 0 &&
+                ` · ${tr.dropped_segments} finalized segments dropped before translation`}
+            </p>
             {t && (t.partial || t.finals.length > 0) && (
               <div className="transcript">
                 {t.partial && (
@@ -475,9 +593,20 @@ export function AudioTest() {
                 )}
                 {t.finals.length > 0 && (
                   <ol aria-label={`${name} finalized transcript`}>
-                    {t.finals.map((segment) => (
-                      <li key={segment.id}>{segment.text}</li>
-                    ))}
+                    {t.finals.map((segment) => {
+                      const spanish = translationForSegment(tr, segment.id);
+                      return (
+                        <li key={segment.id}>
+                          <span>{segment.text}</span>
+                          {spanish && (
+                            <span className="translation" lang="es">
+                              {" "}
+                              — <strong>Spanish:</strong> {spanish}
+                            </span>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ol>
                 )}
               </div>
