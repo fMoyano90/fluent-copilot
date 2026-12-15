@@ -2,13 +2,16 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   audioStatus,
+  latestMeters,
   type Meter,
+  type Meters,
   microphoneInputs,
   permissions,
   phases,
   type Source,
   setCapture,
   systemOutputs,
+  watchAudio,
 } from "./audio";
 import "./audio.css";
 
@@ -74,7 +77,7 @@ function useDevices(source: Source, meter?: Meter) {
 }
 
 export function AudioTest() {
-  const [meters, setMeters] = useState<[Meter, Meter]>();
+  const [meters, setMeters] = useState<Meters>();
   const [unavailable, setUnavailable] = useState(false);
   const [pending, setPending] = useState<Source>();
   const devices = {
@@ -83,38 +86,27 @@ export function AudioTest() {
   };
   const [pinned, setPinned] = useState(false);
   const [pinError, setPinError] = useState(false);
-  const shouldPoll =
-    !pending &&
-    (unavailable || !meters || meters.some((m) => m.phase !== "idle" && m.phase !== "failed"));
+  const shouldListen =
+    unavailable || !meters || meters.some((m) => m.phase !== "idle" && m.phase !== "failed");
 
   useEffect(() => {
-    if (!shouldPoll) return;
-    let cancelled = false;
-    let timer: number;
-    async function refresh() {
-      try {
-        const next = await audioStatus();
-        if (cancelled) return;
-        setMeters(next);
+    if (!shouldListen) return;
+    return watchAudio((next) => {
+      if (next) {
+        setMeters((previous) => latestMeters(previous, next));
         setUnavailable(false);
-      } catch {
-        if (cancelled) return;
+      } else {
         setUnavailable(true);
       }
-      timer = window.setTimeout(refresh, 150);
-    }
-    refresh();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [shouldPoll]);
+    });
+  }, [shouldListen]);
 
   async function change(source: Source, active: boolean) {
     setPending(source);
     try {
       await setCapture(source, active, devices[source].selected);
-      setMeters(await audioStatus());
+      const next = await audioStatus();
+      setMeters((previous) => latestMeters(previous, next));
       setUnavailable(false);
     } catch {
       setUnavailable(true);
@@ -211,7 +203,8 @@ export function AudioTest() {
             <meter aria-label={`${name} peak`} max={100} value={percent} /> {percent}%
             {m && m.rate > 0 && (
               <p>
-                {m.rate} Hz · {m.channels} ch · f32 · {m.frames} frames · {m.dropped} dropped
+                {m.rate} Hz · {m.channels} ch · f32 · {(m.elapsed_ms / 1000).toFixed(1)} s ·{" "}
+                {m.frames} frames · {m.dropped} dropped
               </p>
             )}
           </fieldset>
