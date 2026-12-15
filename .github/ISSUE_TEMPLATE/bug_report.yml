@@ -1,0 +1,22 @@
+name: Bug report
+description: Report a reproducible problem. Use SECURITY.md for vulnerabilities.
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic examples. Remove keys, local paths and private content.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, CPU architecture and app version or commit
+    validations:
+      required: true

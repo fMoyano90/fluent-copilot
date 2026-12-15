@@ -1,0 +1,23 @@
+# Roadmap — one active task at a time
+
+FC-000 accepted. FC-001 covers public source setup only. See [status](STATUS.md) for evidence. FC-POC-001 needs separate approval and is a feasibility gate, not a release.
+
+| ID | Scope | Gate / evidence |
+|---|---|---|
+| FC-000 | Minimal Tauri shell | Compatible pinned tools, Rust command test, frontend checks, native build; human launches locally |
+| FC-001 | Public source repository | AGPL-3.0-only, community docs, publication audit, GitHub settings and initial CI status |
+| FC-POC-001 | Desktop audio feasibility (Mac Intel) | Real mic and system signal independently + simultaneously with headphones, start/stop, denied permission, cleanup, CPU/RAM/drops; floating window feasibility; explicit go/no-go |
+| FC-010 | Production microphone capture | Visible control, device status, bounded PCM pipeline, lifecycle tests and manual speech |
+| FC-011 | Production system audio | Explicit supported source, native permissions, headphone test, dual-source lifecycle, no video retention |
+| FC-020 | Realtime engine and IPC | Bounded queues, typed events, cancellation, synthetic PCM fixture, frontend state and no raw audio IPC |
+| FC-021 | Live STT | Authorized audio live smoke, partial/final segments, no duplicate finals, failure/reconnect tests and latency baseline |
+| FC-030 | Live English-Spanish translation | 20 exploratory examples, technical terms, nonblocking transcription, latency |
+| FC-040 | Manual response suggestions + Spanish idea to English | 10 examples, concise truthful answers, stale cancellation; first MVP |
+| FC-041 | Optional auto suggestions | No duplicate suggestions, opt-in, manual fallback and measured latency |
+| FC-050 | Context, preferences, BYOK storage | Editable context, bounded memory, secure OS credential storage, no invented facts |
+| FC-060 | English Coach | Voice roleplay, feedback, assistance levels and user learning validation |
+| FC-065 | Windows compatibility | Actual supported Windows host, WASAPI loopback and packaging tests; no unsupported claims |
+| FC-070 | Community release | Name/license approved, clean history and dependency audit, clean install, native packaging/signing plan, actual platform matrix, safe demo and contributor docs |
+| FC-080 | Optional expansion | Apple Silicon/Linux, offline models, more languages or managed cloud under separate approvals |
+
+POC code may be discarded or reused only after review; do not pretend it is production quality. No licensing/publication or billing work without approval. Human manual acceptance required to advance. Each handoff includes learning per LEARNING.md.

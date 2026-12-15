@@ -1,0 +1,20 @@
+name: Feature request
+description: Propose an improvement or share a use case.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Who needs this and what is difficult today?
+      description: Use a fictional example without personal or conversation data.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired behavior and how to verify it
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Alternatives, accessibility and privacy considerations
