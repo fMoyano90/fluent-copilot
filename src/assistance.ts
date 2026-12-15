@@ -1,0 +1,218 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type AssistanceAction = "reply" | "idea";
+export type AssistanceField = "context" | "idea";
+
+export function actionUsesField(action: AssistanceAction, field: AssistanceField): boolean {
+  return action === "reply" ? field === "context" : field === "idea";
+}
+
+export interface AssistanceReply {
+  kind: "reply";
+  english: string;
+  spanish: string;
+}
+
+export interface AssistanceIdea {
+  kind: "idea";
+  english: string;
+}
+
+export type AssistanceResult = AssistanceReply | AssistanceIdea;
+
+export const maxAssistanceInput = 4096;
+export const maxAssistanceOutput = 4096;
+
+export const assistanceErrors = {
+  invalidInput: "The assistance request text is empty or too long.",
+  cancelled: "Assistance request was cancelled.",
+  closing: "Assistance is unavailable while the window is closing.",
+  invalidResponse: "OpenAI returned an unreadable assistance response.",
+  generic: "Could not request assistance from OpenAI. Try again.",
+} as const;
+
+export const assistanceDisclosure =
+  "Manual only: nothing is sent when you type, edit or copy a transcript segment, and Fluent Copilot never sends or speaks on your behalf. Pressing Suggest reply sends only the text in the Context/question box off-device to OpenAI at api.openai.com with model gpt-5.4-mini, store:false, no tools and no conversation history. Pressing Turn into English sends only the text in the Spanish idea box the same way. No audio, partial transcript or transcript history is sent. Your OpenAI account's processing and retention terms and charges apply. Requires an OpenAI key saved in the macOS Keychain or an OPENAI_API_KEY environment override. Review every result before using it.";
+
+const knownAssistanceErrors = new Set([
+  "No OpenAI API key is available. Save one in the macOS Keychain or set OPENAI_API_KEY.",
+  "The OpenAI API key contains invalid characters.",
+  "OPENAI_API_KEY is set but empty or invalid. Set a valid key or unset OPENAI_API_KEY to use the saved macOS Keychain key.",
+  "macOS Keychain access was denied. Allow access or use OPENAI_API_KEY in the environment.",
+  "Could not read the saved OpenAI key from the macOS Keychain.",
+  "OpenAI rejected the API key. Check the saved key or OPENAI_API_KEY.",
+  "OpenAI reported insufficient credits. Check your OpenAI plan and billing.",
+  "OpenAI rate limit reached. Retry later.",
+  "OpenAI rejected the assistance request configuration.",
+  "OpenAI redirected the request. Redirects are not allowed.",
+  "OpenAI assistance service failed. Retry later.",
+  "Could not reach OpenAI for assistance. Check your connection and retry.",
+  "OpenAI assistance timed out. Retry later.",
+  "OpenAI reported an assistance error.",
+  assistanceErrors.invalidResponse,
+  "OpenAI did not complete the assistance response.",
+  "OpenAI returned an empty assistance response.",
+  "OpenAI returned an assistance response that exceeded the size limit.",
+  "OpenAI refused to generate this assistance response.",
+  assistanceErrors.invalidInput,
+  assistanceErrors.cancelled,
+  assistanceErrors.closing,
+]);
+
+export function validateAssistanceInput(
+  action: AssistanceAction,
+  text: string,
+): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return action === "reply"
+      ? "Enter a context or question first."
+      : "Type your idea in Spanish first.";
+  }
+  if ([...text].length > maxAssistanceInput) {
+    return `Keep the ${action === "reply" ? "context or question" : "Spanish idea"} under ${maxAssistanceInput} characters.`;
+  }
+  return undefined;
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  const actual = Object.keys(value).sort();
+  return actual.length === keys.length && actual.every((key, index) => key === keys[index]);
+}
+
+function isBoundedText(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    [...value.trim()].length <= maxAssistanceOutput
+  );
+}
+
+export function parseAssistanceReply(value: unknown): AssistanceReply {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  const object = value as Record<string, unknown>;
+  const english = object.english;
+  const spanish = object.spanish;
+  if (
+    object.kind !== "reply" ||
+    !hasExactKeys(object, ["english", "kind", "spanish"]) ||
+    !isBoundedText(english) ||
+    !isBoundedText(spanish)
+  ) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  return { kind: "reply", english: english.trim(), spanish: spanish.trim() };
+}
+
+export function parseAssistanceIdea(value: unknown): AssistanceIdea {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  const object = value as Record<string, unknown>;
+  const english = object.english;
+  if (
+    object.kind !== "idea" ||
+    !hasExactKeys(object, ["english", "kind"]) ||
+    !isBoundedText(english)
+  ) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  return { kind: "idea", english: english.trim() };
+}
+
+export interface AssistanceTracker {
+  generation: number;
+  active: { generation: number; action: AssistanceAction } | null;
+}
+
+export function createAssistanceTracker(): AssistanceTracker {
+  return { generation: 0, active: null };
+}
+
+export function beginAssistanceRequest(
+  tracker: AssistanceTracker,
+  action: AssistanceAction,
+): number {
+  const generation = tracker.generation + 1;
+  tracker.generation = generation;
+  tracker.active = { generation, action };
+  return generation;
+}
+
+export function assistanceRequestIsCurrent(
+  tracker: AssistanceTracker,
+  generation: number,
+): boolean {
+  return tracker.generation === generation && tracker.active?.generation === generation;
+}
+
+export function finishAssistanceRequest(
+  tracker: AssistanceTracker,
+  generation: number,
+): boolean {
+  if (!assistanceRequestIsCurrent(tracker, generation)) return false;
+  tracker.active = null;
+  return true;
+}
+
+export function cancelAssistanceRequest(tracker: AssistanceTracker): boolean {
+  const hadActive = tracker.active !== null;
+  tracker.generation += 1;
+  tracker.active = null;
+  return hadActive;
+}
+
+export function contextFromTranscriptSegment(segmentText: string): string {
+  return segmentText.trim();
+}
+
+export interface AssistanceOutcome {
+  current: boolean;
+  result?: AssistanceResult;
+  error?: string;
+}
+
+export async function requestAssistance(
+  tracker: AssistanceTracker,
+  action: AssistanceAction,
+  text: string,
+): Promise<AssistanceOutcome> {
+  const invalid = validateAssistanceInput(action, text);
+  if (invalid) return { current: true, error: invalid };
+  const generation = beginAssistanceRequest(tracker, action);
+  try {
+    const data = await invoke<unknown>("request_assistance", {
+      requestId: generation,
+      action,
+      text,
+    });
+    if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
+    const result = action === "reply" ? parseAssistanceReply(data) : parseAssistanceIdea(data);
+    finishAssistanceRequest(tracker, generation);
+    return { current: true, result };
+  } catch (error) {
+    if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
+    finishAssistanceRequest(tracker, generation);
+    return { current: true, error: assistanceErrorMessage(error) };
+  }
+}
+
+export async function cancelAssistance(tracker: AssistanceTracker): Promise<void> {
+  const active = tracker.active;
+  if (!cancelAssistanceRequest(tracker) || !active) return;
+  try {
+    await invoke("cancel_assistance", { requestId: active.generation });
+  } catch {
+    // The local generation is already stale, so any late result is ignored.
+  }
+}
+
+export function assistanceErrorMessage(error: unknown): string {
+  if (typeof error === "string" && knownAssistanceErrors.has(error)) return error;
+  if (error instanceof Error && error.message === assistanceErrors.invalidResponse) {
+    return error.message;
+  }
+  return assistanceErrors.generic;
+}

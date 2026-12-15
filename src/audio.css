@@ -47,6 +47,20 @@ meter {
   color: #982609;
 }
 
+.assistance textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 4rem;
+  font: inherit;
+  resize: vertical;
+}
+
+.assistance-result {
+  font-weight: 400;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .remote-active {
   border-left: 4px solid #982609;
   padding-left: 0.5rem;
