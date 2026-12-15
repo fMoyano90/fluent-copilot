@@ -1282,7 +1282,8 @@ mod tests {
         assert!(validate_opt_ins(true, true).is_ok());
         let mut slot = Slot::default();
         let notifier = Notifier::default();
-        let (ready, gate) = std::sync::mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         slot.start(
             Source::Mic,
             "mic",
@@ -1290,8 +1291,8 @@ mod tests {
             true,
             notifier,
             move |_, _, _, _| {
-                let _ = ready.send(());
-                let _ = gate.recv();
+                let _ = ready_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
                 Ok(())
             },
         )
@@ -1300,13 +1301,13 @@ mod tests {
             slot.translation.lock().unwrap().phase,
             TranslationPhase::Active
         );
-        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         slot.stop();
         assert_eq!(
             slot.translation.lock().unwrap().phase,
             TranslationPhase::Off
         );
-        let _ = gate.send(());
+        let _ = release_tx.send(());
         slot.worker.take().unwrap().join().unwrap();
         assert_eq!(
             slot.translation.lock().unwrap().phase,
