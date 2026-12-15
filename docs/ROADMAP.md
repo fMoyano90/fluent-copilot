@@ -1,6 +1,6 @@
 # Roadmap — one active task at a time
 
-FC-000 accepted. FC-001 covers public source setup. FC-POC-001 and [FC-010 microphone capture](STATUS.md#fc-010--microphone-capture) passed on the maintainer's Intel Mac. FC-011 awaits approval.
+FC-000 accepted. FC-001 covers public source setup. FC-POC-001, [FC-010 microphone capture](STATUS.md#fc-010--microphone-capture) and [FC-011 system audio capture](STATUS.md#fc-011--system-audio-capture) passed on the maintainer's Intel Mac. FC-020 awaits approval.
 
 | ID | Scope | Gate / evidence |
 |---|---|---|

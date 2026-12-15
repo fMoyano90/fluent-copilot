@@ -1,10 +1,9 @@
-use super::{Meter, Phase, device_error};
+use super::{Meter, Phase, device_error, device_key};
 use cpal::traits::{DeviceTrait, HostTrait};
 use macos_privacy::{AuthorizationStatus, Permission, Requestable};
 use serde::Serialize;
 use std::{
-    hash::{BuildHasher, RandomState},
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Mutex, mpsc},
     time::Duration,
 };
 
@@ -20,29 +19,20 @@ pub struct Inputs {
     permission: &'static str,
 }
 
-// CoreAudio UIDs may include serial numbers. Only expose a process-local key.
-fn key(id: &cpal::DeviceId) -> String {
-    static HASHER: OnceLock<RandomState> = OnceLock::new();
-    format!(
-        "{:016x}",
-        HASHER.get_or_init(RandomState::new).hash_one(id.id())
-    )
-}
-
 fn inputs(host: &cpal::Host) -> Result<impl Iterator<Item = (String, cpal::Device)>, &'static str> {
     Ok(host
         .input_devices()
         .map_err(device_error)?
         .filter_map(|device| {
             let id = device.id().ok()?;
-            // The system spike's private tap also advertises itself as an input.
+            // The system tap also advertises itself as an input.
             if id
                 .id()
                 .starts_with("com.cpal.LoopbackRecordAggregateDevice.")
             {
                 return None;
             }
-            Some((key(&id), device))
+            Some((device_key(&id), device))
         }))
 }
 
@@ -55,7 +45,7 @@ fn list() -> Result<Inputs, &'static str> {
     let default = host
         .default_input_device()
         .and_then(|device| device.id().ok())
-        .map(|id| key(&id));
+        .map(|id| device_key(&id));
     let mut devices: Vec<_> = inputs(&host)?
         .map(|(id, device)| Input {
             id,

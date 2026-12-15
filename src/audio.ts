@@ -14,6 +14,7 @@ export const phases = {
 export interface Meter {
   phase: keyof typeof phases;
   input: string | null;
+  output: string | null;
   peak: number;
   signal_seen: boolean;
   rate: number;
@@ -23,7 +24,7 @@ export interface Meter {
   error: string | null;
 }
 
-const inputKey = /^[0-9a-f]{16}$/;
+const deviceKey = /^[0-9a-f]{16}$/;
 
 export const permissions = {
   authorized: "Microphone access allowed",
@@ -33,9 +34,49 @@ export const permissions = {
   unknown: "Cannot verify microphone access. Refresh and try again.",
 };
 
+interface Device {
+  id: string;
+  name: string;
+}
+
+export interface SystemOutput extends Device {
+  is_default: boolean;
+  unavailable: string | null;
+}
+
 export interface Inputs {
-  devices: { id: string; name: string }[];
+  devices: Device[];
   permission: keyof typeof permissions;
+}
+
+function isDevice(value: unknown): value is Device {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    "id" in value &&
+    typeof value.id === "string" &&
+    deviceKey.test(value.id) &&
+    "name" in value &&
+    typeof value.name === "string"
+  );
+}
+
+export async function systemOutputs(): Promise<SystemOutput[]> {
+  const data = await invoke<unknown>("system_outputs");
+  if (
+    !Array.isArray(data) ||
+    !data.every(
+      (d) =>
+        isDevice(d) &&
+        "is_default" in d &&
+        typeof d.is_default === "boolean" &&
+        "unavailable" in d &&
+        (d.unavailable === null || typeof d.unavailable === "string"),
+    )
+  ) {
+    throw new Error("Invalid system output list");
+  }
+  return data;
 }
 
 export async function microphoneInputs(): Promise<Inputs> {
@@ -48,9 +89,7 @@ export async function microphoneInputs(): Promise<Inputs> {
     !Object.hasOwn(permissions, data.permission) ||
     !("devices" in data) ||
     !Array.isArray(data.devices) ||
-    !data.devices.every(
-      (d) => d && typeof d.id === "string" && inputKey.test(d.id) && typeof d.name === "string",
-    )
+    !data.devices.every(isDevice)
   ) {
     throw new Error("Invalid microphone list");
   }
@@ -63,7 +102,8 @@ function isMeter(value: unknown): value is Meter {
   return (
     typeof m.phase === "string" &&
     Object.hasOwn(phases, m.phase) &&
-    (m.input === null || (typeof m.input === "string" && inputKey.test(m.input))) &&
+    (m.input === null || (typeof m.input === "string" && deviceKey.test(m.input))) &&
+    (m.output === null || (typeof m.output === "string" && deviceKey.test(m.output))) &&
     typeof m.peak === "number" &&
     m.peak >= 0 &&
     m.peak <= 1 &&
@@ -77,16 +117,26 @@ function isMeter(value: unknown): value is Meter {
 
 export async function audioStatus(): Promise<[Meter, Meter]> {
   const result = await invoke<unknown>("audio_status");
-  if (!Array.isArray(result) || result.length !== 2 || !result.every(isMeter)) {
+  if (
+    !Array.isArray(result) ||
+    result.length !== 2 ||
+    !result.every(isMeter) ||
+    result[0].output !== null ||
+    result[1].input !== null
+  ) {
     throw new Error("Invalid audio status");
   }
   return [result[0], result[1]];
 }
 
-export function setCapture(source: Source, active: boolean, input?: string) {
-  if (source === "mic" && active) {
-    if (!input || !inputKey.test(input)) throw new Error("Select a microphone");
-    return invoke<void>("set_capture", { source, active, input });
+export function setCapture(source: Source, active: boolean, selected?: string) {
+  if (!active) return invoke<void>("set_capture", { source, active });
+  if (!selected || !deviceKey.test(selected)) {
+    throw new Error(source === "mic" ? "Select a microphone" : "Select an output");
   }
-  return invoke<void>("set_capture", { source, active });
+  return invoke<void>("set_capture", {
+    source,
+    active,
+    [source === "mic" ? "input" : "output"]: selected,
+  });
 }

@@ -12,7 +12,9 @@ Queremos ayudar a las personas a expresar sus propias ideas en el momento y a pr
 
 ## Qué funciona hoy
 
-Elige un micrófono en **Input device** y pulsa **Start microphone** para solicitar acceso y medir tu voz. Detén la captura antes de cambiar de dispositivo. Usa **Refresh inputs** tras reconectar un micrófono o cambiar los permisos. Se [verificaron la captura de micrófono y la recuperación en un Mac Intel](docs/STATUS.md#fc-010--microphone-capture). La captura experimental del sistema incluye todas las aplicaciones en la salida predeterminada; usa audífonos y contenido autorizado. El audio sin procesar nunca pasa por IPC.
+Elige un micrófono en **Input device** y pulsa **Start microphone** para solicitar acceso y medir tu voz. Detén la captura antes de cambiar de dispositivo. Usa **Refresh inputs** tras reconectar un micrófono o cambiar los permisos. Se [verificaron la captura de micrófono y la recuperación en un Mac Intel](docs/STATUS.md#fc-010--microphone-capture).
+
+En **Output device**, elige el dispositivo que reproduce tu audio autorizado y pulsa **Start system audio**. Usa audífonos. Se capturan todas las aplicaciones que reproducen audio en esa salida. Los dispositivos dúplex no son compatibles. Para cambiar de salida, detén la captura, pulsa **Refresh outputs**, selecciona otra salida y vuelve a iniciar. [Se verificaron la selección de salida y la recuperación en un Mac Intel](docs/STATUS.md#fc-011--system-audio-capture). El audio sin procesar nunca pasa por IPC.
 
 ## Hoja de ruta
 

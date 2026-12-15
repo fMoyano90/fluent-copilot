@@ -6,9 +6,34 @@
 - Adapted `create-tauri-app@4.7.5` React TS template. One local window, static Vite assets, restrictive CSP and only `allow-app-version` for `main`. Rust returns Cargo's version; React validates a numeric triplet before showing readiness.
 - FC-001: public source setup approved under [AGPL-3.0-only](../LICENSE). No binary release.
 
+## FC-011 — system audio capture
+
+**PASS — accepted by the maintainer on the tested Intel Mac.** The maintainer confirmed all four manual checks below passed, including independent playback capture with headphones, simultaneous capture for 60 seconds, output recovery, permission restoration and device release on exit. No numerical CPU, memory or dropped-frame readings were supplied. FC-020 has not started.
+
+- `system_outputs` lists local output names, process-local keys, the current default and any eligibility errors. The selector initially suggests the default; select a supported output explicitly if it is unavailable. Only the Start action opens a tap. This neither routes playback nor changes the macOS default.
+- CPAL 0.18.2 uses CoreAudio process taps on stream 0 of the selected output, including all apps playing there. Duplex outputs and unverified input capabilities are rejected because CPAL could open microphone input. No video, recording, raw audio IPC or new dependency.
+- The worker checks device identity, rate and channels once per second. Disconnection, format changes and reported access errors end that source and require explicit restart. Switching the macOS default alone does not move the tap. No frames for 2 s is a stall, not proof of permission denial. A paused output may resume without restarting.
+- macOS manages system audio authorization. The UI reports explicit permission errors and suggests checking playback and access when there is no signal. The app does not request screen capture or infer system audio authorization from microphone access, screen permission or silent samples.
+
+### Local checks
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0. `pnpm lint`, `pnpm test` (9 passed, mocked IPC), `pnpm build` including `pnpm typecheck`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` (14 passed), `cargo check --locked` and `cargo build --locked --features tauri/custom-protocol` all exited 0. Tests cover output selection, duplex rejection, route changes, access errors and a simulated output failure/restart while a microphone worker stays active.
+
+`plutil -lint src-tauri/Info.plist` exited 0. Binary inspection confirmed x86_64, the current Vite asset, `system_outputs`, both usage descriptions and CoreAudio process tap create/destroy imports. No device or GUI tests were run by the agent.
+
+### Manual acceptance and reproduction steps
+
+Quit older instances. After `pnpm check`, run `./src-tauri/target/debug/fluent-copilot` from the root. Use headphones and authorized practice audio. Report only observations and counters.
+
+1. Confirm **Output device** and **Refresh outputs** appear. Check that a duplex output, if present, is marked unsupported. Select the output actually playing the audio.
+2. Keep the mic stopped. Start system audio, play/pause/resume and speak during the pause. Verify the level follows playback, not speech, and playback stays audible. Record permission prompts, sample rate, channels, frames and drops.
+3. Run both for 60 seconds. Alternate speech and playback, then overlap. Stop each separately and verify the other continues. Repeat start/stop three times. Note CPU, memory and drops if available.
+4. If possible, change the playback route, then disconnect the selected output with the mic active. Verify no automatic switch, check the mic stays active, refresh outputs and explicitly restart. Report unsupported or unavailable scenarios.
+5. Test denial and restoration under System Settings → Privacy & Security → Screen & System Audio Recording. Note error or silence, relaunch if requested, and retry. Quit with both sources active and confirm indicator release and normal playback.
+
 ## FC-010 — microphone capture
 
-**PASS — accepted by the maintainer on the tested Intel Mac.** The maintainer initially saw the previous “Local audio test” interface. After quitting and launching `./src-tauri/target/debug/fluent-copilot`, the current “Local audio capture” interface listed multiple inputs, showed microphone access allowed and reported signals on both sources. The reason the older interface was visible was not established. FC-011 has not started.
+**PASS — accepted by the maintainer on the tested Intel Mac.** The maintainer initially saw the previous “Local audio test” interface. After quitting and launching `./src-tauri/target/debug/fluent-copilot`, the “Local audio capture” interface listed multiple inputs, showed microphone access allowed and reported signals on both sources. The reason the older interface was visible was not established.
 
 | Source | Format | Frames observed | Queue drops at observation |
 |---|---|---:|---:|

@@ -5,6 +5,6 @@
   <key>NSMicrophoneUsageDescription</key>
   <string>Capture the selected microphone while you practice speaking. No audio is saved or sent.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Measure audio from all apps on the default output during your local test. No audio is saved or sent.</string>
+  <string>Capture audio from all apps playing on the output you select. No audio is saved or sent.</string>
 </dict>
 </plist>

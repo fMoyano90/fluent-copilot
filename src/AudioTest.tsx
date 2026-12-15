@@ -2,56 +2,85 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   audioStatus,
-  type Inputs,
   type Meter,
   microphoneInputs,
   permissions,
   phases,
   type Source,
   setCapture,
+  systemOutputs,
 } from "./audio";
 import "./audio.css";
 
 const sources = [
-  { id: "mic", name: "Microphone", detail: "" },
-  {
-    id: "system",
-    name: "System audio",
-    detail: "All apps on default output · System audio access",
-  },
+  { id: "mic", name: "Microphone", kind: "input" },
+  { id: "system", name: "System audio", kind: "output" },
 ] as const;
+
+async function listDevices(source: Source) {
+  if (source === "system") {
+    const devices = await systemOutputs();
+    return {
+      devices,
+      initial: devices.find((d) => d.is_default)?.id,
+      allowed: true,
+      hint: "Captures all apps playing on this output. macOS may ask for system audio access when you start.",
+    };
+  }
+  const { devices, permission } = await microphoneInputs();
+  return {
+    devices: devices.map((d) => ({ ...d, is_default: false, unavailable: null })),
+    initial: devices[0]?.id,
+    allowed: permission === "authorized" || permission === "undetermined",
+    hint: permissions[permission],
+  };
+}
+
+function useDevices(source: Source, meter?: Meter) {
+  const [list, setList] = useState<Awaited<ReturnType<typeof listDevices>> | null>();
+  const [selection, setSelection] = useState("");
+  const request = useRef(0);
+  const phase = meter?.phase;
+  const active = !!phase && phase !== "idle" && phase !== "failed";
+  const selected = (active && (meter?.input ?? meter?.output)) || selection;
+  const device = list?.devices.find((d) => d.id === selected);
+  const refresh = useCallback(async () => {
+    const current = ++request.current;
+    try {
+      const next = await listDevices(source);
+      if (current !== request.current) return;
+      setList(next);
+      setSelection((previous) => previous || next.initial || "");
+    } catch {
+      if (current === request.current) setList(null);
+    }
+  }, [source]);
+  useEffect(() => {
+    if (!phase || phase === "starting" || phase === "stopping") return;
+    refresh();
+    return () => {
+      request.current++;
+    };
+  }, [refresh, phase]);
+  return {
+    list,
+    selected,
+    device,
+    active,
+    refresh,
+    setSelection,
+    canStart: device?.unavailable === null && list?.allowed,
+  };
+}
 
 export function AudioTest() {
   const [meters, setMeters] = useState<[Meter, Meter]>();
   const [unavailable, setUnavailable] = useState(false);
   const [pending, setPending] = useState<Source>();
-  const [inputs, setInputs] = useState<Inputs | null>();
-  const [selection, setSelection] = useState("");
-  const request = useRef(0);
-  const micPhase = meters?.[0].phase;
-  const micActive = !!micPhase && micPhase !== "idle" && micPhase !== "failed";
-  const input = (micActive && meters?.[0].input) || selection;
-  const connected = inputs?.devices.some((device) => device.id === input);
-  const canStart =
-    connected && (inputs?.permission === "authorized" || inputs?.permission === "undetermined");
-  const refreshInputs = useCallback(async () => {
-    const current = ++request.current;
-    try {
-      const next = await microphoneInputs();
-      if (current !== request.current) return;
-      setInputs(next);
-      setSelection((previous) => previous || next.devices[0]?.id || "");
-    } catch {
-      if (current === request.current) setInputs(null);
-    }
-  }, []);
-  useEffect(() => {
-    if (!micPhase || micPhase === "starting" || micPhase === "stopping") return;
-    refreshInputs();
-    return () => {
-      request.current++;
-    };
-  }, [refreshInputs, micPhase]);
+  const devices = {
+    mic: useDevices("mic", meters?.[0]),
+    system: useDevices("system", meters?.[1]),
+  };
   const [pinned, setPinned] = useState(false);
   const [pinError, setPinError] = useState(false);
   const shouldPoll =
@@ -84,7 +113,7 @@ export function AudioTest() {
   async function change(source: Source, active: boolean) {
     setPending(source);
     try {
-      await setCapture(source, active, input);
+      await setCapture(source, active, devices[source].selected);
       setMeters(await audioStatus());
       setUnavailable(false);
     } catch {
@@ -113,66 +142,66 @@ export function AudioTest() {
           Audio controls unavailable. Capture may still be active. Quit with Command-Q.
         </p>
       )}
-      {sources.map(({ id, name, detail }, index) => {
+      {sources.map(({ id, name, kind }, index) => {
         const m = meters?.[index];
-        const active = !!m && m.phase !== "idle" && m.phase !== "failed";
+        const { list, selected, device, active, refresh, setSelection, canStart } = devices[id];
         const percent = unavailable ? 0 : Math.round((m?.peak ?? 0) * 1000) / 10;
         return (
           <fieldset key={id}>
             <legend>{name}</legend>
-            {id === "mic" ? (
-              <>
-                <label htmlFor="microphone">Input device </label>
-                <select
-                  id="microphone"
-                  disabled={active || !!pending || !inputs?.devices.length}
-                  value={input}
-                  onChange={(event) => setSelection(event.target.value)}
-                >
-                  {!connected && (
-                    <option value={input} disabled>
-                      {inputs === undefined
-                        ? "Checking devices…"
-                        : input
-                          ? "Selected device unavailable"
-                          : "No input available"}
-                    </option>
-                  )}
-                  {inputs?.devices.map((device) => (
-                    <option key={device.id} value={device.id}>
-                      {device.name}
-                    </option>
-                  ))}
-                </select>
-                <button type="button" disabled={active || !!pending} onClick={refreshInputs}>
-                  Refresh inputs
-                </button>
-                <p role="status">
-                  {inputs
-                    ? permissions[inputs.permission]
-                    : inputs === null
-                      ? "Could not check inputs. Refresh to retry."
-                      : "Checking access…"}
-                </p>
-              </>
-            ) : (
-              <div>{detail} · Experimental</div>
-            )}
+            <label htmlFor={id}>{id === "mic" ? "Input" : "Output"} device </label>
+            <select
+              id={id}
+              disabled={active || !!pending || !list?.devices.length}
+              value={selected}
+              onChange={(event) => setSelection(event.target.value)}
+            >
+              {!device && (
+                <option value={selected} disabled>
+                  {list === undefined
+                    ? "Checking devices…"
+                    : selected
+                      ? "Selected device unavailable"
+                      : list?.devices.length
+                        ? `Choose an ${kind}`
+                        : `No ${kind} available`}
+                </option>
+              )}
+              {list?.devices.map((d) => (
+                <option key={d.id} value={d.id} disabled={d.unavailable !== null}>
+                  {d.name}
+                  {d.is_default && !active ? " (default)" : ""}
+                  {d.unavailable ? " — unsupported" : ""}
+                </option>
+              ))}
+            </select>
+            <button type="button" disabled={active || !!pending} onClick={refresh}>
+              Refresh {kind}s
+            </button>
+            <p role="status">
+              {list
+                ? (device?.unavailable ?? list.hint)
+                : list === null
+                  ? `Could not check ${kind}s. Refresh to retry.`
+                  : "Checking devices…"}
+            </p>
             <p role="status">
               {unavailable ? "Status unknown" : m ? phases[m.phase] : "Checking…"} {m?.error}
               {!unavailable &&
                 m?.phase === "running" &&
                 (m.signal_seen
-                  ? " · Signal observed"
+                  ? m.peak > 0
+                    ? " · Signal observed"
+                    : " · Signal observed earlier"
                   : id === "mic"
                     ? " · Waiting for sound"
-                    : " · No signal yet. Permission unconfirmed.")}
+                    : " · No signal yet. Check playback and Screen & System Audio Recording access.")}
             </p>
             <button
               type="button"
               disabled={
                 !!pending ||
-                (!active && (unavailable || !m || (id === "mic" && !canStart))) ||
+                (!active && (unavailable || !m || !canStart)) ||
                 m?.phase === "stopping"
               }
               onClick={() => change(id, !active)}

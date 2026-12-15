@@ -1,16 +1,27 @@
 pub mod microphone;
+pub mod system;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
 use std::{
+    hash::{BuildHasher, RandomState},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+// Keep CoreAudio UIDs (which may include serial numbers) out of IPC.
+fn device_key(id: &cpal::DeviceId) -> String {
+    static HASHER: OnceLock<RandomState> = OnceLock::new();
+    format!(
+        "{:016x}",
+        HASHER.get_or_init(RandomState::new).hash_one(id.id())
+    )
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +46,7 @@ enum Phase {
 pub struct Meter {
     phase: Phase,
     input: Option<String>,
+    output: Option<String>,
     rate: u32,
     channels: u16,
     peak: f32,
@@ -106,14 +118,18 @@ impl Slot {
 
     fn start(
         &mut self,
-        input: Option<String>,
+        source: Source,
+        selected: &str,
         run: impl FnOnce(&Mutex<Meter>) -> Result<(), &'static str> + Send + 'static,
     ) -> Result<(), &'static str> {
         let mut status = self.meter.lock().map_err(|_| "Meter unavailable")?;
         if !status.start() {
             return Err("Capture is already active or stopping.");
         }
-        status.input = input;
+        match source {
+            Source::Mic => status.input = Some(selected.into()),
+            Source::System => status.output = Some(selected.into()),
+        }
         let meter = Arc::clone(&self.meter);
         let worker = thread::Builder::new().spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&meter)))
@@ -140,6 +156,21 @@ struct Sessions {
 #[derive(Default)]
 pub struct Capture(Mutex<Sessions>);
 
+fn selection<'a>(
+    source: Source,
+    input: Option<&'a str>,
+    output: Option<&'a str>,
+) -> Result<&'a str, &'static str> {
+    match (source, input, output) {
+        (Source::Mic, Some(id), None) | (Source::System, None, Some(id))
+            if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Ok(id)
+        }
+        _ => Err("Select a valid device for this source."),
+    }
+}
+
 impl Capture {
     pub fn shutdown(&self) {
         let mut sessions = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,6 +192,7 @@ pub fn set_capture(
     source: Source,
     active: bool,
     input: Option<String>,
+    output: Option<String>,
 ) -> Result<(), &'static str> {
     let mut sessions = state.0.lock().map_err(|_| "Controls unavailable")?;
     if sessions.closing {
@@ -171,14 +203,9 @@ pub fn set_capture(
         slot.stop();
         return Ok(());
     }
-    match (source, input.as_deref()) {
-        (Source::Mic, Some(id)) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {}
-        (Source::System, None) => {}
-        _ => return Err("Invalid capture input."),
-    }
-    slot.start(input.clone(), move |meter| {
-        measure(source, input.as_deref(), meter)
-    })
+    let selected = selection(source, input.as_deref(), output.as_deref())?;
+    let key = selected.to_owned();
+    slot.start(source, selected, move |meter| measure(source, &key, meter))
 }
 
 #[tauri::command]
@@ -234,23 +261,19 @@ fn stalled(
     Ok(gap >= Duration::from_secs(2))
 }
 
-fn measure(source: Source, input: Option<&str>, meter: &Mutex<Meter>) -> Result<(), &'static str> {
+fn measure(source: Source, selected: &str, meter: &Mutex<Meter>) -> Result<(), &'static str> {
     if meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping {
         return Ok(());
     }
     let host = cpal::default_host();
     let device = match source {
         Source::Mic => {
-            let Some(device) =
-                microphone::open(&host, input.ok_or("Choose a microphone.")?, meter)?
-            else {
+            let Some(device) = microphone::open(&host, selected, meter)? else {
                 return Ok(());
             };
             device
         }
-        Source::System => host
-            .default_output_device()
-            .ok_or("No default output available.")?,
+        Source::System => system::open(&host, selected)?,
     };
     // CPAL only selects its CoreAudio process tap on output-only devices.
     let has_input = device
@@ -261,10 +284,10 @@ fn measure(source: Source, input: Option<&str>, meter: &Mutex<Meter>) -> Result<
     let config = match source {
         Source::Mic if has_input => device.default_input_config(),
         Source::Mic => return Err("Selected microphone has no input."),
-        Source::System if has_input => {
-            return Err("Choose an output-only device. Duplex devices may route the microphone.");
+        Source::System => {
+            system::require_output_only(has_input)?;
+            device.default_output_config()
         }
-        Source::System => device.default_output_config(),
     }
     .map_err(device_error)?;
     let rate = config.sample_rate();
@@ -278,6 +301,10 @@ fn measure(source: Source, input: Option<&str>, meter: &Mutex<Meter>) -> Result<
     let overflow = Arc::clone(&drops);
     let failed = Arc::new(AtomicU8::new(0));
     let fault = Arc::clone(&failed);
+    let stream_error = |error| match source {
+        Source::Mic => device_error(error),
+        Source::System => system::stream_error(error),
+    };
     let stream = device
         .build_input_stream(
             config.into(),
@@ -294,17 +321,20 @@ fn measure(source: Source, input: Option<&str>, meter: &Mutex<Meter>) -> Result<
             },
             Some(Duration::from_secs(2)),
         )
-        .map_err(device_error)?;
+        .map_err(stream_error)?;
     if meter.lock().map_err(|_| "Meter unavailable")?.phase == Phase::Stopping {
         return Ok(());
     }
-    stream.play().map_err(device_error)?;
+    stream.play().map_err(stream_error)?;
     let mut last_data = Instant::now();
     let mut last_access_check = last_data;
     loop {
         thread::park_timeout(Duration::from_millis(100));
-        if matches!(source, Source::Mic) && last_access_check.elapsed() >= Duration::from_secs(1) {
-            microphone::verify_access()?;
+        if last_access_check.elapsed() >= Duration::from_secs(1) {
+            match source {
+                Source::Mic => microphone::verify_access()?,
+                Source::System => system::verify_route(&device, selected, rate, channels)?,
+            }
             last_access_check = Instant::now();
         }
         let count = rx.slots();
@@ -327,6 +357,7 @@ fn measure(source: Source, input: Option<&str>, meter: &Mutex<Meter>) -> Result<
                     "Device disconnected or changed. Check the device and restart capture.",
                 );
             }
+            2 if matches!(source, Source::System) => return Err(system::DENIED),
             2 => return Err("Access revoked. Check Privacy & Security and restart capture."),
             _ => return Err("Stream interrupted. Check permissions and reconnect the device."),
         }
@@ -341,6 +372,48 @@ fn measure(source: Source, input: Option<&str>, meter: &Mutex<Meter>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_start_requires_exactly_one_output_and_no_microphone() {
+        let key = Some("0123456789abcdef");
+        assert_eq!(selection(Source::System, None, key), Ok("0123456789abcdef"));
+        assert!(selection(Source::System, None, None).is_err());
+        assert!(selection(Source::System, key, None).is_err());
+        assert!(selection(Source::System, key, key).is_err());
+        assert!(selection(Source::System, None, Some("default")).is_err());
+        assert!(selection(Source::Mic, None, key).is_err());
+    }
+
+    #[test]
+    fn output_failure_and_restart_leave_microphone_running() {
+        let mut mic = Slot::default();
+        let mut system = Slot::default();
+        let (ready, signal) = std::sync::mpsc::sync_channel(1);
+        mic.start(Source::Mic, "mic", move |meter| {
+            meter.lock().unwrap().observe(0.4, false);
+            ready.send(()).unwrap();
+            while meter.lock().unwrap().phase != Phase::Stopping {
+                thread::park_timeout(Duration::from_millis(100));
+            }
+            Ok(())
+        })
+        .unwrap();
+        signal.recv_timeout(Duration::from_secs(2)).unwrap();
+        system
+            .start(Source::System, "one", |_| Err(system::DENIED))
+            .unwrap();
+        system.worker.take().unwrap().join().unwrap();
+        assert_eq!(system.meter.lock().unwrap().phase, Phase::Failed);
+        system.start(Source::System, "two", |_| Ok(())).unwrap();
+        system.worker.take().unwrap().join().unwrap();
+        let output = system.meter.lock().unwrap();
+        assert_eq!(output.output.as_deref(), Some("two"));
+        assert!(output.input.is_none() && output.error.is_none());
+        assert_eq!(mic.meter.lock().unwrap().phase, Phase::Running);
+        mic.stop();
+        mic.worker.take().unwrap().join().unwrap();
+        assert_eq!(mic.meter.lock().unwrap().phase, Phase::Idle);
+    }
 
     #[test]
     fn silent_pcm_resets_the_microphone_timeout_but_missing_frames_do_not() {
@@ -366,9 +439,9 @@ mod tests {
         let (ready, signals) = std::sync::mpsc::sync_channel(2);
         {
             let mut sessions = capture.0.lock().unwrap();
-            for slot in &mut sessions.slots {
+            for (slot, source) in sessions.slots.iter_mut().zip([Source::Mic, Source::System]) {
                 let ready = ready.clone();
-                slot.start(None, move |meter| {
+                slot.start(source, "test", move |meter| {
                     meter.lock().unwrap().observe(0.25, false);
                     ready.send(()).unwrap();
                     thread::park_timeout(Duration::from_secs(2));
@@ -378,7 +451,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-                assert!(slot.start(None, |_| Ok(())).is_err());
+                assert!(slot.start(source, "test", |_| Ok(())).is_err());
             }
         }
         for _ in 0..2 {

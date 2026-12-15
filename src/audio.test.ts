@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
-import { audioStatus, microphoneInputs, setCapture } from "./audio";
+import { audioStatus, microphoneInputs, setCapture, systemOutputs } from "./audio";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const meter = {
   input: null,
+  output: null,
   phase: "running",
   rate: 48000,
   channels: 2,
@@ -15,6 +16,29 @@ const meter = {
   dropped: 0,
   error: null,
 };
+
+test("system capture explicitly targets an output and can stop after unplugging", async () => {
+  const output = "abcdef0123456789";
+  expect(() => setCapture("system", true)).toThrow("Select an output");
+  await setCapture("system", true, output);
+  expect(invoke).toHaveBeenLastCalledWith("set_capture", {
+    source: "system",
+    active: true,
+    output,
+  });
+  await setCapture("system", false);
+  expect(invoke).toHaveBeenLastCalledWith("set_capture", { source: "system", active: false });
+  vi.mocked(invoke).mockResolvedValueOnce([meter, { ...meter, input: output }]);
+  await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+});
+
+test("keeps unsupported outputs visible and rejects missing eligibility", async () => {
+  const device = { id: "1234567890abcdef", name: "Headset", is_default: true };
+  const unsupported = [{ ...device, unavailable: "Duplex" }];
+  vi.mocked(invoke).mockResolvedValueOnce(unsupported).mockResolvedValueOnce([device]);
+  expect(await systemOutputs()).toEqual(unsupported);
+  await expect(systemOutputs()).rejects.toThrow("Invalid system output list");
+});
 
 test("mic start requires the selected input, while stop does not", async () => {
   const id = "0123456789abcdef";

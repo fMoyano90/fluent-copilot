@@ -23,6 +23,7 @@ fn main() -> tauri::Result<()> {
         .invoke_handler(tauri::generate_handler![
             app_version,
             audio::microphone::microphone_inputs,
+            audio::system::system_outputs,
             audio::set_capture,
             audio::audio_status
         ])
