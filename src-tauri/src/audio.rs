@@ -9,10 +9,10 @@ use crate::translation::{TranslationPhase, TranslationSession, TranslationState}
 use cpal::traits::{DeviceTrait, StreamTrait};
 use rtrb::{Producer, RingBuffer};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
-    hash::{BuildHasher, RandomState},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
     },
     thread::{self, JoinHandle},
@@ -21,11 +21,13 @@ use std::{
 
 // Keep CoreAudio UIDs (which may include serial numbers) out of IPC.
 fn device_key(id: &cpal::DeviceId) -> String {
-    static HASHER: OnceLock<RandomState> = OnceLock::new();
-    format!(
-        "{:016x}",
-        HASHER.get_or_init(RandomState::new).hash_one(id.id())
-    )
+    let digest = Sha256::new()
+        .chain_update(b"fluent-copilot:device:")
+        .chain_update(id.id().as_bytes())
+        .finalize();
+    let mut key = [0; 8];
+    key.copy_from_slice(&digest[..8]);
+    format!("{:016x}", u64::from_be_bytes(key))
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -316,9 +318,16 @@ struct Sessions {
 const START_PENDING: &str = "Capture start is already in progress.";
 const JOIN_FAILED: &str = "Could not wait for the previous capture worker.";
 
-fn validate_opt_ins(transcribe: bool, translate: bool) -> Result<(), &'static str> {
-    if translate && !transcribe {
+fn validate_opt_ins(
+    source: Source,
+    transcribe: bool,
+    translate: TranslationChoice,
+) -> Result<(), &'static str> {
+    if translate.enabled() && !transcribe {
         return Err("Translation requires transcription for this source.");
+    }
+    if matches!((source, translate), (Source::Mic, TranslationChoice::Live)) {
+        return Err("Live translation requires system audio.");
     }
     Ok(())
 }
@@ -550,7 +559,7 @@ pub async fn set_capture(
         None => (false, Language::En),
     };
     let translate = translate.unwrap_or(TranslationChoice::Finals(false));
-    validate_opt_ins(transcribe, translate.enabled())?;
+    validate_opt_ins(source, transcribe, translate)?;
     let selected = selection(source, input.as_deref(), output.as_deref())?.to_owned();
     let token = state.reserve_start(source)?;
     let mut key = if transcribe {
@@ -848,6 +857,7 @@ fn measure(
     let mut last_notification = started;
     let mut last_data = started;
     let mut last_access_check = last_data;
+    let mut conversation = 0;
     loop {
         thread::park_timeout(Duration::from_millis(if transcribe { 20 } else { 100 }));
         if cancel.is_cancelled() {
@@ -861,12 +871,22 @@ fn measure(
             last_access_check = Instant::now();
         }
         let mut processing = Ok(());
+        let next = transcription
+            .as_ref()
+            .map_or(0, TranscriptionSession::conversation);
+        // The ring buffer and echo lookahead can straddle a clear. Discard that batch only.
+        let clearing = next != conversation;
+        if clearing && let Some(filter) = &mut echo {
+            filter.clear_pending();
+        }
+        conversation = next;
         let (count, level) = drain_with(&mut rx, |samples| {
-            if !samples.is_empty()
+            if !clearing
+                && !samples.is_empty()
                 && let (Some(session), Some(filter)) = (&transcription, &mut echo)
             {
                 match filter.process(samples, width) {
-                    Ok((pcm, channels)) => session.push_samples(pcm, channels),
+                    Ok((pcm, channels)) => session.push_samples(pcm, channels, conversation),
                     Err(error) => processing = Err(error),
                 }
             }
@@ -1401,6 +1421,12 @@ mod tests {
     }
 
     #[test]
+    fn saved_device_key_is_stable_across_processes() {
+        let id = cpal::DeviceId::new(cpal::HostId::CoreAudio, "synthetic-output");
+        assert_eq!(device_key(&id), "139e917ca36e0626");
+    }
+
+    #[test]
     fn partial_translation_requires_explicit_live_choice() {
         let parse = serde_json::from_str::<TranslationChoice>;
         assert!(matches!(parse("true"), Ok(TranslationChoice::Finals(true))));
@@ -1410,14 +1436,20 @@ mod tests {
         ));
         assert!(matches!(parse(r#""live""#), Ok(TranslationChoice::Live)));
         assert!(parse(r#""other""#).is_err());
+        assert!(validate_opt_ins(Source::Mic, true, TranslationChoice::Live).is_err());
+        assert!(validate_opt_ins(Source::System, true, TranslationChoice::Live).is_ok());
+        assert!(validate_opt_ins(Source::System, false, TranslationChoice::Live).is_err());
     }
 
     #[test]
     fn translation_requires_transcription_and_stops_with_the_source() {
-        assert!(validate_opt_ins(false, true).is_err());
-        assert!(validate_opt_ins(false, false).is_ok());
-        assert!(validate_opt_ins(true, false).is_ok());
-        assert!(validate_opt_ins(true, true).is_ok());
+        let validate = |stt, translate| {
+            validate_opt_ins(Source::Mic, stt, TranslationChoice::Finals(translate))
+        };
+        assert!(validate(false, true).is_err());
+        assert!(validate(false, false).is_ok());
+        assert!(validate(true, false).is_ok());
+        assert!(validate(true, true).is_ok());
         let mut slot = Slot::default();
         let notifier = Notifier::default();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);

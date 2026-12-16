@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  Info,
   Layers,
   MessageSquareText,
   ArrowUp,
@@ -12,13 +13,13 @@ import {
   Send,
   Sparkles,
   Square,
-  Trash2,
   Volume2,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type AssistanceAction,
   type AssistanceResult,
+  actionUsesField,
   assistanceDisclosure,
   cancelAssistance,
   contextFromSegments,
@@ -28,7 +29,8 @@ import {
 } from "./assistance";
 import { isRemoteTranscription } from "./audio";
 import { conversation, type Line, target } from "./session";
-import { CaptureIndicators, SessionControls, type SessionProps } from "./SessionControls";
+import { SessionControls, type SessionProps } from "./SessionControls";
+import { useSpeech } from "./useSpeech";
 
 const clock = new Intl.DateTimeFormat("es-CL", {
   hour: "2-digit",
@@ -36,67 +38,72 @@ const clock = new Intl.DateTimeFormat("es-CL", {
   second: "2-digit",
 });
 
-function Reply({ result }: { result: AssistanceResult }) {
-  const [message, notify] = useState("");
-  const [playing, play] = useState(false);
-  useEffect(() => () => window.speechSynthesis?.cancel(), []);
-  function listen() {
-    const synth = window.speechSynthesis;
-    if (playing) {
-      synth.cancel();
-      play(false);
-      return;
+function AssistanceInfo() {
+  const [open, setOpen] = useState<"preview" | "pinned">();
+  useEffect(() => {
+    if (!open) return;
+    function dismiss(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(undefined);
     }
-    const voice = synth?.getVoices().find((v) => v.localService && /^en[-_]/i.test(v.lang));
-    if (!voice) {
-      notify("No hay una voz inglesa local disponible en macOS.");
-      return;
-    }
-    const speech = new SpeechSynthesisUtterance(result.english);
-    speech.voice = voice;
-    speech.lang = voice.lang;
-    speech.onend = () => play(false);
-    speech.onerror = ({ error }) => {
-      play(false);
-      if (error === "canceled" || error === "interrupted") return;
-      notify("Se interrumpió la reproducción.");
-    };
-    notify("");
-    play(true);
-    synth.speak(speech);
-  }
+    document.addEventListener("keydown", dismiss);
+    return () => document.removeEventListener("keydown", dismiss);
+  }, [open]);
+  return (
+    <button
+      className="assistance-info"
+      type="button"
+      aria-label="Qué se envía a OpenAI"
+      aria-describedby="assistance-disclosure"
+      aria-expanded={!!open}
+      onMouseEnter={() => setOpen((state) => state ?? "preview")}
+      onMouseLeave={() => setOpen((state) => (state === "preview" ? undefined : state))}
+      onFocus={(event) => {
+        if (event.currentTarget.matches(":focus-visible")) setOpen("preview");
+      }}
+      onBlur={() => setOpen(undefined)}
+      onClick={(event) => {
+        event.currentTarget.focus();
+        setOpen(open === "pinned" ? undefined : "pinned");
+      }}
+    >
+      <Info />
+      <span id="assistance-disclosure" role="tooltip" hidden={!open}>
+        {assistanceDisclosure}
+      </span>
+    </button>
+  );
+}
+
+function ReplyActions({ result }: { result: AssistanceResult }) {
+  const { message, notify, playing, listen } = useSpeech(result.english);
   return (
     <>
-      <p className="speech" lang="en">
-        {result.english}
-      </p>
-      {result.kind === "reply" && <p className="meaning">{result.spanish}</p>}
-      <div className="row actions">
-        <small role="status">{message}</small>
-        <button
-          type="button"
-          className="outline"
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(result.english);
-              notify("Copiado");
-            } catch {
-              notify("No se pudo copiar. Selecciona el texto y pulsa ⌘C.");
-            }
-          }}
-        >
-          <Copy /> Copiar
-        </button>
-        <button
-          type="button"
-          className="outline"
-          title="Escuchar en inglés con una voz local"
-          onClick={listen}
-        >
-          {playing ? <Square /> : <Volume2 />}
-          {playing ? "Detener" : "Escuchar"}
-        </button>
-      </div>
+      <button
+        type="button"
+        title="Copiar"
+        aria-label="Copiar"
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(result.english);
+            notify("Copiado");
+          } catch {
+            notify("No se pudo copiar. Selecciona el texto y pulsa ⌘C.");
+          }
+        }}
+      >
+        {message === "Copiado" ? <Check /> : <Copy />}
+      </button>
+      <button
+        type="button"
+        title={playing ? "Detener" : "Escuchar"}
+        aria-label={playing ? "Detener" : "Escuchar"}
+        onClick={listen}
+      >
+        {playing ? <Square /> : <Volume2 />}
+      </button>
+      <small className="reply-status" role="status">
+        {message}
+      </small>
     </>
   );
 }
@@ -137,18 +144,19 @@ function Conversation({ settings, ...props }: LiveProps) {
 
   function rememberPosition() {
     const pane = list.current;
-    if (!pane?.clientHeight) return;
+    if (!pane) return;
     if (pane.scrollTop <= 1) {
       anchor.current = null;
       setReading(false);
       return;
     }
+    setReading(true);
+    anchor.current = null;
     const edge = pane.getBoundingClientRect().top;
     for (let item = pane.firstElementChild; item; item = item.nextElementSibling) {
       const rect = item.getBoundingClientRect();
       if (rect.bottom > edge) {
         anchor.current = { item, top: rect.top - edge };
-        setReading(true);
         return;
       }
     }
@@ -188,6 +196,7 @@ function Conversation({ settings, ...props }: LiveProps) {
   const [manual, edit] = useState("");
   const context = contextFromSegments(manual, selected.map(corrected));
   const [idea, type] = useState("");
+  const [mode, setMode] = useState<"idea" | "draft">("idea");
   const [pending, wait] = useState<AssistanceAction>();
   const [result, show] = useState<AssistanceResult>();
   const [error, fail] = useState("");
@@ -213,8 +222,8 @@ function Conversation({ settings, ...props }: LiveProps) {
     wait(undefined);
     fail("");
   }
-  function invalidate(action: AssistanceAction) {
-    if (pending === action) cancel();
+  function invalidate(action: AssistanceResult["kind"]) {
+    if (pending && actionUsesField(pending, action === "reply" ? "context" : "idea")) cancel();
     if (result?.kind === action) show(undefined);
     fail("");
   }
@@ -435,7 +444,6 @@ function Conversation({ settings, ...props }: LiveProps) {
         </button>
       </dialog>
       <section className="session-feed" aria-label="Conversación">
-        <CaptureIndicators audio={audio} />
         {speech && isRemoteTranscription(speech) && (
           <section className="partial" aria-label="Borrador en vivo">
             <div className="draft-line">
@@ -466,7 +474,7 @@ function Conversation({ settings, ...props }: LiveProps) {
           )}
           <section className="history" aria-label="Historial de conversación">
             {reading && (
-              <button type="button" onClick={followLive}>
+              <button type="button" className="jump-live primary" onClick={followLive}>
                 <ArrowUp /> Volver a lo último
               </button>
             )}
@@ -486,13 +494,29 @@ function Conversation({ settings, ...props }: LiveProps) {
       </section>
       <aside id="suggestions" hidden={!suggestionsOpen} aria-label="Sugerencias">
         <section className="suggestion panel" ref={suggestions}>
-          <div className="row">
-            <Sparkles />
+          <div className="row reply-heading">
             <h2 className="grow">Respuesta sugerida</h2>
-            {prefs.openai && prefs.useProfile && <small>Perfil activo</small>}
+            {result && !settings && <ReplyActions result={result} />}
+            {prefs.openai && <AssistanceInfo />}
+          </div>
+          {prefs.openai && prefs.useProfile && <small>Perfil activo</small>}
+          {result && !settings && (
+            <>
+              <p className="speech" lang="en">
+                {result.english}
+              </p>
+              {result.kind === "reply" && <p className="meaning">{result.spanish}</p>}
+            </>
+          )}
+          {error && <p role="alert">{error}</p>}
+          <div className="counter row">
+            <label className="row grow" htmlFor="reply-context">
+              <Layers /> Contexto: {selected.length + Number(!!manual.trim())}
+            </label>
             <button
               type="button"
-              title="Limpiar contexto, idea y respuesta"
+              title="Borra el contexto, la idea y la respuesta. Conserva tu perfil y la conversación."
+              disabled={!context && !idea && !result && !pending && !error}
               onClick={() => {
                 cancel();
                 select([]);
@@ -501,14 +525,9 @@ function Conversation({ settings, ...props }: LiveProps) {
                 show(undefined);
               }}
             >
-              <Trash2 />
+              Limpiar contexto
             </button>
           </div>
-          {result && !settings && <Reply result={result} />}
-          {error && <p role="alert">{error}</p>}
-          <label className="counter row" htmlFor="reply-context">
-            <Layers /> Contexto: {selected.length + Number(!!manual.trim())}
-          </label>
           <textarea
             id="reply-context"
             rows={3}
@@ -537,37 +556,55 @@ function Conversation({ settings, ...props }: LiveProps) {
                 Sugerir respuesta
               </button>
             )}
-            <p>
-              {prefs.openai
-                ? assistanceDisclosure
-                : "Activa OpenAI en Configuración para recibir sugerencias."}
-            </p>
+            {!prefs.openai && <p>Activa OpenAI en Configuración para recibir sugerencias.</p>}
           </div>
         </section>
         <form
-          className="composer row"
+          className="composer"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!pending) void send("idea", idea);
+            if (!pending) void send(mode, idea);
           }}
         >
-          <input
-            aria-label="Idea en español"
-            placeholder="Tu idea en español…"
-            value={idea}
-            onChange={(event) => {
-              invalidate("idea");
-              type(event.currentTarget.value);
-            }}
-          />
-          <button
-            className="primary"
-            type="submit"
-            title="Traducir idea al inglés con OpenAI"
-            disabled={!!pending || !idea.trim() || !prefs.openai}
-          >
-            <Send />
-          </button>
+          <fieldset className="row" aria-label="Cómo expresar tu idea">
+            {(["idea", "draft"] as const).map((choice) => (
+              <button
+                key={choice}
+                type="button"
+                aria-pressed={mode === choice}
+                onClick={() => {
+                  if (choice === mode) return;
+                  invalidate("idea");
+                  setMode(choice);
+                }}
+              >
+                {choice === "idea" ? "Traducir" : "Redactar"}
+              </button>
+            ))}
+          </fieldset>
+          <div className="row">
+            <input
+              aria-label={mode === "idea" ? "Frase en español" : "Qué quieres comunicar"}
+              placeholder={
+                mode === "idea" ? "Escribe la frase en español…" : "Describe qué quieres decir…"
+              }
+              value={idea}
+              onChange={(event) => {
+                invalidate("idea");
+                type(event.currentTarget.value);
+              }}
+            />
+            <button
+              className="primary"
+              type="submit"
+              title={
+                mode === "idea" ? "Traducir al inglés con OpenAI" : "Redactar en inglés con OpenAI"
+              }
+              disabled={!!pending || !idea.trim() || !prefs.openai}
+            >
+              <Send />
+            </button>
+          </div>
         </form>
       </aside>
     </section>

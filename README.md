@@ -8,11 +8,19 @@ Fluent Copilot is an open-source desktop project for professionals who want to c
 
 Our goal is to help people express their own ideas in the moment and practice afterward, so they need less assistance over time.
 
-> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) on one Intel Mac. The prototype requires macOS 14.6+. Live English transcription via Deepgram, opt-in live Spanish translation via OpenAI, and macOS Keychain credential storage are implemented behind explicit opt-ins; they await remaining manual validation. Manual OpenAI response suggestions and Spanish-idea-to-English wording (FC-040 first MVP) are implemented behind explicit button clicks and await maintainer review and manual validation. Automatic suggestions and an installer are not available yet.
+> **Early development:** The maintainer [verified experimental audio capture](docs/STATUS.md#fc-poc-001) and a personal installation on one Intel Mac. The prototype requires macOS 14.6+. [MVP stabilization](docs/STATUS.md#mvp-stabilization) is in progress. Suggestions require a user action. There is no public installer.
 
 ## What works today
 
+**Device upgrade:** If a previously selected device is shown as unavailable after upgrading, reselect it once in **Configuración** and save. The app now remembers stable device identifiers and will not silently switch a missing selection to another device.
+
+**Listen locally:** Use **Configuración → Voz en inglés → Probar voz**. If needed, **Abrir voces de macOS** opens Accessibility settings, where you can download an English system voice. Retry after the download. When the WebView cannot find an English voice, the desktop app uses macOS `say` locally. Playback does not call OpenAI.
+
+**Express an idea:** In **Sugerencias**, choose **Traducir** to translate your Spanish phrase or **Redactar** to describe what you want to communicate. For example, “Quiero decirle que mañana no puedo trabajar” can become “I won't be able to work tomorrow.” Both send only your typed idea to OpenAI when submitted, without the profile or conversation.
+
 **Follow the conversation:** The newest turn stays highlighted above scrollable history. Adding a turn to context opens **Sugerencias** with the reply and idea input. In narrow windows, choose **Conversación** to return to the transcript.
+
+Audio levels and capture status appear in the navigation bar. **Limpiar contexto** in the suggestions panel clears the selected context, typed idea and response while keeping your profile and conversation.
 
 **Start fresh:** Choose **Nueva sesión → Limpiar y continuar** to discard history, drafts, bookmarks, speaker corrections, selected context, typed ideas and suggestions. Active devices, echo cancellation, Deepgram connections and translation stay on. Use **Detener** to stop audio. Preferences and the optional profile are preserved.
 

@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type AssistanceAction = "reply" | "idea";
+export type AssistanceAction = "reply" | "idea" | "draft";
 export type AssistanceField = "context" | "idea";
 
 export function actionUsesField(action: AssistanceAction, field: AssistanceField): boolean {
@@ -32,7 +32,7 @@ export const assistanceErrors = {
 } as const;
 
 export const assistanceDisclosure =
-  "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste. Al traducir solo se envía tu idea. Aplican cargos y condiciones de retención.";
+  "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
 
 const knownAssistanceErrors = new Set([
   "No se pudo leer profile.md. Revisa Mi perfil en Configuración.",

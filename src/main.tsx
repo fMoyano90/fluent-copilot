@@ -10,6 +10,7 @@ import {
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { LiveSession } from "./LiveSession";
+import { CaptureIndicators } from "./SessionControls";
 import { Settings } from "./Settings";
 import { names, type Preferences, preferenceKey, readPreferences, sources } from "./session";
 import { useAudio } from "./useAudio";
@@ -104,6 +105,7 @@ function App() {
           <Gear />
           Configuración
         </button>
+        <CaptureIndicators audio={audio} />
       </nav>
       <main className={settings ? undefined : "meeting"}>
         {(notice || audio.unavailable) && (
