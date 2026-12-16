@@ -543,3 +543,215 @@ test.each(["canceled", "interrupted", "network", "switch-view", "voice-unavailab
     );
   },
 );
+
+function typeInto(el: HTMLTextAreaElement | HTMLInputElement | null, value: string) {
+  if (!el) throw new Error("Missing text field");
+  const prototype =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value")?.set?.call(el, value);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function sessionField() {
+  return document.querySelector<HTMLTextAreaElement>("#session-context");
+}
+
+test("session context is a separate bounded field with an active indicator and its own clear", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  const session = sessionField();
+  if (!session) throw new Error("Missing session context");
+  expect(document.querySelector(".session-context-meta")?.textContent).toContain("0 / 2048");
+  expect(document.querySelector(".session-context-badge")).toBeNull();
+
+  await act(async () => typeInto(session, "Planning sprint"));
+  expect(document.querySelector(".session-context-meta")?.textContent).toContain("15 / 2048");
+  expect(document.querySelector(".session-context-badge")?.textContent).toBe("Activo");
+  expect(session.getAttribute("aria-invalid")).toBeNull();
+  expect(session.getAttribute("aria-describedby")).toBe("session-context-limit");
+
+  // Separate from the manual question: clearing the reply context keeps the session context.
+  const reply = document.querySelector<HTMLTextAreaElement>("#reply-context");
+  await act(async () => typeInto(reply, "Question"));
+  await click("Limpiar contexto");
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(sessionField()?.value).toBe("Planning sprint");
+
+  await click("Borrar contexto de sesión");
+  expect(sessionField()?.value).toBe("");
+  expect(document.querySelector(".session-context-badge")).toBeNull();
+});
+
+test("oversized session context shows the limit and blocks replies without truncating", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(sessionField(), "x".repeat(2049)));
+  expect(document.querySelector(".session-context-meta")?.textContent).toContain("2049 / 2048");
+  expect(document.querySelector(".session-context-badge.over")?.textContent).toContain(
+    "Supera los 2048 caracteres",
+  );
+  expect(
+    Array.from(document.querySelectorAll(".session-context-badge")).map((badge) => badge.textContent),
+  ).not.toContain("Activo");
+  expect(sessionField()?.getAttribute("aria-invalid")).toBe("true");
+  expect(sessionField()?.getAttribute("aria-describedby")).toContain("session-context-error");
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+  const suggest = Array.from(document.querySelectorAll("button")).find(
+    (button) => button.textContent?.trim() === "Sugerir respuesta",
+  );
+  expect((suggest as HTMLButtonElement)?.disabled).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith("request_assistance", expect.anything());
+});
+
+test("new session discards the session context", async () => {
+  vi.mocked(invoke).mockImplementation(async (name) =>
+    name === "reset_session" ? [{ ...idle, source: "mic" }, { ...idle, source: "system" }] : null,
+  );
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(sessionField(), "Goal"));
+  expect(sessionField()?.value).toBe("Goal");
+  await click("Nueva sesión");
+  await click("Limpiar y continuar");
+  expect(sessionField()?.value).toBe("");
+  expect(document.querySelector(".session-context-badge")).toBeNull();
+});
+
+test("session context rides with replies and is omitted from idea and draft", async () => {
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name !== "request_assistance") return null;
+    const action = (args as { action: string }).action;
+    return action === "reply"
+      ? { kind: "reply", english: "Answer", spanish: "Respuesta" }
+      : { kind: "idea", english: "Synthetic." };
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(sessionField(), "Goal"));
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+  await click("Sugerir respuesta");
+  const replyCall = vi
+    .mocked(invoke)
+    .mock.calls.find(
+      ([name, args]) =>
+        name === "request_assistance" && (args as { action: string }).action === "reply",
+    );
+  expect(replyCall?.[1]).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Question",
+    sessionContext: "Goal",
+  });
+
+  await act(async () => typeInto(document.querySelector(".composer input"), "Idea"));
+  const submit = document.querySelector<HTMLButtonElement>(".composer [type=submit]");
+  await act(async () => submit?.click());
+  const ideaCall = vi
+    .mocked(invoke)
+    .mock.calls.find(
+      ([name, args]) =>
+        name === "request_assistance" && (args as { action: string }).action === "idea",
+    );
+  expect(ideaCall?.[1]).toEqual({ requestId: expect.any(Number), action: "idea", text: "Idea" });
+
+  await click("Redactar");
+  await act(async () => typeInto(document.querySelector(".composer input"), "Draft me"));
+  await act(async () => submit?.click());
+  const draftCall = vi
+    .mocked(invoke)
+    .mock.calls.find(
+      ([name, args]) =>
+        name === "request_assistance" && (args as { action: string }).action === "draft",
+    );
+  expect(draftCall?.[1]).toEqual({
+    requestId: expect.any(Number),
+    action: "draft",
+    text: "Draft me",
+  });
+});
+
+test("adding an intervention sends the session context with the reply", async () => {
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name !== "request_assistance") return null;
+    const action = (args as { action: string }).action;
+    return action === "reply"
+      ? { kind: "reply", english: "Answer", spanish: "Respuesta" }
+      : { kind: "idea", english: "Synthetic." };
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(sessionField(), "Goal"));
+  await act(async () =>
+    emit([
+      idle,
+      {
+        ...idle,
+        transcription: {
+          ...idle.transcription,
+          finals: [{ id: 1, text: "Turn", start_ms: 0, duration_ms: 500, captured_at: 1000 }],
+        },
+      },
+    ]),
+  );
+  await act(async () =>
+    document.querySelector<HTMLButtonElement>(".current .context-action")?.click(),
+  );
+  expect(invoke).toHaveBeenCalledWith(
+    "request_assistance",
+    expect.objectContaining({ action: "reply", sessionContext: "Goal", text: "Turn" }),
+  );
+});
+
+test("overlong session context blocks add-turn replies but keeps the intervention removable", async () => {
+  vi.mocked(invoke).mockImplementation(async (name) =>
+    name === "request_assistance"
+      ? { kind: "reply", english: "Answer", spanish: "Respuesta" }
+      : null,
+  );
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(sessionField(), "x".repeat(2049)));
+  await act(async () =>
+    emit([
+      idle,
+      {
+        ...idle,
+        transcription: {
+          ...idle.transcription,
+          finals: [{ id: 1, text: "Turn", start_ms: 0, duration_ms: 500, captured_at: 1000 }],
+        },
+      },
+    ]),
+  );
+  const action = document.querySelector<HTMLButtonElement>(".current .context-action");
+  await act(async () => action?.click());
+  expect(action?.getAttribute("aria-pressed")).toBe("true");
+  expect(document.body.textContent).toContain(
+    "El contexto de sesión supera los 2048 caracteres",
+  );
+  expect(invoke).not.toHaveBeenCalledWith("request_assistance", expect.anything());
+  await act(async () => action?.click());
+  expect(action?.getAttribute("aria-pressed")).toBe("false");
+});
+
+test("editing session context cancels a pending reply and ignores its late result", async () => {
+  let finish!: (value: unknown) => void;
+  const late = new Promise<unknown>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name === "cancel_assistance") return null;
+    if (name !== "request_assistance") return null;
+    return (args as { action: string }).action === "reply"
+      ? late
+      : { kind: "idea", english: "Synthetic." };
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+  await click("Sugerir respuesta");
+  expect(invoke).toHaveBeenCalledWith(
+    "request_assistance",
+    expect.objectContaining({ action: "reply" }),
+  );
+  expect(document.body.textContent).toContain("Generando…");
+  await act(async () => typeInto(sessionField(), "Goal"));
+  expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+  await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+  expect(document.querySelector(".suggestion .speech")).toBeNull();
+});

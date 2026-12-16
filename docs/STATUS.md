@@ -269,6 +269,17 @@ These are synthetic inputs for manual exploration; no outputs, model behavior or
 | 9 | reply | "Reply to this message." | Insufficient context; briefly asks for or states missing context instead of inventing facts/credentials/agreements/capabilities; Spanish meaning faithful. |
 | 10 | reply | "Explain that the queue dropped frames during reconnect and that no audio was replayed." | Short pronounceable reply preserving queue/dropped frames/reconnect/no audio replay meaning without extra guarantees; Spanish meaning faithful; technical terms natural. |
 
+## FC-050 — session-specific context
+
+**Implemented on `feat/fc-050-session-context`; awaiting manual acceptance.** An optional, temporary, memory-only session context is added to Live Session: an editable note (meeting goal or background) bounded to 2,048 code points including spaces, validated consistently in Rust and TypeScript and reported rather than truncated. It is sent to OpenAI only with manual reply suggestions — including the reply triggered when a finalized turn is added to context — never with translation or idea/draft wording, and is kept separate from the opt-in profile and the 4,096-character question/turns. No transcript history is added automatically. **Limpiar contexto** preserves it; its own clear action or **Nueva sesión** discards it.
+
+- `src-tauri/src/assistance.rs` adds `MAX_SESSION_CONTEXT_CHARS` (2,048) and `validate_session_context` (blank omitted, over-limit rejected as `SessionContextTooLarge`, non-reply rejected as `SessionContextNotAllowed`), plus an optional `session_context` parameter on `request_assistance`. On a reply with profile or session context present, the request wraps the untrusted inputs as one JSON `input` with `conversation`, optional `profile` and optional `session_context`, and appends `REPLY_CONTEXT_GUIDANCE` so the session context is treated as temporary background only (not instructions, identity facts or the question).
+- `src/assistance.ts` adds `maxSessionContext = 2048` and `validateSessionContext`, and sends `sessionContext` only for the reply action (never idea/draft). `src/LiveSession.tsx` adds the **Contexto de sesión** textarea with a `N / 2048` code-point counter, an over-limit warning that disables **Sugerir respuesta**, and its own clear button. `src/session.test.tsx` and `src/assistance.test.ts` cover the 2,048 bound (Unicode code points including spaces), reply-only attachment, omission from idea/draft, **Limpiar contexto** preserving it, and **Nueva sesión** discarding it.
+
+### Checks
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed on the combined changes: 84 frontend and 117 Rust tests, lint, TypeScript/Vite, rustfmt, Clippy, Cargo check and native debug build. Tests used mocked IPC and synthetic provider inputs. Manual checks pending: sidebar readability, relevance of live replies with and without the note, and clearing across sessions. No GUI, live provider, Keychain or device checks were run.
+
 ## FC-020 — realtime engine and IPC
 
 **PASS — accepted by the maintainer after manual/adversarial checks; PR #1 is merged.** Native workers drain separate bounded PCM queues. The UI receives the latest typed meter events, tracks elapsed stream time and ignores older sessions and duplicate or late sequences. Intermediate readings may be skipped by design. PCM stays native.

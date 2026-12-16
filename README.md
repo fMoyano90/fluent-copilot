@@ -20,9 +20,9 @@ Our goal is to help people express their own ideas in the moment and practice af
 
 **Follow the conversation:** The newest turn stays highlighted above scrollable history. Adding a turn to context opens **Sugerencias** with the reply and idea input. In narrow windows, choose **Conversación** to return to the transcript.
 
-Audio levels and capture status appear in the navigation bar. **Limpiar contexto** in the suggestions panel clears the selected context, typed idea and response while keeping your profile and conversation.
+Audio levels and capture status appear in the navigation bar. **Limpiar contexto** in the suggestions panel clears the selected context, typed idea and response while keeping your profile, session context and conversation.
 
-**Start fresh:** Choose **Nueva sesión → Limpiar y continuar** to discard history, drafts, bookmarks, speaker corrections, selected context, typed ideas and suggestions. Active devices, echo cancellation, Deepgram connections and translation stay on. Use **Detener** to stop audio. Preferences and the optional profile are preserved.
+**Start fresh:** Choose **Nueva sesión → Limpiar y continuar** to discard history, drafts, bookmarks, speaker corrections, selected context, session context, typed ideas and suggestions. Active devices, echo cancellation, Deepgram connections and translation stay on. Use **Detener** to stop audio. Preferences and the optional profile are preserved.
 
 **Correct a voice:** Click a participant label and choose another number if Deepgram split one person across labels. This applies to that detected voice in the same connection, including future turns and selected context. Choose the original number to undo it. Corrections do not rewrite manually edited text or trigger a new request.
 
@@ -41,6 +41,8 @@ Only system audio shows a live draft. Both sources contribute finalized turns to
 **Translation:** Choose English → Spanish or Spanish → English before capture. With Deepgram transcription enabled, either source can opt into finals-only translation. Only system audio offers live OpenAI translation (partial and final text). Both modes use `https://api.openai.com/v1/responses` with `gpt-5.4-mini`, `store: false`, no audio, tools or history. Account terms, retention and charges apply. Live mode can cost more: overlapping partials may be sent during playback. Draft translations can change and never enter history as drafts. Final translations are matched by segment ID. The displayed latency measures time after finalization, not time from speech to first draft. No transcript or translation is saved. [Live translation design](docs/adr/0008-incremental-translation.md).
 
 **Assistance:** With OpenAI enabled, adding a finalized segment immediately sends the updated editable context to OpenAI for an English reply and Spanish meaning. Drafts are never added. You can also request a suggestion from typed context, submit a Spanish idea for English wording, cancel, clear, copy or listen locally. [Meeting overlay](docs/adr/0007-meeting-overlay.md).
+
+**Session context:** In **Sugerencias**, **Contexto de sesión** holds an optional, temporary note for the current session, such as the meeting goal or background. It is sent to OpenAI only with a manual reply suggestion — including the one triggered when you add a finalized turn — never with translation or idea/draft wording. It is capped at 2,048 code points (spaces count), reported rather than truncated, kept in memory only, and accompanies your typed context and, only if you opt in, your profile. **Limpiar contexto** leaves it intact; its own clear action or **Nueva sesión** discards it.
 
 **Optional profile:** In **Configuración → Mi perfil**, adapt the CV template or paste your own Markdown (UTF-8, up to 8,192 characters). Saving creates `~/Library/Application Support/local.fluentcopilot.desktop/profile.md` as plain text. You can also edit it externally. When profile use is enabled, each reply suggestion sends the current file contents to OpenAI alongside the selected context. Translation and idea wording never use it. Use for practice or permitted conversations.
 

@@ -12,11 +12,13 @@ import {
   createAssistanceTracker,
   finishAssistanceRequest,
   generateRequestId,
+  maxSessionContext,
   parseAssistanceIdea,
   parseAssistanceReply,
   requestAssistance,
   type RequestIdEntropy,
   validateAssistanceInput,
+  validateSessionContext,
 } from "./assistance";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -479,4 +481,83 @@ test("a newer request supersedes an older one and stale completion is rejected",
   expect(assistanceRequestIsCurrent(staleTracker, oldToken.generation)).toBe(false);
   expect(finishAssistanceRequest(staleTracker, oldToken.generation)).toBe(false);
   expect(finishAssistanceRequest(staleTracker, newToken.generation)).toBe(true);
+});
+
+test("session context is bounded to 2048 raw Unicode code points including spaces", () => {
+  expect(maxSessionContext).toBe(2048);
+  expect(validateSessionContext("x".repeat(2048))).toBeUndefined();
+  expect(validateSessionContext("x".repeat(2049))).toContain("under 2048 characters");
+  expect(validateSessionContext("😀".repeat(2048))).toBeUndefined();
+  expect(validateSessionContext("😀".repeat(2049))).toContain("under 2048 characters");
+  expect(validateSessionContext(` ${"x".repeat(2046)} `)).toBeUndefined();
+  expect(validateSessionContext(` ${"x".repeat(2047)} `)).toContain("under 2048 characters");
+});
+
+test("session context rides only with nonblank reply requests and is validated before any id", async () => {
+  vi.mocked(invoke).mockReset();
+  const tracker = createAssistanceTracker();
+
+  vi.mocked(invoke).mockResolvedValueOnce({
+    kind: "reply",
+    english: "Synthetic.",
+    spanish: "Sintético.",
+  });
+  await requestAssistance(
+    tracker,
+    "reply",
+    "Question",
+    controlledEntropy([7001]),
+    false,
+    "  Sprint planning goal  ",
+  );
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: 7001,
+    action: "reply",
+    text: "Question",
+    sessionContext: "  Sprint planning goal  ",
+  });
+
+  vi.mocked(invoke).mockResolvedValueOnce({
+    kind: "reply",
+    english: "Synthetic.",
+    spanish: "Sintético.",
+  });
+  await requestAssistance(
+    tracker,
+    "reply",
+    "Question",
+    controlledEntropy([7002]),
+    true,
+    "   ",
+  );
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: 7002,
+    action: "reply",
+    text: "Question",
+    includeProfile: true,
+  });
+
+  vi.mocked(invoke).mockResolvedValueOnce({ kind: "idea", english: "Synthetic." });
+  await requestAssistance(tracker, "idea", "Idea", controlledEntropy([7003]), true, "Goal");
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: 7003,
+    action: "idea",
+    text: "Idea",
+  });
+  expect(invoke).toHaveBeenCalledTimes(3);
+
+  const oversized = await requestAssistance(
+    tracker,
+    "reply",
+    "Question",
+    controlledEntropy([7004]),
+    false,
+    "x".repeat(2049),
+  );
+  expect(oversized).toEqual({
+    current: true,
+    error: "Keep the session context under 2048 characters.",
+  });
+  expect(invoke).toHaveBeenCalledTimes(3);
+  expect(tracker.active).toBeNull();
 });

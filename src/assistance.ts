@@ -22,6 +22,8 @@ export type AssistanceResult = AssistanceReply | AssistanceIdea;
 
 export const maxAssistanceInput = 4096;
 export const maxAssistanceOutput = 4096;
+// Session context is a separate, temporary, memory-only budget for reply requests.
+export const maxSessionContext = 2048;
 
 export const assistanceErrors = {
   invalidInput: "The assistance request text is empty or too long.",
@@ -32,7 +34,7 @@ export const assistanceErrors = {
 } as const;
 
 export const assistanceDisclosure =
-  "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
+  "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste y el contexto de sesión si lo escribiste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
 
 const knownAssistanceErrors = new Set([
   "No se pudo leer profile.md. Revisa Mi perfil en Configuración.",
@@ -72,6 +74,13 @@ export function validateAssistanceInput(
   }
   if ([...text].length > maxAssistanceInput) {
     return `Keep the ${action === "reply" ? "context or question" : "Spanish idea"} under ${maxAssistanceInput} characters.`;
+  }
+  return undefined;
+}
+
+export function validateSessionContext(text: string): string | undefined {
+  if ([...text].length > maxSessionContext) {
+    return `Keep the session context under ${maxSessionContext} characters.`;
   }
   return undefined;
 }
@@ -216,9 +225,12 @@ export async function requestAssistance(
   text: string,
   entropy: RequestIdEntropy = cryptoRequestIdEntropy,
   includeProfile = false,
+  sessionContext = "",
 ): Promise<AssistanceOutcome> {
   const invalid = validateAssistanceInput(action, text);
   if (invalid) return { current: true, error: invalid };
+  const invalidSession = action === "reply" ? validateSessionContext(sessionContext) : undefined;
+  if (invalidSession) return { current: true, error: invalidSession };
   const { generation, requestId } = beginAssistanceRequest(tracker, action, entropy);
   try {
     const data = await invoke<unknown>("request_assistance", {
@@ -226,6 +238,7 @@ export async function requestAssistance(
       action,
       text,
       ...(action === "reply" && includeProfile ? { includeProfile: true } : {}),
+      ...(action === "reply" && sessionContext.trim() ? { sessionContext } : {}),
     });
     if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
     const result = action === "reply" ? parseAssistanceReply(data) : parseAssistanceIdea(data);
