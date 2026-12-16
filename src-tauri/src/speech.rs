@@ -5,12 +5,44 @@ const FAILED: &str = "Playback unavailable";
 const NO_VOICE: &str = "No English voice";
 
 #[derive(Default)]
-pub(crate) struct Speech(Mutex<Option<oneshot::Sender<()>>>);
+pub(crate) struct Speech(Mutex<Playback>);
+
+#[derive(Default)]
+struct Playback {
+    latest: u64,
+    stop: Option<oneshot::Sender<()>>,
+}
 
 impl Speech {
-    pub(crate) fn stop(&self) {
-        // Dropping the sender wakes the previous request, including during voice lookup.
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    fn begin(
+        &self,
+        request_id: u64,
+        text: &str,
+    ) -> Result<Option<oneshot::Receiver<()>>, &'static str> {
+        if text.trim().is_empty() || text.chars().count() > 4096 {
+            return Err(FAILED);
+        }
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Both starts and stops supersede older commands, regardless of IPC arrival order.
+        if request_id <= state.latest {
+            return Ok(None);
+        }
+        let (stop, stopped) = oneshot::channel();
+        state.latest = request_id;
+        state.stop = Some(stop);
+        Ok(Some(stopped))
+    }
+
+    fn cancel(&self, request_id: u64) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if request_id >= state.latest {
+            state.latest = request_id;
+            state.stop.take();
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.cancel(u64::MAX);
     }
 }
 
@@ -68,13 +100,12 @@ async fn play(text: &str) -> Result<(), &'static str> {
 #[tauri::command]
 pub(crate) async fn speak_english(
     state: tauri::State<'_, Speech>,
+    request_id: u64,
     text: String,
 ) -> Result<(), &'static str> {
-    if text.trim().is_empty() || text.chars().count() > 4096 {
-        return Err(FAILED);
-    }
-    let (stop, stopped) = oneshot::channel();
-    *state.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
+    let Some(stopped) = state.begin(request_id, &text)? else {
+        return Ok(());
+    };
     tokio::select! {
         biased;
         _ = stopped => Ok(()),
@@ -83,8 +114,8 @@ pub(crate) async fn speak_english(
 }
 
 #[tauri::command]
-pub(crate) fn stop_speech(state: tauri::State<'_, Speech>) {
-    state.stop();
+pub(crate) fn stop_speech(state: tauri::State<'_, Speech>, request_id: u64) {
+    state.cancel(request_id);
 }
 
 #[tauri::command]
@@ -102,6 +133,32 @@ pub(crate) async fn open_voice_settings() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_text_does_not_replace_playback() {
+        let speech = Speech::default();
+        let mut current = speech.begin(1, &"é".repeat(4096)).unwrap().unwrap();
+        for text in [String::new(), "  ".into(), "é".repeat(4097)] {
+            assert_eq!(speech.begin(2, &text).unwrap_err(), FAILED);
+        }
+        assert_eq!(current.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn stop_before_registration_blocks_late_start_but_not_the_next_request() {
+        let speech = Speech::default();
+        speech.cancel(2);
+        assert!(speech.begin(2, "Late").unwrap().is_none());
+        let mut current = speech.begin(3, "Next").unwrap().unwrap();
+        speech.cancel(2);
+        assert!(speech.begin(1, "Older").unwrap().is_none());
+        assert_eq!(current.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        speech.cancel(3);
+        assert_eq!(
+            current.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
 
     #[test]
     fn chooses_english_by_locale_and_prefers_a_standard_voice() {

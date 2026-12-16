@@ -56,6 +56,7 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stop native speech even when cancellation arrives before playback registration. Ignore delayed stops from older requests.
 - Retain selected devices across launches. Previously saved random IDs require one explicit reselection.
 - Discard pre-reset queued audio and echo lookahead, and exclude delayed results for writes already in progress.
 - Invalidate draft translations when the last word changes, including contractions. Reject live microphone translation in the native command.

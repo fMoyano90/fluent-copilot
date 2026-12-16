@@ -6,7 +6,9 @@
 
 `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: lint, 72 frontend tests, TypeScript/Vite, rustfmt, Clippy, 112 Rust tests, Cargo check and native debug build. Synthetic tests include queued and in-flight audio, echo lookahead and Web Speech cancellation on changing views. Meter-only audio remains outside AEC by design (ADR 0010). The parent preserves opacity on Settings save.
 
-Manual gate on the new build: reselect legacy devices once and verify persistence across launches; clear mid-phrase with both sources and check that only new speech appears; check rapid native Play/Stop (stop before native registration remains an unverified timing risk), sustained capture, live providers, echo and the UI checks below. No live or GUI verification in this pass. The personal DMG predates these fixes.
+PR #7 follow-up: native playback now orders starts and stops by request ID. `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed (75 frontend, 114 Rust, native debug build). Tests cover invalid text, stop before and after registration, stale commands, both Web Speech availability errors and unmount during fallback. Desktop checks for `31fe24a9` were cancelled; that revision predates the fix.
+
+Manual gate on the new build: reselect legacy devices once and verify persistence across launches; clear mid-phrase with both sources and check that only new speech appears; check rapid native Play/Stop, sustained capture, live providers, echo and the UI checks below. No live or GUI verification in this pass. The personal DMG predates these fixes.
 
 ## Active language label
 

@@ -62,7 +62,7 @@ fn main() -> tauri::Result<()> {
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
             ) {
                 window.state::<assistance::Assistance>().shutdown();
-                window.state::<speech::Speech>().stop();
+                window.state::<speech::Speech>().shutdown();
                 window.state::<audio::Capture>().shutdown();
             }
         });
@@ -77,7 +77,7 @@ fn main() -> tauri::Result<()> {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 _app.state::<assistance::Assistance>().shutdown();
-                _app.state::<speech::Speech>().stop();
+                _app.state::<speech::Speech>().shutdown();
                 _app.state::<audio::Capture>().shutdown();
             }
         });

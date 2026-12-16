@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
 
+// Shared across views; seed from the WebView lifetime so reloads don't restart at one.
+let lastSpeechId = Math.floor(performance.timeOrigin * 1000);
+
 export function useSpeech(text: string) {
   const [playing, play] = useState(false);
   const [message, notify] = useState("");
@@ -16,8 +19,9 @@ export function useSpeech(text: string) {
 
   function listen() {
     if (active.current) {
-      active.current();
+      const stop = active.current;
       active.current = null;
+      stop();
       play(false);
       return;
     }
@@ -27,10 +31,11 @@ export function useSpeech(text: string) {
     const voices = synth?.getVoices().filter((v) => v.localService && /^en[-_]/i.test(v.lang));
     const voice = voices?.find((v) => /^(Samantha|Daniel)\b/.test(v.name)) ?? voices?.[0];
     function nativeSpeech() {
+      const requestId = ++lastSpeechId;
       const stop = () =>
-        void invoke("stop_speech").catch(() => notify("No se pudo detener la voz."));
+        void invoke("stop_speech", { requestId }).catch(() => notify("No se pudo detener la voz."));
       active.current = stop;
-      void invoke("speak_english", { text })
+      void invoke("speak_english", { requestId, text })
         .catch((error) => {
           if (active.current === stop)
             notify(

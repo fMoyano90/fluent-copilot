@@ -446,7 +446,10 @@ test("switching from translation to drafting keeps the idea and ignores a late t
   expect(document.querySelector(".suggestion .speech")?.textContent).toBe("I can't work tomorrow.");
   vi.stubGlobal("speechSynthesis", { getVoices: () => [] });
   await click("Escuchar");
-  expect(invoke).toHaveBeenCalledWith("speak_english", { text: "I can't work tomorrow." });
+  expect(invoke).toHaveBeenCalledWith("speak_english", {
+    requestId: expect.any(Number),
+    text: "I can't work tomorrow.",
+  });
 });
 
 test("voice setup opens macOS settings and retries native speech without a WebView voice", async () => {
@@ -464,11 +467,40 @@ test("voice setup opens macOS settings and retries native speech without a WebVi
   expect(invoke).toHaveBeenCalledWith("open_voice_settings");
   await click("Probar voz");
   await click("Detener");
-  expect(invoke).toHaveBeenCalledWith("stop_speech");
+  const ids = vi
+    .mocked(invoke)
+    .mock.calls.filter(([name]) => name === "speak_english")
+    .map(([, args]) => (args as { requestId: number }).requestId);
+  expect(ids[1]).toBeGreaterThan(ids[0]);
+  expect(invoke).toHaveBeenCalledWith("stop_speech", { requestId: ids[1] });
   expect(attempts).toBe(2);
 });
 
-test.each(["canceled", "interrupted", "network", "switch-view"])(
+test.each(["voice-unavailable", "language-unavailable"])(
+  "falls back to cancellable native speech on %s",
+  async (error) => {
+    vi.mocked(invoke).mockImplementation(async (name) =>
+      name === "speak_english" ? new Promise(() => {}) : null,
+    );
+    vi.stubGlobal("SpeechSynthesisUtterance", class {});
+    const speak = vi.fn();
+    vi.stubGlobal("speechSynthesis", {
+      getVoices: () => [{ localService: true, lang: "en-US" }],
+      speak,
+    });
+    await act(async () => root.render(<Screen settings />));
+    await click("Probar voz");
+    await act(async () => speak.mock.calls[0][0].onerror({ error }));
+    expect(invoke).toHaveBeenCalledWith("speak_english", {
+      requestId: expect.any(Number),
+      text: expect.any(String),
+    });
+    await act(async () => root.render(<Screen />));
+    expect(invoke).toHaveBeenCalledWith("stop_speech", { requestId: expect.any(Number) });
+  },
+);
+
+test.each(["canceled", "interrupted", "network", "switch-view", "voice-unavailable"])(
   "local voice handles %s",
   async (error) => {
     vi.mocked(invoke).mockImplementation(async (name) =>
@@ -500,8 +532,12 @@ test.each(["canceled", "interrupted", "network", "switch-view"])(
     await act(async () => document.querySelector<HTMLButtonElement>(".context-action")?.click());
     await click("Escuchar");
     if (error === "switch-view") await act(async () => root.render(<Screen background />));
-    else await click("Detener");
-    expect(cancel).toHaveBeenCalledTimes(1);
+    else if (error === "voice-unavailable") await click("Detener");
+    else await act(async () => speak.mock.calls[0][0].onerror({ error }));
+    expect(cancel).toHaveBeenCalledTimes(
+      error === "switch-view" || error === "voice-unavailable" ? 1 : 0,
+    );
+    expect(invoke).not.toHaveBeenCalledWith("speak_english", expect.anything());
     expect(document.body.textContent?.includes("Se interrumpió la reproducción.")).toBe(
       error === "network",
     );
