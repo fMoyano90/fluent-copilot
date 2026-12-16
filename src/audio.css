@@ -477,7 +477,7 @@ meter {
 .reply-status:empty {
   display: none;
 }
-#assistance-disclosure {
+.assistance-disclosure {
   position: absolute;
   z-index: 1;
   top: 100%;
@@ -551,6 +551,10 @@ meter {
   padding-top: 10px;
   border-top: 1px solid var(--line);
 }
+.auto-suggestions-heading {
+  position: relative;
+  gap: 2px;
+}
 .auto-suggestions label {
   gap: 8px;
   color: #e2e4f8;
@@ -568,6 +572,11 @@ meter {
 }
 .auto-indicator {
   color: #64efba;
+}
+.auto-mic {
+  position: relative;
+  gap: 2px;
+  margin-top: 8px;
 }
 .prompt p {
   font-size: 12px;

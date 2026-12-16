@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { type AssistanceIdea, assistanceDisclosure } from "./assistance";
+import { type AssistanceIdea, assistanceDisclosure, autoSuggestDisclosure } from "./assistance";
 import * as audio from "./audio";
 import { LiveSession } from "./LiveSession";
 import { CaptureIndicators } from "./SessionControls";
@@ -310,6 +310,38 @@ test("OpenAI disclosure previews on hover, stays on click and closes with Escape
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
   });
   expect(tooltip.hidden).toBe(true);
+});
+
+test("auto suggestions disclosure lives in an info icon that never toggles the checkbox", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([idle, listeningStatus(1)]));
+  const box = autoSuggestions();
+  const describedBy = box.getAttribute("aria-describedby") ?? "";
+  const info = document.querySelector<HTMLButtonElement>(
+    "#suggestions .auto-suggestions-heading .assistance-info",
+  );
+  if (!info) throw new Error("Missing auto suggestions info icon");
+  const tooltip = document.getElementById(describedBy);
+  if (!tooltip) throw new Error("Checkbox description is not linked");
+  expect(describedBy).not.toBe("assistance-disclosure");
+  expect(tooltip.getAttribute("role")).toBe("tooltip");
+  expect(tooltip.hidden).toBe(true);
+  expect(tooltip.textContent).toBe(autoSuggestDisclosure);
+  expect(box.checked).toBe(false);
+  await act(async () => info.click());
+  expect(box.checked).toBe(false);
+  expect(tooltip.hidden).toBe(false);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  });
+  expect(tooltip.hidden).toBe(true);
+  await act(async () => box.click());
+  expect(box.checked).toBe(true);
+  expect(document.querySelector("#suggestions .auto-suggestions-heading .assistance-info")).toBe(
+    info,
+  );
+  expect(document.getElementById(describedBy)).toBe(tooltip);
 });
 
 test("adding an earlier turn opens suggestions alongside the latest turn", async () => {
@@ -773,8 +805,24 @@ function autoSuggestions(): HTMLInputElement {
   return box;
 }
 
+function finalTurn(
+  id: number,
+  text: string,
+  capturedAt = id * 1000,
+  speaker?: number,
+): audio.FinalSegment {
+  return {
+    id,
+    text,
+    start_ms: 0,
+    duration_ms: 500,
+    captured_at: capturedAt,
+    ...(speaker === undefined ? {} : { speaker }),
+  };
+}
+
 function finalQuestion(id: number, text: string): audio.FinalSegment {
-  return { id, text, start_ms: 0, duration_ms: 500, captured_at: id * 1000 };
+  return finalTurn(id, text);
 }
 
 function listeningStatus(
@@ -818,6 +866,42 @@ function requestCalls() {
   return vi
     .mocked(invoke)
     .mock.calls.filter(([name]) => name === "request_assistance");
+}
+
+// FC-042 microphone consent for automatic suggestions: an extra opt-in named
+// exactly "Incluir mis intervenciones" that is only usable while auto is on and
+// the microphone is listening. Its prior turns ride in recentConversation.
+function micOptIn(): HTMLInputElement | null {
+  return (
+    Array.from(document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(
+      (input) =>
+        input.getAttribute("aria-label") === "Incluir mis intervenciones" ||
+        input.closest("label")?.textContent?.trim() === "Incluir mis intervenciones",
+    ) ?? null
+  );
+}
+
+function micBox(): HTMLInputElement {
+  const box = micOptIn();
+  if (!box) throw new Error("Missing 'Incluir mis intervenciones' checkbox");
+  return box;
+}
+
+function micConsentAvailable(): boolean {
+  const box = micOptIn();
+  return !!box && !box.disabled;
+}
+
+function translated(status: audio.SourceStatus, segments: [number, string][]): audio.SourceStatus {
+  return {
+    ...status,
+    translation: {
+      ...status.translation,
+      session: status.transcription.session,
+      phase: "active",
+      segments: segments.map(([segment_id, text]) => ({ segment_id, text })),
+    },
+  };
 }
 
 test("auto suggestions default off and enable only while system transcription listens", async () => {
@@ -1190,3 +1274,334 @@ test.each(loseStateScenarios)(
     expect(requestCalls()).toHaveLength(0);
   },
 );
+
+// FC-042 automatic suggestions may carry prior conversation turns. Only the
+// existing automatic checkbox and its 800 ms debounce trigger requests; the
+// microphone needs a separate opt-in and its turns are limited to what happened
+// after consent, oldest first, newest 10 turns within 3000 raw code points.
+const baselineQuestion = finalTurn(10, "Old baseline question?", 10_000);
+const nextQuestion = finalTurn(12, "What's next?", 12_000);
+
+async function startAuto(micConsent: boolean) {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1, [baselineQuestion])]));
+  await act(async () => autoSuggestions().click());
+  if (micConsent) await act(async () => micBox().click());
+}
+
+test("microphone consent is offered only while auto suggestions are on and the microphone listens", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  expect(micConsentAvailable()).toBe(false);
+  await act(async () => autoSuggestions().click());
+  expect(micConsentAvailable()).toBe(true);
+  expect(micBox().checked).toBe(false);
+  await act(async () => micBox().click());
+  expect(micBox().checked).toBe(true);
+  await act(async () =>
+    emit([{ ...idle, transcription: { ...idle.transcription, sequence: 2 } }, listeningStatus(2)]),
+  );
+  expect(micConsentAvailable()).toBe(false);
+});
+
+test("enabling microphone consent never backfills earlier finals", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const oldMic = finalTurn(3, "Old microphone line.", 9000);
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    await act(async () =>
+      emit([listeningStatus(1, [oldMic]), listeningStatus(1, [baselineQuestion])]),
+    );
+    await act(async () => autoSuggestions().click());
+    await act(async () => micBox().click());
+    await act(async () =>
+      emit([
+        listeningStatus(2, [oldMic]),
+        listeningStatus(2, [baselineQuestion, nextQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("microphone consent adds prior finals oldest first without the question or echoes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(true);
+    const echo = finalTurn(5, "We need to ship this tomorrow.", 10_500);
+    const okay = finalTurn(6, "Okay", 11_000);
+    await act(async () =>
+      emit([listeningStatus(2, [echo, okay]), listeningStatus(2, [baselineQuestion])]),
+    );
+    const statement = finalTurn(11, "We need to ship this tomorrow.", 10_500, 1);
+    await act(async () =>
+      emit([
+        listeningStatus(3, [echo, okay]),
+        translated(listeningStatus(3, [baselineQuestion, statement, nextQuestion]), [
+          [11, "Necesitamos enviar esto mañana."],
+        ]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+      recentConversation: {
+        includeMicrophone: true,
+        turns: [
+          { source: "system", text: "We need to ship this tomorrow.", speaker: 1 },
+          { source: "mic", text: "Okay" },
+        ],
+      },
+    });
+    expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Necesitamos");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("without microphone consent the request carries system turns only", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(false);
+    const statement = finalTurn(11, "We need to ship this tomorrow.", 10_500, 1);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
+        listeningStatus(2, [baselineQuestion, statement, nextQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+      recentConversation: {
+        includeMicrophone: false,
+        turns: [{ source: "system", text: "We need to ship this tomorrow.", speaker: 1 }],
+      },
+    });
+    expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("microphone speech after the question never enters the debounced request", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(true);
+    const okay = finalTurn(6, "Okay", 11_000);
+    await act(async () =>
+      emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion, nextQuestion])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () =>
+      emit([
+        listeningStatus(3, [okay, finalTurn(7, "Later microphone speech.", 13_000)]),
+        listeningStatus(3, [baselineQuestion, nextQuestion], "A partial question?"),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(requestCalls()[0][1]).toEqual(
+      expect.objectContaining({
+        text: "What's next?",
+        recentConversation: { includeMicrophone: true, turns: [{ source: "mic", text: "Okay" }] },
+      }),
+    );
+    const sent = JSON.stringify(vi.mocked(invoke).mock.calls);
+    expect(sent).not.toContain("Later microphone");
+    expect(sent).not.toContain("A partial question?");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("revoking microphone consent cancels the scheduled automatic request", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(true);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
+        listeningStatus(2, [baselineQuestion, nextQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () => micBox().click());
+    expect(micBox().checked).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a microphone restart cancels automatic work that would carry microphone turns", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(true);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
+        listeningStatus(2, [baselineQuestion, nextQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () =>
+      emit([newSession(2, "listening"), listeningStatus(3, [baselineQuestion, nextQuestion])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a microphone restart without microphone consent keeps the system question", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(false);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
+        listeningStatus(2, [baselineQuestion, nextQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () =>
+      emit([newSession(2, "listening"), listeningStatus(3, [baselineQuestion, nextQuestion])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("manual replies keep their exact payload while microphone consent is on", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Manual", spanish: "Manual" });
+  await startAuto(true);
+  await act(async () =>
+    emit([
+      listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
+      listeningStatus(2, [baselineQuestion, nextQuestion]),
+    ]),
+  );
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+  await click("Sugerir respuesta");
+  expect(invoke).toHaveBeenCalledWith("request_assistance", {
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Manual question",
+  });
+});
+
+test("turning auto suggestions off resets microphone consent and re-baselines history", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(true);
+    const okay = finalTurn(6, "Okay", 11_000);
+    await act(async () =>
+      emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion])]),
+    );
+    await act(async () => autoSuggestions().click());
+    expect(autoSuggestions().checked).toBe(false);
+    await act(async () => autoSuggestions().click());
+    expect(micBox().checked).toBe(false);
+    await act(async () =>
+      emit([listeningStatus(3, [okay]), listeningStatus(3, [baselineQuestion, nextQuestion])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+    });
+    expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a microphone reconnect in the same session cancels pending work and drops microphone consent", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    await startAuto(true);
+    const okay = finalTurn(6, "Okay", 11_000);
+    await act(async () =>
+      emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion, nextQuestion])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    const reconnected = listeningStatus(3, [okay]);
+    await act(async () =>
+      emit([
+        { ...reconnected, transcription: { ...reconnected.transcription, reconnects: 1 } },
+        listeningStatus(3, [baselineQuestion, nextQuestion]),
+      ]),
+    );
+    expect(micBox().checked).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+
+    const laterQuestion = finalTurn(14, "Anything else?", 14_000);
+    await act(async () =>
+      emit([
+        listeningStatus(4, [okay]),
+        listeningStatus(4, [baselineQuestion, nextQuestion, laterQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
+  } finally {
+    vi.useRealTimers();
+  }
+});

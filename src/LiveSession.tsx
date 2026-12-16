@@ -28,13 +28,20 @@ import {
   cancelAssistance,
   contextFromSegments,
   createAssistanceTracker,
+  includeMicDisclosure,
   maxAssistanceInput,
   maxSessionContext,
   requestAssistance,
   finalizedQuestion,
 } from "./assistance";
 import { isRemoteTranscription } from "./audio";
-import { conversation, type Line, target } from "./session";
+import {
+  conversation,
+  type Line,
+  type RecentConversation,
+  recentTurns,
+  target,
+} from "./session";
 import { SessionControls, type SessionProps } from "./SessionControls";
 import { useSpeech } from "./useSpeech";
 
@@ -44,7 +51,7 @@ const clock = new Intl.DateTimeFormat("es-CL", {
   second: "2-digit",
 });
 
-function AssistanceInfo() {
+function AssistanceInfo({ id, label, text }: { id: string; label: string; text: string }) {
   const [open, setOpen] = useState<"preview" | "pinned">();
   useEffect(() => {
     if (!open) return;
@@ -58,8 +65,8 @@ function AssistanceInfo() {
     <button
       className="assistance-info"
       type="button"
-      aria-label="Qué se envía a OpenAI"
-      aria-describedby="assistance-disclosure"
+      aria-label={label}
+      aria-describedby={id}
       aria-expanded={!!open}
       onMouseEnter={() => setOpen((state) => state ?? "preview")}
       onMouseLeave={() => setOpen((state) => (state === "preview" ? undefined : state))}
@@ -73,8 +80,8 @@ function AssistanceInfo() {
       }}
     >
       <Info />
-      <span id="assistance-disclosure" role="tooltip" hidden={!open}>
-        {assistanceDisclosure}
+      <span id={id} className="assistance-disclosure" role="tooltip" hidden={!open}>
+        {text}
       </span>
     </button>
   );
@@ -121,6 +128,12 @@ interface AutoState {
   latencyMs: number | null;
 }
 const AUTO_OFF: AutoState = { on: false, phase: "armed", latencyMs: null };
+
+// Connection-scoped participant aliases are applied to the same lines shown in the UI.
+function correctLine(aliases: Record<string, number>, line: Line): Line {
+  if (line.speaker === undefined) return line;
+  return { ...line, speaker: aliases[`${line.speakerScope}:${line.speaker}`] ?? line.speaker };
+}
 
 type LiveProps = SessionProps & { settings: boolean };
 
@@ -196,9 +209,7 @@ function Conversation({ settings, ...props }: LiveProps) {
   const speakerDialog = useRef<HTMLDialogElement>(null);
   const [resetError, setResetError] = useState(false);
   function corrected(line: Line) {
-    if (line.speaker === undefined) return line;
-    const speaker = aliases[`${line.speakerScope}:${line.speaker}`] ?? line.speaker;
-    return { ...line, speaker };
+    return correctLine(aliases, line);
   }
   const speakers = Array.from(
     new Set(
@@ -237,6 +248,20 @@ function Conversation({ settings, ...props }: LiveProps) {
   const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoSession = useRef<number | null>(null);
   const autoMaxId = useRef<number>(-1);
+  // FC-042: baselines captured when each consent starts, never backfilled.
+  const autoBaseline = useRef<number>(-1);
+  const micTranscript = audio.status?.[0]?.transcription;
+  const micSession = micTranscript?.session;
+  const micReconnects = micTranscript?.reconnects;
+  const micFinals = micTranscript?.finals;
+  const lastMicFinal = micFinals?.[micFinals.length - 1];
+  const micListening = micTranscript?.phase === "listening" && !audio.info("mic").stopping;
+  const [includeMic, setIncludeMic] = useState(false);
+  const micBaseline = useRef<number | undefined>(undefined);
+  // Consent is connection-scoped: a reconnect can keep phase listening, so track it too.
+  const micScope = useRef<{ session: number | undefined; reconnects: number | undefined } | undefined>(
+    undefined,
+  );
   const requestKind = useRef<"manual" | "auto" | null>(null);
   const fireState = useRef({
     openai: prefs.openai,
@@ -254,8 +279,8 @@ function Conversation({ settings, ...props }: LiveProps) {
     autoRef.current = next;
     setAuto(next);
   }, []);
-  const turnOffAuto = useCallback(() => {
-    updateAuto(AUTO_OFF);
+  // Privacy change: work captured under the previous scope must not reach OpenAI.
+  const clearPendingAuto = useCallback(() => {
     if (autoTimer.current) {
       clearTimeout(autoTimer.current);
       autoTimer.current = null;
@@ -264,15 +289,49 @@ function Conversation({ settings, ...props }: LiveProps) {
       requestKind.current = null;
       void cancelAssistance(tracker);
     }
+    if (autoRef.current.on) updateAuto({ on: true, phase: "armed", latencyMs: null });
   }, [tracker, updateAuto]);
+  const turnOffAuto = useCallback(() => {
+    updateAuto(AUTO_OFF);
+    micBaseline.current = undefined;
+    micScope.current = undefined;
+    setIncludeMic(false);
+    clearPendingAuto();
+  }, [updateAuto, clearPendingAuto]);
   function enableAuto() {
     // Never backfill: only finals after the current system final are observed.
     autoSession.current = systemSession ?? null;
     autoMaxId.current = lastFinalId ?? -1;
+    autoBaseline.current = lastFinalId ?? -1;
+    micBaseline.current = undefined;
+    micScope.current = undefined;
+    setIncludeMic(false);
     updateAuto({ on: true, phase: "armed", latencyMs: null });
   }
+  function toggleIncludeMic(checked: boolean) {
+    clearPendingAuto();
+    micScope.current = checked ? { session: micSession, reconnects: micReconnects } : undefined;
+    micBaseline.current = checked ? (lastMicFinal?.id ?? -1) : undefined;
+    setIncludeMic(checked);
+  }
+  // Microphone consent is connection-scoped: restart, reconnect, stop or disconnect discards it.
+  useLayoutEffect(() => {
+    if (!includeMic) return;
+    const scope = micScope.current;
+    if (
+      auto.on &&
+      micListening &&
+      scope?.session === micSession &&
+      scope?.reconnects === micReconnects
+    )
+      return;
+    clearPendingAuto();
+    micBaseline.current = undefined;
+    micScope.current = undefined;
+    setIncludeMic(false);
+  }, [includeMic, auto.on, micListening, micSession, micReconnects, clearPendingAuto]);
   const fireAuto = useCallback(
-    (question: string, at: number) => {
+    (question: string, at: number, recent: RecentConversation) => {
       if (!autoRef.current.on || !fireState.current.openai) return;
       if (requestKind.current === "manual") return;
       requestKind.current = "auto";
@@ -288,6 +347,7 @@ function Conversation({ settings, ...props }: LiveProps) {
           undefined,
           fireState.current.useProfile,
           fireState.current.sessionContext,
+          recent,
         );
         if (!outcome.current) return;
         requestKind.current = null;
@@ -308,11 +368,11 @@ function Conversation({ settings, ...props }: LiveProps) {
     [tracker, updateAuto, turnOffAuto],
   );
   const scheduleAutoTimer = useCallback(
-    (question: string, at: number) => {
+    (question: string, at: number, recent: RecentConversation) => {
       if (autoTimer.current) clearTimeout(autoTimer.current);
       autoTimer.current = setTimeout(() => {
         autoTimer.current = null;
-        fireAuto(question, at);
+        fireAuto(question, at, recent);
       }, autoSuggestDebounceMs);
     },
     [fireAuto],
@@ -343,22 +403,33 @@ function Conversation({ settings, ...props }: LiveProps) {
     if (lastFinalId <= autoMaxId.current) return;
     autoMaxId.current = lastFinalId;
     // A newer system final supersedes any pending auto work (waiting or in flight).
-    if (requestKind.current === "auto") {
-      requestKind.current = null;
-      void cancelAssistance(tracker);
-    }
-    if (autoTimer.current) {
-      clearTimeout(autoTimer.current);
-      autoTimer.current = null;
-    }
+    clearPendingAuto();
     if (lastFinalQuestion === undefined) {
       updateAuto({ on: true, phase: "armed", latencyMs: null });
       return;
     }
     const at = performance.now();
     updateAuto({ on: true, phase: "waiting", latencyMs: null });
-    scheduleAutoTimer(lastFinalQuestion, at);
-  }, [lastFinalId, lastFinalQuestion, systemSession, updateAuto, scheduleAutoTimer, tracker]);
+    // Snapshot history and consent now, not after the debounce.
+    const micConsent = includeMic && micBaseline.current !== undefined;
+    const turns = recentTurns(
+      lines.map((line) => correctLine(aliases, line)),
+      `system:${systemSession}:${lastFinalId}`,
+      autoBaseline.current,
+      micConsent ? micBaseline.current : undefined,
+    );
+    scheduleAutoTimer(lastFinalQuestion, at, { includeMicrophone: micConsent, turns });
+  }, [
+    lastFinalId,
+    lastFinalQuestion,
+    systemSession,
+    lines,
+    aliases,
+    includeMic,
+    updateAuto,
+    scheduleAutoTimer,
+    clearPendingAuto,
+  ]);
   useEffect(
     () => () => {
       if (autoTimer.current) clearTimeout(autoTimer.current);
@@ -675,23 +746,37 @@ function Conversation({ settings, ...props }: LiveProps) {
           <div className="row reply-heading">
             <h2 className="grow">Respuesta sugerida</h2>
             {result && !settings && <ReplyActions result={result} />}
-            {prefs.openai && <AssistanceInfo />}
+            {prefs.openai && (
+              <AssistanceInfo
+                id="assistance-disclosure"
+                label="Qué se envía a OpenAI"
+                text={assistanceDisclosure}
+              />
+            )}
           </div>
           {prefs.openai && prefs.useProfile && <small>Perfil activo</small>}
           <section className="auto-suggestions" aria-label="Sugerencias automáticas">
-            <label className="row">
-              <input
-                type="checkbox"
-                checked={auto.on}
-                disabled={!autoAllowed}
-                onChange={(event) => {
-                  if (event.currentTarget.checked) enableAuto();
-                  else turnOffAuto();
-                }}
+            <div className="row auto-suggestions-heading">
+              <label className="row">
+                <input
+                  type="checkbox"
+                  aria-describedby="auto-suggestions-disclosure"
+                  checked={auto.on}
+                  disabled={!autoAllowed}
+                  onChange={(event) => {
+                    if (event.currentTarget.checked) enableAuto();
+                    else turnOffAuto();
+                  }}
+                />
+                <span>Sugerencias automáticas</span>
+              </label>
+              <AssistanceInfo
+                id="auto-suggestions-disclosure"
+                label="Qué envía Sugerencias automáticas"
+                text={autoSuggestDisclosure}
               />
-              <span>Sugerencias automáticas</span>
-            </label>
-            {auto.on ? (
+            </div>
+            {auto.on && (
               <small className="auto-indicator" role="status">
                 {auto.phase === "generating"
                   ? "Generando sugerencia automática…"
@@ -701,8 +786,25 @@ function Conversation({ settings, ...props }: LiveProps) {
                       ? `Sugerencia automática · ${auto.latencyMs} ms`
                       : "Escuchando preguntas del audio del sistema…"}
               </small>
-            ) : (
-              <small className="auto-disclosure">{autoSuggestDisclosure}</small>
+            )}
+            {auto.on && (
+              <div className="row auto-mic">
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    aria-describedby="auto-mic-disclosure"
+                    checked={includeMic}
+                    disabled={!micListening}
+                    onChange={(event) => toggleIncludeMic(event.currentTarget.checked)}
+                  />
+                  <span>Incluir mis intervenciones</span>
+                </label>
+                <AssistanceInfo
+                  id="auto-mic-disclosure"
+                  label="Qué envía Incluir mis intervenciones"
+                  text={includeMicDisclosure}
+                />
+              </div>
             )}
           </section>
           {result && !settings && (

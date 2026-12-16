@@ -123,3 +123,48 @@ export function conversation(status?: Sources): Line[] {
     );
   });
 }
+
+// FC-042: optional prior-turn history for automatic replies only. `lines` is the
+// newest-first echo-filtered conversation (already alias-corrected); baselines are
+// the newest segment ids seen when each consent started, so earlier turns are
+// never sent. Stops at the first turn that would exceed 10 turns or 3000 code points.
+export const maxRecentTurns = 10;
+export const maxRecentCharacters = 3000;
+
+export interface RecentTurn {
+  source: Source;
+  text: string;
+  speaker?: number;
+}
+
+export interface RecentConversation {
+  includeMicrophone: boolean;
+  turns: RecentTurn[];
+}
+
+export function recentTurns(
+  lines: Line[],
+  questionKey: string,
+  systemAfter: number,
+  micAfter?: number,
+): RecentTurn[] {
+  const start = lines.findIndex((line) => line.key === questionKey);
+  const turns: RecentTurn[] = [];
+  let budget = maxRecentCharacters;
+  for (const line of start < 0 ? [] : lines.slice(start + 1)) {
+    if (!line.text.trim()) continue;
+    const id = Number(line.key.split(":")[2]);
+    if (line.source === "mic") {
+      if (micAfter === undefined || id <= micAfter) continue;
+    } else if (id <= systemAfter) break;
+    const size = [...line.text].length;
+    if (turns.length === maxRecentTurns || size > budget) break;
+    budget -= size;
+    turns.push({
+      source: line.source,
+      text: line.text,
+      ...(line.source === "system" && line.speaker !== undefined ? { speaker: line.speaker } : {}),
+    });
+  }
+  return turns.reverse();
+}
