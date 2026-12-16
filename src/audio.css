@@ -546,6 +546,29 @@ meter {
 .session-context-meta .session-context-over {
   color: #ffc1cb;
 }
+.auto-suggestions {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.auto-suggestions label {
+  gap: 8px;
+  color: #e2e4f8;
+  font-size: 13px;
+  font-weight: 500;
+}
+.auto-suggestions input {
+  vertical-align: middle;
+}
+.auto-suggestions small {
+  display: block;
+  margin-top: 6px;
+  max-width: 62ch;
+  line-height: 1.45;
+}
+.auto-indicator {
+  color: #64efba;
+}
 .prompt p {
   font-size: 12px;
   max-width: 60ch;

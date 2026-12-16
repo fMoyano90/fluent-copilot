@@ -3,6 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 export type AssistanceAction = "reply" | "idea" | "draft";
 export type AssistanceField = "context" | "idea";
 
+// FC-041 optional auto suggestions: only a new, finalized system segment whose
+// trimmed text ends in "?" is a candidate question.
+export const autoSuggestDebounceMs = 800;
+
+export function finalizedQuestion(
+  segment: { text: string } | undefined,
+): string | undefined {
+  if (!segment) return undefined;
+  const question = segment.text.trim();
+  return question.endsWith("?") ? question : undefined;
+}
+
 export function actionUsesField(action: AssistanceAction, field: AssistanceField): boolean {
   return action === "reply" ? field === "context" : field === "idea";
 }
@@ -35,6 +47,9 @@ export const assistanceErrors = {
 
 export const assistanceDisclosure =
   "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste y el contexto de sesión si lo escribiste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
+
+export const autoSuggestDisclosure =
+  "Envía a OpenAI cada pregunta nueva del audio del sistema que termine en «?» (solo texto finalizado), con tu perfil si está activo y el contexto de sesión si lo escribiste. Aplican cargos y condiciones de retención de OpenAI.";
 
 const knownAssistanceErrors = new Set([
   "No se pudo leer profile.md. Revisa Mi perfil en Configuración.",
