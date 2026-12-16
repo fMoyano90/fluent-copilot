@@ -50,8 +50,17 @@ pub(crate) enum TranscribePhase {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Language {
+    #[default]
+    En,
+    Es,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct FinalSegment {
+    pub(crate) captured_at: u64,
     pub(crate) id: u64,
     pub(crate) text: String,
     pub(crate) start_ms: u64,
@@ -60,6 +69,7 @@ pub(crate) struct FinalSegment {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Transcript {
+    pub(crate) language: Language,
     pub(crate) session: u64,
     pub(crate) sequence: u64,
     pub(crate) phase: TranscribePhase,
@@ -387,8 +397,12 @@ impl Session {
                 return None;
             }
         };
+        let language = transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .language;
         let request = ListenRequest {
-            url: listen_url(sample_rate),
+            url: listen_url(sample_rate, language),
             key,
         };
         let (audio, audio_rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
@@ -518,9 +532,13 @@ fn linear16_mono(data: &[f32], channels: usize) -> (Vec<u8>, usize) {
     (bytes, frames)
 }
 
-fn listen_url(sample_rate: u32) -> String {
+fn listen_url(sample_rate: u32, language: Language) -> String {
+    let code = match language {
+        Language::En => "en",
+        Language::Es => "es",
+    };
     format!(
-        "{ENDPOINT}?model=nova-3&language=en&encoding=linear16&sample_rate={sample_rate}&channels=1&interim_results=true&smart_format=true&mip_opt_out=true"
+        "{ENDPOINT}?model=nova-3&language={code}&encoding=linear16&sample_rate={sample_rate}&channels=1&interim_results=true&smart_format=true&mip_opt_out=true"
     )
 }
 
@@ -721,6 +739,10 @@ impl Transcript {
             self.touch();
             let id = self.sequence;
             self.finals.push(FinalSegment {
+                captured_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
                 id,
                 text: result.text,
                 start_ms: result.start_ms,
@@ -837,6 +859,12 @@ fn handle_provider_text(
             ProviderMessage::Error => state.provider_error(session),
             ProviderMessage::Ignored => false,
         };
+        if changed
+            && !candidate_final
+            && let Some(sink) = translation
+        {
+            sink.partial(state.partial.as_deref());
+        }
         // An accepted non-empty final is always appended last and has a unique stable id.
         if changed
             && candidate_final
@@ -1111,6 +1139,9 @@ async fn run_session<P: ListenProvider>(
         }
         drop(reader);
         drop(writer);
+        if let Some(sink) = &translation {
+            sink.partial(None);
+        }
         discard_queued(&mut audio, &transcript, session, &notifier);
         match retry_wait(
             &mut reconnects,
@@ -1346,6 +1377,7 @@ mod tests {
         assert_eq!(t.partial.as_deref(), Some("fresh"));
         // A stop after failure clears the error but keeps completed finals.
         t.finals.push(FinalSegment {
+            captured_at: 0,
             id: 1,
             text: "kept".into(),
             start_ms: 0,
@@ -1393,7 +1425,8 @@ mod tests {
         assert_eq!(check_key(Some("bad key")), Err(KEY_INVALID));
         assert_eq!(check_key(Some("bad\nkey")), Err(KEY_INVALID));
         assert_eq!(check_key(Some(" test-key ")), Ok("test-key".into()));
-        let url = listen_url(48000);
+        assert!(listen_url(48000, Language::Es).contains("&language=es&"));
+        let url = listen_url(48000, Language::En);
         assert!(url.starts_with("wss://api.deepgram.com/v1/listen?"));
         for part in [
             "model=nova-3",
@@ -1601,7 +1634,7 @@ mod tests {
         }
         let notifier = Notifier::default();
         let request = ListenRequest {
-            url: listen_url(16000),
+            url: listen_url(16000, Language::En),
             key: "synthetic-key".into(),
         };
         let worker_state = Arc::clone(&state);
@@ -1961,7 +1994,7 @@ mod tests {
         run_session(
             provider,
             ListenRequest {
-                url: listen_url(16000),
+                url: listen_url(16000, Language::En),
                 key: "synthetic-key".into(),
             },
             audio_rx,
@@ -2163,6 +2196,66 @@ mod tests {
         assert_eq!(state.dropped_frames, 0);
     }
 
+    #[tokio::test]
+    async fn live_translation_starts_before_any_final() {
+        use crate::translation::{TranslationFailure, TranslationProvider, TranslationSession};
+        struct Probe(mpsc::Sender<String>);
+        impl TranslationProvider for Probe {
+            async fn translate(&self, _: &str, text: &str) -> Result<String, TranslationFailure> {
+                self.0.try_send(text.to_owned()).unwrap();
+                Ok("Estamos probando".into())
+            }
+        }
+        let (tx, mut rx) = mpsc::channel(2);
+        let (state, notifier) = started(1);
+        let translations = Arc::new(Mutex::new(TranslationState::default()));
+        translations.lock().unwrap().start_session(1, true);
+        let mut worker = TranslationSession::start_with_provider(
+            Probe(tx),
+            Ok("synthetic".into()),
+            1,
+            translations.clone(),
+            notifier.clone(),
+            Cancel::default(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let sink = worker.sink(true).unwrap();
+        handle_provider_text(
+            &result_json(false, 0.0, 0.5, "We are testing"),
+            1,
+            &mut Dedupe::default(),
+            0,
+            16000,
+            &state,
+            &notifier,
+            Some(&sink),
+        );
+        wait_until(|| translations.lock().unwrap().preview.as_deref() == Some("Estamos probando"))
+            .await;
+        assert_eq!(rx.try_recv().unwrap(), "We are testing");
+        assert!(translations.lock().unwrap().segments.is_empty());
+        handle_provider_text(
+            &result_json(true, 0.0, 0.5, "We are testing"),
+            1,
+            &mut Dedupe::default(),
+            0,
+            16000,
+            &state,
+            &notifier,
+            Some(&sink),
+        );
+        let translation = translations.lock().unwrap().clone();
+        assert!(translation.preview.is_none());
+        assert_eq!(translation.segments[0].text, "Estamos probando");
+        assert_eq!(
+            translation.segments[0].segment_id,
+            state.lock().unwrap().finals[0].id
+        );
+        drop(worker);
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn final_transcript_path_enqueues_only_accepted_unique_finals_with_matching_ids() {
         let (state, notifier) = started(1);
@@ -2295,7 +2388,7 @@ mod tests {
         run_session(
             provider,
             ListenRequest {
-                url: listen_url(16000),
+                url: listen_url(16000, Language::En),
                 key: "synthetic-key".into(),
             },
             audio_rx,
@@ -2359,7 +2452,7 @@ mod tests {
         let task = tokio::spawn(run_session(
             provider,
             ListenRequest {
-                url: listen_url(16000),
+                url: listen_url(16000, Language::En),
                 key: "synthetic-key".into(),
             },
             audio_rx,

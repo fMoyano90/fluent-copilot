@@ -9,7 +9,7 @@ license = "AGPL-3.0-only"
 tauri-build = { version = "=2.8.1", features = [] }
 
 [dependencies]
-tauri = { version = "=2.13.1", features = [] }
+tauri = { version = "=2.13.1", features = ["macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

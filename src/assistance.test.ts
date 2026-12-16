@@ -8,7 +8,7 @@ import {
   assistanceRequestIsCurrent,
   beginAssistanceRequest,
   cancelAssistance,
-  contextFromTranscriptSegment,
+  contextFromSegments,
   createAssistanceTracker,
   finishAssistanceRequest,
   generateRequestId,
@@ -39,25 +39,18 @@ function controlledEntropy(ids: number[]): RequestIdEntropy {
   };
 }
 
-test("disclosure and transcript copy are explicit, manual and bounded", () => {
+test("disclosure explains the immediate request and context assembly alone never sends", () => {
   vi.mocked(invoke).mockReset();
   for (const phrase of [
-    "Manual only",
-    "nothing is sent when you type, edit or copy a transcript segment",
-    "never sends or speaks on your behalf",
-    "api.openai.com",
-    "gpt-5.4-mini",
-    "store:false",
-    "no tools and no conversation history",
-    "No audio, partial transcript or transcript history is sent",
-    "processing and retention terms and charges apply",
-    "OpenAI account",
+    "Añadir una intervención envía el contexto completo a OpenAI",
+    "solo se envía tu idea",
+    "cargos y condiciones de retención",
   ]) {
     expect(assistanceDisclosure).toContain(phrase);
   }
-  expect(contextFromTranscriptSegment("  Synthetic finalized segment.  ")).toBe(
-    "Synthetic finalized segment.",
-  );
+  expect(contextFromSegments("", [{ text: "First" }])).toBe("First");
+  expect(contextFromSegments("Question", [{ text: "First" }, { text: "Second" }]))
+    .toBe("Question\nFirst\nSecond");
   const tracker = createAssistanceTracker();
   expect(assistanceRequestIsCurrent(tracker, tracker.generation)).toBe(false);
   expect(invoke).not.toHaveBeenCalled();
@@ -129,6 +122,19 @@ test("validates input locally without issuing requests or generating ids", async
   expect(entropyCalls).toBe(0);
   expect(invoke).not.toHaveBeenCalled();
   expect(tracker.active).toBeNull();
+});
+
+test("profile consent only accompanies reply requests, never an idea translation", async () => {
+  vi.mocked(invoke).mockReset();
+  const tracker = createAssistanceTracker();
+  await requestAssistance(tracker, "reply", "Question", controlledEntropy([11]), true);
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: 11, action: "reply", text: "Question", includeProfile: true,
+  });
+  await requestAssistance(tracker, "idea", "Idea", controlledEntropy([12]), true);
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: 12, action: "idea", text: "Idea",
+  });
 });
 
 test("both flows send only explicit request id, action and text and validate minimal response fields", async () => {

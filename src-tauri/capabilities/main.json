@@ -14,8 +14,13 @@
     "allow-openai-credential-status",
     "allow-save-openai-key",
     "allow-delete-openai-key",
+    "allow-read-profile",
+    "allow-save-profile",
+    "allow-delete-profile",
     "allow-request-assistance",
     "allow-cancel-assistance",
-    "core:window:allow-set-always-on-top"
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-is-always-on-top",
+    "core:window:allow-start-dragging"
   ]
 }

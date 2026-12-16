@@ -1,5 +1,38 @@
 # Project status
 
+## Stable live drafts
+
+One 22 px line per transcribing source stays reserved through pauses. The current turn has bounded independent scrolling while transcribing. `pnpm check` passed (48 frontend, 98 Rust, native build), as did `git diff --check`. Manual check: verify the suggestion position during pauses, overlapping speech, long utterances and delayed final translations.
+
+## Compact capture indicators and Markdown profile
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed with 48 frontend and 98 Rust tests, lint, typecheck, frontend build, formatting, Clippy, Cargo check and native build. This supersedes the earlier pending build for the Markdown profile. Manual validation of both features remains pending.
+
+## Local Markdown profile — initial static verification
+
+Settings now includes a plain-text Markdown editor, template, opt-in and deletion. See [ADR 0009](adr/0009-local-markdown-profile.md). TypeScript, Biome lint, `git diff --check` and Rust metadata-only type checking of the modules, tests and IPC handlers passed. Validate creation, external edits, stale-save rejection, opt-in, deletion and reply quality with synthetic data. No real profile, GUI or provider was used.
+
+## Live Session history sidebar
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: lint, 46 frontend tests, TypeScript/Vite, formatting, Clippy, 96 Rust tests, Cargo check and native build.
+
+History opens on the right at desktop widths. Its bookmark filter shows marked turns from the in-memory transcript; marking does not add context or request a suggestion. At 820 px or less, the history toggle switches views. `git diff --check` passed. Manual checks pending: read older turns during rapid speech and delayed translations, return to latest, filter bookmarks and add context in both layouts.
+
+## Incremental translation — pending live validation
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: lint, 46 frontend tests, TypeScript/Vite, formatting, Clippy, 96 Rust tests, Cargo check and native build. Synthetic tests reproduced the wait for finalization and head-of-line blocking before the fix. Tests now verify early drafts, correction, exact reuse, consent and independent completion. See [ADR 0008](adr/0008-incremental-translation.md).
+
+Manual: compare live vs finals-only on the same authorized speech, both directions and sources. Check first visible draft versus end of speech, corrections, final pairing, stop/restart and provider usage. No live latency, cost, GUI or device measurements by the agent.
+
+## Meeting overlay — pending manual acceptance
+
+The maintainer approved the visual design. Adding a final now requests an immediate suggestion with the updated context when OpenAI is enabled. Rebuilt with `pnpm check` (45 frontend and 92 Rust tests passed). Manual follow-up: add two segments rapidly and verify only the latest suggestion appears; check real provider latency.
+
+Based on merged PR #5. Live Session and Settings replace the audio test screen. See [ADR 0007](adr/0007-meeting-overlay.md) for the changes to the earlier milestone behavior.
+
+- `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0: Biome, 45 frontend tests, TypeScript/Vite, Rust formatting, Clippy with warnings denied, 92 Rust tests, Cargo check and native custom-protocol build.
+- Manual checks pending: compare both views to the references on light/dark meeting backgrounds; check opacity, resize, title-bar drag, pinning and stopping from Settings. Verify Keychain changes, device selection, one-shot consent on each source, both language directions, bilingual context, cancellation, clipboard and local speech with headphones. No GUI, live provider, credentials or device validation was performed by the agent.
+
 - Working name: Fluent Copilot (availability unverified).
 - Selected direction: Rust + Tauri 2 + React, desktop-first, open-source intent, local installation/BYOK; Rust and English learning.
 - FC-000 (2026-12-15): implemented and accepted by the maintainer. Initial directory contained docs and prompts only; `git status -sb` exited 128 (no Git repository).
