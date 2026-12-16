@@ -1,7 +1,9 @@
+mod echo;
 pub mod microphone;
 pub mod system;
 
 use crate::credentials;
+use crate::transcription::Language;
 use crate::transcription::{Cancel, Session as TranscriptionSession, TranscribePhase, Transcript};
 use crate::translation::{TranslationPhase, TranslationSession, TranslationState};
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -148,7 +150,7 @@ impl Slot {
         &mut self,
         source: Source,
         selected: &str,
-        transcribe: bool,
+        language: Option<Language>,
         translate: bool,
         notifier: Notifier,
         run: impl FnOnce(
@@ -173,6 +175,7 @@ impl Slot {
         }
         let cancel = Cancel::default();
         self.cancel = cancel.clone();
+        let transcribe = language.is_some();
         let translate = transcribe && translate;
         {
             let mut state = self
@@ -180,6 +183,8 @@ impl Slot {
                 .lock()
                 .map_err(|_| "Transcript unavailable")?;
             state.start_session(status.session);
+            state.diarize = transcribe && matches!(source, Source::System);
+            state.language = language.unwrap_or_default();
             if transcribe {
                 // Enabled state exists synchronously before worker creation.
                 state.begin(status.session);
@@ -313,7 +318,7 @@ const JOIN_FAILED: &str = "Could not wait for the previous capture worker.";
 
 fn validate_opt_ins(transcribe: bool, translate: bool) -> Result<(), &'static str> {
     if translate && !transcribe {
-        return Err("Spanish translation requires English transcription for this source.");
+        return Err("Translation requires transcription for this source.");
     }
     Ok(())
 }
@@ -326,6 +331,7 @@ enum StartStep {
 
 #[derive(Default)]
 pub struct Capture {
+    echo: Arc<Mutex<echo::Pair>>,
     sessions: Mutex<Sessions>,
     notifier: Notifier,
 }
@@ -434,7 +440,8 @@ impl Capture {
         source: Source,
         selected: &str,
         transcribe: bool,
-        translate: bool,
+        translate: TranslationChoice,
+        language: Language,
         token: u64,
         key: &mut Option<String>,
         openai_key: &mut Option<String>,
@@ -462,15 +469,17 @@ impl Capture {
         let worker_key = key.take();
         let worker_openai_key = openai_key.take();
         let key_device = selected.to_owned();
+        let echo = Arc::clone(&self.echo);
         let translation = Arc::clone(&slot.translation);
         let result = slot.start(
             source,
             selected,
-            transcribe,
-            translate,
+            transcribe.then_some(language),
+            translate.enabled(),
             self.notifier.clone(),
             move |meter, transcript, cancel, notifier| {
                 measure(
+                    echo,
                     source,
                     &key_device,
                     transcribe,
@@ -500,6 +509,28 @@ impl Capture {
     }
 }
 
+// Keep the original boolean IPC contract: true selects English.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TranscriptionChoice {
+    Enabled(bool),
+    Language(Language),
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TranslationChoice {
+    Live,
+    #[serde(untagged)]
+    Finals(bool),
+}
+
+impl TranslationChoice {
+    fn enabled(self) -> bool {
+        !matches!(self, Self::Finals(false))
+    }
+}
+
 #[tauri::command]
 pub async fn set_capture(
     state: tauri::State<'_, Capture>,
@@ -507,15 +538,19 @@ pub async fn set_capture(
     active: bool,
     input: Option<String>,
     output: Option<String>,
-    transcribe: Option<bool>,
-    translate: Option<bool>,
+    transcribe: Option<TranscriptionChoice>,
+    translate: Option<TranslationChoice>,
 ) -> Result<(), &'static str> {
     if !active {
         return state.stop_source(source);
     }
-    let transcribe = transcribe.unwrap_or(false);
-    let translate = translate.unwrap_or(false);
-    validate_opt_ins(transcribe, translate)?;
+    let (transcribe, language) = match transcribe {
+        Some(TranscriptionChoice::Language(language)) => (true, language),
+        Some(TranscriptionChoice::Enabled(enabled)) => (enabled, Language::En),
+        None => (false, Language::En),
+    };
+    let translate = translate.unwrap_or(TranslationChoice::Finals(false));
+    validate_opt_ins(transcribe, translate.enabled())?;
     let selected = selection(source, input.as_deref(), output.as_deref())?.to_owned();
     let token = state.reserve_start(source)?;
     let mut key = if transcribe {
@@ -532,7 +567,7 @@ pub async fn set_capture(
     if !state.start_is_pending(source, token) {
         return Ok(());
     }
-    let mut openai_key = if translate {
+    let mut openai_key = if translate.enabled() {
         match credentials::resolve_openai_for_start().await {
             Ok(key) => Some(key),
             Err(error) => {
@@ -549,6 +584,7 @@ pub async fn set_capture(
             &selected,
             transcribe,
             translate,
+            language,
             token,
             &mut key,
             &mut openai_key,
@@ -564,6 +600,33 @@ pub async fn set_capture(
                 state.handle_join_result(source, token, joined)?;
             }
         }
+    }
+}
+
+#[tauri::command]
+pub async fn reset_session(
+    state: tauri::State<'_, Capture>,
+) -> Result<[AudioEvent; 2], &'static str> {
+    state.reset()
+}
+
+impl Capture {
+    fn reset(&self) -> Result<[AudioEvent; 2], &'static str> {
+        let sessions = self.sessions.lock().map_err(|_| "Controls unavailable")?;
+        for slot in &sessions.slots {
+            let mut transcript = slot
+                .transcript
+                .lock()
+                .map_err(|_| "Transcript unavailable")?;
+            let mut translation = slot
+                .translation
+                .lock()
+                .map_err(|_| "Translation unavailable")?;
+            transcript.clear_conversation();
+            translation.clear_conversation(transcript.sequence);
+        }
+        self.notifier.signal();
+        sessions.snapshot()
     }
 }
 
@@ -657,10 +720,11 @@ fn stalled(
 
 #[allow(clippy::too_many_arguments)]
 fn measure(
+    echo: Arc<Mutex<echo::Pair>>,
     source: Source,
     selected: &str,
     transcribe: bool,
-    translate: bool,
+    translate: TranslationChoice,
     key: Option<String>,
     openai_key: Option<String>,
     meter: &Mutex<Meter>,
@@ -743,10 +807,14 @@ fn measure(
         return Ok(());
     }
     let session = meter.lock().map_err(|_| "Meter unavailable")?.session;
-    let translate = transcribe && translate;
-    let mut translation = if translate {
+    let mut translation = if transcribe && translate.enabled() {
+        let language = transcript
+            .lock()
+            .map_err(|_| "Transcript unavailable")?
+            .language;
         TranslationSession::start_with_key(
             session,
+            language,
             Arc::clone(&translation_state),
             notifier.clone(),
             cancel.clone(),
@@ -755,7 +823,9 @@ fn measure(
     } else {
         None
     };
-    let translation_sink = translation.as_mut().and_then(TranslationSession::sink);
+    let translation_sink = translation
+        .as_mut()
+        .and_then(|worker| worker.sink(matches!(translate, TranslationChoice::Live)));
     let transcription = if transcribe {
         TranscriptionSession::start_with_key(
             session,
@@ -769,11 +839,17 @@ fn measure(
     } else {
         None
     };
+    let mut echo = if transcription.is_some() {
+        Some(echo::Stream::attach(echo, source, rate)?)
+    } else {
+        None
+    };
     let started = Instant::now();
+    let mut last_notification = started;
     let mut last_data = started;
     let mut last_access_check = last_data;
     loop {
-        thread::park_timeout(Duration::from_millis(100));
+        thread::park_timeout(Duration::from_millis(if transcribe { 20 } else { 100 }));
         if cancel.is_cancelled() {
             break;
         }
@@ -784,11 +860,18 @@ fn measure(
             }
             last_access_check = Instant::now();
         }
+        let mut processing = Ok(());
         let (count, level) = drain_with(&mut rx, |samples| {
-            if let Some(session) = &transcription {
-                session.push_samples(samples, width);
+            if !samples.is_empty()
+                && let (Some(session), Some(filter)) = (&transcription, &mut echo)
+            {
+                match filter.process(samples, width) {
+                    Ok((pcm, channels)) => session.push_samples(pcm, channels),
+                    Err(error) => processing = Err(error),
+                }
             }
         })?;
+        processing?;
         let mut status = meter.lock().map_err(|_| "Meter unavailable")?;
         if status.phase == Phase::Stopping {
             break;
@@ -812,7 +895,10 @@ fn measure(
         status.frames += (count / width) as u64;
         status.observe(level, stalled(source, &mut last_data, count, now)?);
         drop(status);
-        notifier.signal();
+        if now.duration_since(last_notification) >= Duration::from_millis(100) {
+            notifier.signal();
+            last_notification = now;
+        }
     }
     Ok(())
 }
@@ -889,7 +975,7 @@ mod tests {
         slot.start(
             Source::Mic,
             "mic",
-            false,
+            None,
             false,
             capture.notifier.clone(),
             move |_, _, _, _| {
@@ -952,7 +1038,7 @@ mod tests {
                 slot.start(
                     source,
                     "test",
-                    false,
+                    None,
                     false,
                     notifier.clone(),
                     move |_, _, _, _| {
@@ -996,7 +1082,7 @@ mod tests {
         mic.start(
             Source::Mic,
             "mic",
-            false,
+            None,
             false,
             notifier.clone(),
             move |meter, _, _, _| {
@@ -1014,7 +1100,7 @@ mod tests {
             .start(
                 Source::System,
                 "one",
-                false,
+                None,
                 false,
                 notifier.clone(),
                 |_, _, _, _| Err(system::DENIED),
@@ -1026,7 +1112,7 @@ mod tests {
             .start(
                 Source::System,
                 "two",
-                false,
+                None,
                 false,
                 notifier,
                 |_, _, _, _| Ok(()),
@@ -1064,6 +1150,46 @@ mod tests {
     }
 
     #[test]
+    fn new_session_clears_both_sources_without_stopping_capture() {
+        let capture = Capture::default();
+        {
+            let sessions = capture.sessions.lock().unwrap();
+            for slot in &sessions.slots {
+                let mut meter = slot.meter.lock().unwrap();
+                meter.start();
+                meter.observe(0.4, false);
+                let mut transcript = slot.transcript.lock().unwrap();
+                transcript.start_session(meter.session);
+                transcript.begin(meter.session);
+                transcript.partial = Some("Synthetic".into());
+                let mut translation = slot.translation.lock().unwrap();
+                translation.start_session(meter.session, true);
+                translation.preview = Some("Synthetic".into());
+            }
+        }
+        let events = capture.reset().unwrap();
+        for event in events {
+            assert!(event.meter.session > 0);
+            assert_eq!(event.meter.phase, Phase::Running);
+            assert_eq!(event.transcription.phase, TranscribePhase::Connecting);
+            assert_eq!(event.translation.phase, TranslationPhase::Active);
+            assert_eq!(event.transcription.session, event.meter.session);
+            assert_eq!(event.translation.session, event.meter.session);
+            assert!(event.transcription.partial.is_none());
+            assert!(event.translation.preview.is_none());
+        }
+        assert!(
+            capture
+                .sessions
+                .lock()
+                .unwrap()
+                .slots
+                .iter()
+                .all(|slot| !slot.cancel.is_cancelled())
+        );
+    }
+
+    #[test]
     fn shutdown_stops_both_workers_and_waits_for_resource_release() {
         let capture = Capture::default();
         let (ready, signals) = std::sync::mpsc::sync_channel(2);
@@ -1074,7 +1200,7 @@ mod tests {
                 slot.start(
                     source,
                     "test",
-                    false,
+                    None,
                     false,
                     capture.notifier.clone(),
                     move |meter, _, _, _| {
@@ -1092,7 +1218,7 @@ mod tests {
                     slot.start(
                         source,
                         "test",
-                        false,
+                        None,
                         false,
                         capture.notifier.clone(),
                         |_, _, _, _| Ok(())
@@ -1209,7 +1335,7 @@ mod tests {
         slot.start(
             Source::Mic,
             "mic",
-            true,
+            Some(Language::En),
             false,
             notifier,
             move |_, _, cancel, _| {
@@ -1249,7 +1375,7 @@ mod tests {
         slot.start(
             Source::System,
             "output",
-            false,
+            None,
             false,
             notifier,
             move |_, transcript, cancel, _| {
@@ -1275,6 +1401,18 @@ mod tests {
     }
 
     #[test]
+    fn partial_translation_requires_explicit_live_choice() {
+        let parse = serde_json::from_str::<TranslationChoice>;
+        assert!(matches!(parse("true"), Ok(TranslationChoice::Finals(true))));
+        assert!(matches!(
+            parse("false"),
+            Ok(TranslationChoice::Finals(false))
+        ));
+        assert!(matches!(parse(r#""live""#), Ok(TranslationChoice::Live)));
+        assert!(parse(r#""other""#).is_err());
+    }
+
+    #[test]
     fn translation_requires_transcription_and_stops_with_the_source() {
         assert!(validate_opt_ins(false, true).is_err());
         assert!(validate_opt_ins(false, false).is_ok());
@@ -1287,7 +1425,7 @@ mod tests {
         slot.start(
             Source::Mic,
             "mic",
-            true,
+            Some(Language::Es),
             true,
             notifier,
             move |_, _, _, _| {
@@ -1297,6 +1435,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(slot.transcript.lock().unwrap().language, Language::Es);
         assert_eq!(
             slot.translation.lock().unwrap().phase,
             TranslationPhase::Active
@@ -1316,9 +1455,14 @@ mod tests {
         let mut meter_only = Slot::default();
         let notifier = Notifier::default();
         meter_only
-            .start(Source::Mic, "mic", false, true, notifier, |_, _, _, _| {
-                Ok(())
-            })
+            .start(
+                Source::Mic,
+                "mic",
+                None,
+                true,
+                notifier,
+                |_, _, _, _| Ok(()),
+            )
             .unwrap();
         assert_eq!(
             meter_only.translation.lock().unwrap().phase,
@@ -1331,9 +1475,14 @@ mod tests {
     fn enabled_worker_start_failure_is_visible_in_transcript() {
         let mut slot = Slot::default();
         let notifier = Notifier::default();
-        slot.start(Source::Mic, "mic", true, false, notifier, |_, _, _, _| {
-            Err("lost")
-        })
+        slot.start(
+            Source::Mic,
+            "mic",
+            Some(Language::En),
+            false,
+            notifier,
+            |_, _, _, _| Err("lost"),
+        )
         .unwrap();
         assert_eq!(
             slot.transcript.lock().unwrap().phase,
@@ -1366,7 +1515,8 @@ mod tests {
                 Source::Mic,
                 "0123456789abcdef",
                 true,
-                true,
+                TranslationChoice::Finals(true),
+                Language::En,
                 token,
                 &mut key,
                 &mut openai_key,
@@ -1390,7 +1540,8 @@ mod tests {
                     Source::Mic,
                     "0123456789abcdef",
                     true,
-                    true,
+                    TranslationChoice::Finals(true),
+                    Language::En,
                     token,
                     &mut key,
                     &mut openai_key,
@@ -1422,7 +1573,7 @@ mod tests {
                 .start(
                     Source::Mic,
                     "mic",
-                    false,
+                    None,
                     false,
                     capture.notifier.clone(),
                     |_, _, _, _| Ok(()),
@@ -1450,7 +1601,8 @@ mod tests {
                 Source::Mic,
                 "0123456789abcdef",
                 false,
-                false,
+                TranslationChoice::Finals(false),
+                Language::En,
                 token,
                 &mut key,
                 &mut openai_key,
@@ -1472,7 +1624,8 @@ mod tests {
                     Source::Mic,
                     "0123456789abcdef",
                     false,
-                    false,
+                    TranslationChoice::Finals(false),
+                    Language::En,
                     token,
                     &mut key,
                     &mut openai_key,

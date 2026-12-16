@@ -1,0 +1,575 @@
+import {
+  Bookmark,
+  Check,
+  ChevronDown,
+  Copy,
+  Layers,
+  MessageSquareText,
+  ArrowUp,
+  PanelRight,
+  RotateCcw,
+  Plus,
+  Send,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+} from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type AssistanceAction,
+  type AssistanceResult,
+  assistanceDisclosure,
+  cancelAssistance,
+  contextFromSegments,
+  createAssistanceTracker,
+  maxAssistanceInput,
+  requestAssistance,
+} from "./assistance";
+import { isRemoteTranscription } from "./audio";
+import { conversation, type Line, target } from "./session";
+import { CaptureIndicators, SessionControls, type SessionProps } from "./SessionControls";
+
+const clock = new Intl.DateTimeFormat("es-CL", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+function Reply({ result }: { result: AssistanceResult }) {
+  const [message, notify] = useState("");
+  const [playing, play] = useState(false);
+  useEffect(() => () => window.speechSynthesis?.cancel(), []);
+  function listen() {
+    const synth = window.speechSynthesis;
+    if (playing) {
+      synth.cancel();
+      play(false);
+      return;
+    }
+    const voice = synth?.getVoices().find((v) => v.localService && /^en[-_]/i.test(v.lang));
+    if (!voice) {
+      notify("No hay una voz inglesa local disponible en macOS.");
+      return;
+    }
+    const speech = new SpeechSynthesisUtterance(result.english);
+    speech.voice = voice;
+    speech.lang = voice.lang;
+    speech.onend = () => play(false);
+    speech.onerror = ({ error }) => {
+      play(false);
+      if (error === "canceled" || error === "interrupted") return;
+      notify("Se interrumpió la reproducción.");
+    };
+    notify("");
+    play(true);
+    synth.speak(speech);
+  }
+  return (
+    <>
+      <p className="speech" lang="en">
+        {result.english}
+      </p>
+      {result.kind === "reply" && <p className="meaning">{result.spanish}</p>}
+      <div className="row actions">
+        <small role="status">{message}</small>
+        <button
+          type="button"
+          className="outline"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(result.english);
+              notify("Copiado");
+            } catch {
+              notify("No se pudo copiar. Selecciona el texto y pulsa ⌘C.");
+            }
+          }}
+        >
+          <Copy /> Copiar
+        </button>
+        <button
+          type="button"
+          className="outline"
+          title="Escuchar en inglés con una voz local"
+          onClick={listen}
+        >
+          {playing ? <Square /> : <Volume2 />}
+          {playing ? "Detener" : "Escuchar"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+type LiveProps = SessionProps & { settings: boolean };
+
+export function LiveSession(props: LiveProps) {
+  return <Conversation key={props.audio.sessionKey} {...props} />;
+}
+
+function Conversation({ settings, ...props }: LiveProps) {
+  const { audio, prefs } = props;
+  const lines = conversation(audio.status);
+  const [current, ...history] = lines;
+  const [marks, mark] = useState<string[]>([]);
+  const [markedOnly, filter] = useState(false);
+  const [compact, setCompact] = useState(() => matchMedia("(max-width: 820px)").matches);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(!compact);
+  const [reading, setReading] = useState(false);
+  const list = useRef<HTMLDivElement>(null);
+  const anchor = useRef<{ item: Element; top: number } | null>(null);
+
+  useEffect(() => {
+    const narrow = matchMedia("(max-width: 820px)");
+    const resize = () => {
+      setCompact(narrow.matches);
+      setSuggestionsOpen(!narrow.matches);
+    };
+    narrow.addEventListener("change", resize);
+    return () => narrow.removeEventListener("change", resize);
+  }, []);
+
+  function followLive() {
+    anchor.current = null;
+    setReading(false);
+    if (list.current) list.current.scrollTop = 0;
+  }
+
+  function rememberPosition() {
+    const pane = list.current;
+    if (!pane?.clientHeight) return;
+    if (pane.scrollTop <= 1) {
+      anchor.current = null;
+      setReading(false);
+      return;
+    }
+    const edge = pane.getBoundingClientRect().top;
+    for (let item = pane.firstElementChild; item; item = item.nextElementSibling) {
+      const rect = item.getBoundingClientRect();
+      if (rect.bottom > edge) {
+        anchor.current = { item, top: rect.top - edge };
+        setReading(true);
+        return;
+      }
+    }
+  }
+
+  // Keep the line being read in place when speech or a late translation arrives above it.
+  useLayoutEffect(() => {
+    const saved = anchor.current;
+    const pane = list.current;
+    if (!saved || !pane?.clientHeight) return;
+    if (!pane.contains(saved.item)) {
+      rememberPosition();
+      return;
+    }
+    const shift =
+      saved.item.getBoundingClientRect().top - pane.getBoundingClientRect().top - saved.top;
+    if (Math.abs(shift) >= 1) pane.scrollTop += shift;
+  });
+  const [selected, select] = useState<Line[]>([]);
+  const [aliases, setAliases] = useState<Record<string, number>>({});
+  const [editing, setEditing] = useState<Line>();
+  const resetDialog = useRef<HTMLDialogElement>(null);
+  const speakerDialog = useRef<HTMLDialogElement>(null);
+  const [resetError, setResetError] = useState(false);
+  function corrected(line: Line) {
+    if (line.speaker === undefined) return line;
+    const speaker = aliases[`${line.speakerScope}:${line.speaker}`] ?? line.speaker;
+    return { ...line, speaker };
+  }
+  const speakers = Array.from(
+    new Set(
+      lines
+        .filter((line) => line.speakerScope === editing?.speakerScope)
+        .flatMap((line) => (line.speaker === undefined ? [] : [line.speaker])),
+    ),
+  ).sort((a, b) => a - b);
+  const [manual, edit] = useState("");
+  const context = contextFromSegments(manual, selected.map(corrected));
+  const [idea, type] = useState("");
+  const [pending, wait] = useState<AssistanceAction>();
+  const [result, show] = useState<AssistanceResult>();
+  const [error, fail] = useState("");
+  const suggestions = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if ((result || error) && suggestions.current) suggestions.current.scrollTop = 0;
+  }, [result, error]);
+  const tracker = useRef(createAssistanceTracker()).current;
+  useEffect(
+    () => () => {
+      void cancelAssistance(tracker);
+    },
+    [tracker],
+  );
+  useEffect(() => {
+    if (!prefs.openai) {
+      void cancelAssistance(tracker);
+      wait(undefined);
+    }
+  }, [prefs.openai, tracker]);
+  function cancel() {
+    void cancelAssistance(tracker);
+    wait(undefined);
+    fail("");
+  }
+  function invalidate(action: AssistanceAction) {
+    if (pending === action) cancel();
+    if (result?.kind === action) show(undefined);
+    fail("");
+  }
+  async function send(action: AssistanceAction, text: string) {
+    if (!prefs.openai) return;
+    if (tracker.active) void cancelAssistance(tracker);
+    wait(action);
+    fail("");
+    show(undefined);
+    const outcome = await requestAssistance(tracker, action, text, undefined, prefs.useProfile);
+    if (!outcome.current) return;
+    wait(undefined);
+    fail(outcome.error ?? "");
+    show(outcome.result);
+  }
+  function renderLine(line: Line, latest = false) {
+    const included = selected.some((item) => item.key === line.key);
+    const marked = marks.includes(line.key);
+    return (
+      <article key={line.key} className={latest ? "current panel" : "past"}>
+        <div className="row">
+          {line.speaker === undefined ? (
+            <strong>{line.source === "mic" ? "Tú" : "Audio del sistema"}</strong>
+          ) : (
+            <button
+              type="button"
+              className="speaker"
+              title="Corregir participante"
+              onClick={() => {
+                setEditing(line);
+                speakerDialog.current?.showModal();
+              }}
+            >
+              <strong>Participante {(corrected(line).speaker ?? line.speaker) + 1}</strong>
+              <ChevronDown size={14} />
+            </button>
+          )}
+          <time>{clock.format(line.time)}</time>
+          <button
+            type="button"
+            className="context-action"
+            title={
+              included
+                ? "Quitar del contexto"
+                : prefs.openai
+                  ? "Añadir al contexto y pedir sugerencia a OpenAI"
+                  : "Añadir al contexto"
+            }
+            aria-pressed={included}
+            onClick={() => {
+              const next = included
+                ? selected.filter((item) => item.key !== line.key)
+                : [...selected, line];
+              const nextContext = contextFromSegments(manual, next.map(corrected));
+              if (!included) setSuggestionsOpen(true);
+              if (!included && [...nextContext].length > maxAssistanceInput) {
+                fail("El contexto supera los 4096 caracteres. Quita alguna intervención.");
+                return;
+              }
+              select(next);
+              if (included || !prefs.openai) invalidate("reply");
+              else void send("reply", nextContext);
+            }}
+          >
+            {included ? <Check /> : <Plus />}
+            {latest && (included ? "En contexto" : "Añadir al contexto")}
+          </button>
+          <button
+            type="button"
+            title="Marcar intervención"
+            aria-pressed={marked}
+            onClick={() =>
+              mark(
+                marked
+                  ? marks.filter((key) => key !== line.key)
+                  : [...marks.filter((key) => lines.some((item) => item.key === key)), line.key],
+              )
+            }
+          >
+            <Bookmark fill={marked ? "currentColor" : "none"} />
+          </button>
+        </div>
+        <p className="speech" lang={line.language}>
+          {line.text}
+        </p>
+        {line.translation && (
+          <p className="meaning" lang={target[line.language]}>
+            {line.translation}
+          </p>
+        )}
+      </article>
+    );
+  }
+  const visible = markedOnly ? history.filter((line) => marks.includes(line.key)) : history;
+  const system = audio.status?.[1];
+  const speech = system?.transcription;
+  const preview =
+    speech?.partial && system?.translation.session === speech.session && system.translation.preview;
+  const draft = preview || speech?.partial || "…";
+  const transcribing = audio.status?.some(({ transcription }) =>
+    isRemoteTranscription(transcription),
+  );
+  return (
+    <section className={suggestionsOpen ? "live split" : "live"}>
+      <div className="toolbar row">
+        <h1>Live Session</h1>
+        <SessionControls {...props} />
+        <button
+          type="button"
+          title="Limpiar conversación y mantener las capturas"
+          onClick={() => {
+            setResetError(false);
+            resetDialog.current?.showModal();
+          }}
+        >
+          <RotateCcw /> Nueva sesión
+        </button>
+        <button
+          type="button"
+          title="Solo marcadas"
+          aria-pressed={markedOnly}
+          onClick={() => {
+            followLive();
+            filter(!markedOnly);
+            if (compact) setSuggestionsOpen(false);
+          }}
+        >
+          <Bookmark fill={markedOnly ? "currentColor" : "none"} />
+        </button>
+        <button
+          type="button"
+          className="toggle-suggestions"
+          aria-expanded={suggestionsOpen}
+          aria-controls="suggestions"
+          onClick={() => setSuggestionsOpen(!suggestionsOpen)}
+        >
+          {compact && suggestionsOpen ? (
+            <>
+              <MessageSquareText /> Conversación
+            </>
+          ) : (
+            <>
+              <PanelRight /> Sugerencias
+            </>
+          )}
+        </button>
+      </div>
+      <dialog
+        ref={resetDialog}
+        aria-labelledby="reset-title"
+        onCancel={(event) => {
+          if (audio.resetting) event.preventDefault();
+        }}
+      >
+        <h2 id="reset-title">¿Empezar una nueva sesión?</h2>
+        <p>
+          Se borrarán el historial, los marcadores, las correcciones de participantes, el contexto y
+          las respuestas. Las capturas activas seguirán funcionando.
+        </p>
+        {resetError && <p role="alert">No se pudo limpiar la sesión. Vuelve a intentarlo.</p>}
+        <button
+          type="button"
+          disabled={audio.resetting}
+          onClick={() => resetDialog.current?.close()}
+        >
+          Cancelar
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={audio.resetting}
+          onClick={async () => {
+            cancel();
+            try {
+              await audio.reset();
+            } catch {
+              setResetError(true);
+            }
+          }}
+        >
+          {audio.resetting ? "Limpiando…" : "Limpiar y continuar"}
+        </button>
+      </dialog>
+      <dialog
+        ref={speakerDialog}
+        aria-labelledby="speaker-title"
+        onClose={() => setEditing(undefined)}
+      >
+        <h2 id="speaker-title">Corregir participante</h2>
+        {editing?.speaker !== undefined && (
+          <>
+            <p>
+              Deepgram identificó esta voz como Participante {editing.speaker + 1}. Elige a quién
+              corresponde para corregir sus intervenciones anteriores y futuras en esta conexión.
+            </p>
+            {speakers.map((speaker) => (
+              <button
+                type="button"
+                key={speaker}
+                aria-pressed={corrected(editing).speaker === speaker}
+                onClick={() => {
+                  setAliases({
+                    ...aliases,
+                    [`${editing.speakerScope}:${editing.speaker}`]: speaker,
+                  });
+                  invalidate("reply");
+                  speakerDialog.current?.close();
+                }}
+              >
+                Participante {speaker + 1}
+                {speaker === editing.speaker ? " (original)" : ""}
+              </button>
+            ))}
+          </>
+        )}
+        <button type="button" onClick={() => speakerDialog.current?.close()}>
+          Cancelar
+        </button>
+      </dialog>
+      <section className="session-feed" aria-label="Conversación">
+        <CaptureIndicators audio={audio} />
+        {speech && isRemoteTranscription(speech) && (
+          <section className="partial" aria-label="Borrador en vivo">
+            <div className="draft-line">
+              <small>Sistema · Borrador</small>
+              <p lang={preview ? target[speech.language] : speech.language} title={draft}>
+                <span>{draft}</span>
+              </p>
+            </div>
+          </section>
+        )}
+        <div className="transcript panel">
+          {current ? (
+            renderLine(current, true)
+          ) : (
+            <article className="current panel">
+              <h2>
+                {transcribing
+                  ? "Esperando la primera intervención…"
+                  : "Tu conversación aparecerá aquí"}
+              </h2>
+              {!transcribing && (
+                <p>
+                  En «Iniciar sesión», elige una fuente y activa la transcripción. Puedes añadir la
+                  traducción antes de iniciar.
+                </p>
+              )}
+            </article>
+          )}
+          <section className="history" aria-label="Historial de conversación">
+            {reading && (
+              <button type="button" onClick={followLive}>
+                <ArrowUp /> Volver a lo último
+              </button>
+            )}
+            <div className="history-list" ref={list} onScroll={rememberPosition}>
+              {visible.length ? (
+                visible.map((line) => renderLine(line))
+              ) : (
+                <p>
+                  {markedOnly
+                    ? "Sin intervenciones anteriores marcadas."
+                    : "Aquí verás las intervenciones anteriores."}
+                </p>
+              )}
+            </div>
+          </section>
+        </div>
+      </section>
+      <aside id="suggestions" hidden={!suggestionsOpen} aria-label="Sugerencias">
+        <section className="suggestion panel" ref={suggestions}>
+          <div className="row">
+            <Sparkles />
+            <h2 className="grow">Respuesta sugerida</h2>
+            {prefs.openai && prefs.useProfile && <small>Perfil activo</small>}
+            <button
+              type="button"
+              title="Limpiar contexto, idea y respuesta"
+              onClick={() => {
+                cancel();
+                select([]);
+                edit("");
+                type("");
+                show(undefined);
+              }}
+            >
+              <Trash2 />
+            </button>
+          </div>
+          {result && !settings && <Reply result={result} />}
+          {error && <p role="alert">{error}</p>}
+          <label className="counter row" htmlFor="reply-context">
+            <Layers /> Contexto: {selected.length + Number(!!manual.trim())}
+          </label>
+          <textarea
+            id="reply-context"
+            rows={3}
+            aria-label="Contexto o pregunta"
+            placeholder="Escribe una pregunta o selecciona intervenciones…"
+            value={context}
+            onChange={(event) => {
+              invalidate("reply");
+              select([]);
+              edit(event.currentTarget.value);
+            }}
+          />
+          <div className="row prompt">
+            {pending ? (
+              <button type="button" className="outline" onClick={cancel}>
+                Generando… Cancelar
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="primary"
+                disabled={!prefs.openai || !context.trim()}
+                onClick={() => void send("reply", context)}
+              >
+                <Sparkles />
+                Sugerir respuesta
+              </button>
+            )}
+            <p>
+              {prefs.openai
+                ? assistanceDisclosure
+                : "Activa OpenAI en Configuración para recibir sugerencias."}
+            </p>
+          </div>
+        </section>
+        <form
+          className="composer row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!pending) void send("idea", idea);
+          }}
+        >
+          <input
+            aria-label="Idea en español"
+            placeholder="Tu idea en español…"
+            value={idea}
+            onChange={(event) => {
+              invalidate("idea");
+              type(event.currentTarget.value);
+            }}
+          />
+          <button
+            className="primary"
+            type="submit"
+            title="Traducir idea al inglés con OpenAI"
+            disabled={!!pending || !idea.trim() || !prefs.openai}
+          >
+            <Send />
+          </button>
+        </form>
+      </aside>
+    </section>
+  );
+}

@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "app_version",
         "set_capture",
         "audio_status",
+        "reset_session",
         "microphone_inputs",
         "system_outputs",
         "credential_status",
@@ -11,6 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "openai_credential_status",
         "save_openai_key",
         "delete_openai_key",
+        "read_profile",
+        "save_profile",
+        "delete_profile",
         "request_assistance",
         "cancel_assistance",
     ]);

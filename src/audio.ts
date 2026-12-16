@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type Source = "mic" | "system";
+export type Language = "es" | "en";
 
 export const phases = {
   idle: "Stopped",
@@ -21,7 +22,7 @@ export const transcriptionPhases = {
 
 export const translationPhases = {
   off: "Translation off",
-  active: "Remote translation active · finalized English text is being sent to OpenAI",
+  active: "Remote translation active · text is being sent to OpenAI",
   failed: "Translation failed",
 };
 
@@ -42,6 +43,9 @@ export interface Meter {
 }
 
 export interface FinalSegment {
+  connection?: number;
+  speaker?: number;
+  captured_at: number;
   id: number;
   text: string;
   start_ms: number;
@@ -49,6 +53,7 @@ export interface FinalSegment {
 }
 
 export interface Transcript {
+  language: Language;
   session: number;
   sequence: number;
   phase: keyof typeof transcriptionPhases;
@@ -66,6 +71,7 @@ export interface TranslatedSegment {
 }
 
 export interface Translation {
+  preview: string | null;
   session: number;
   sequence: number;
   phase: keyof typeof translationPhases;
@@ -178,6 +184,9 @@ function isSegment(value: unknown): value is FinalSegment {
   const s = value as Record<string, unknown>;
   return (
     isCount(s.id) &&
+    (s.connection === undefined || (isCount(s.connection) && s.connection <= 255)) &&
+    (s.speaker === undefined || (isCount(s.speaker) && s.speaker <= 65535)) &&
+    isCount(s.captured_at) && s.captured_at <= 8.64e15 &&
     typeof s.text === "string" &&
     isCount(s.start_ms) &&
     isCount(s.duration_ms)
@@ -189,6 +198,7 @@ function isTranscript(value: unknown): value is Transcript {
   const t = value as Record<string, unknown>;
   return (
     isCount(t.session) &&
+    (t.language === "es" || t.language === "en") &&
     isCount(t.sequence) &&
     typeof t.phase === "string" &&
     Object.hasOwn(transcriptionPhases, t.phase) &&
@@ -216,6 +226,7 @@ function isTranslation(value: unknown): value is Translation {
     isCount(t.sequence) &&
     typeof t.phase === "string" &&
     Object.hasOwn(translationPhases, t.phase) &&
+    (t.preview === null || (t.phase === "active" && typeof t.preview === "string" && t.preview.length > 0)) &&
     Array.isArray(t.segments) &&
     t.segments.every(isTranslatedSegment) &&
     (t.error === null || typeof t.error === "string") &&
@@ -251,8 +262,28 @@ function isEvent(value: unknown, source: Source): value is AudioEvent {
 
 export type Sources = [SourceStatus, SourceStatus];
 
+export function captureHealth({ meter, transcription, translation }: SourceStatus) {
+  if (meter.phase === "failed" || meter.phase === "stalled") return "down";
+  if (meter.phase !== "running") return "pending";
+  if (transcription.phase === "off" && translation.phase === "off") return "local";
+  const listening = transcription.phase === "listening";
+  const translating = translation.phase === "active";
+  if (listening && translating) return "ready";
+  if (listening || translating) return "partial";
+  return transcription.phase === "connecting" || transcription.phase === "reconnecting"
+    ? "pending"
+    : "down";
+}
+
 export async function audioStatus(wait = false): Promise<Sources> {
-  const result = await invoke<unknown>("audio_status", { wait });
+  return parseSources(await invoke<unknown>("audio_status", { wait }));
+}
+
+export async function resetSession(): Promise<Sources> {
+  return parseSources(await invoke<unknown>("reset_session"));
+}
+
+function parseSources(result: unknown): Sources {
   if (
     !Array.isArray(result) ||
     result.length !== 2 ||
@@ -321,21 +352,25 @@ export function setCapture(
   active: boolean,
   selected?: string,
   transcribe = false,
-  translate = false,
+  translate: boolean | "live" = false,
+  language: Language = "en",
 ) {
   if (!active) return invoke<void>("set_capture", { source, active });
   if (!selected || !deviceKey.test(selected)) {
     throw new Error(source === "mic" ? "Select a microphone" : "Select an output");
   }
   if (translate && !transcribe) {
-    throw new Error("Enable English transcription before Spanish translation");
+    throw new Error("Enable transcription before translation");
+  }
+  if (source === "mic" && translate === "live") {
+    throw new Error("Live translation requires system audio");
   }
   return invoke<void>("set_capture", {
     source,
     active,
     [source === "mic" ? "input" : "output"]: selected,
-    ...(transcribe ? { transcribe: true } : {}),
-    ...(transcribe && translate ? { translate: true } : {}),
+    ...(transcribe ? { transcribe: language === "es" ? "es" : true } : {}),
+    ...(transcribe && translate ? { translate } : {}),
   });
 }
 export interface ConsentState {
@@ -482,10 +517,11 @@ export async function applyCaptureChange(
   active: boolean,
   selected: string | undefined,
   intended: boolean,
-  intendedTranslate = false,
+  intendedTranslate: boolean | "live" = false,
+  language: Language = "en",
 ): Promise<ChangeOutcome> {
   try {
-    await setCapture(source, active, selected, intended, intendedTranslate);
+    await setCapture(source, active, selected, intended, intendedTranslate, language);
     return { sources: await audioStatus(), unavailable: false };
   } catch (error) {
     const message = controlErrorMessage(error);

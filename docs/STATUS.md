@@ -1,5 +1,66 @@
 # Project status
 
+## Conversation-first layout
+
+The maintainer approved the compact 116px latest turn. Removed the history heading row and moved the bookmark filter to the toolbar. `pnpm check` passed again (66 frontend, 106 Rust, native build). Manual layout check pending.
+
+The highlighted latest turn and scrollable history share a column. Selecting context opens the suggestions panel with the reply above the context and the idea input below. `pnpm check` passed (66 frontend, 106 Rust, native build) and `git diff --check` passed. jsdom covered reopening suggestions from history. Manual acceptance pending: reading position during incoming translations, long turns and narrow-window switching.
+
+## New conversation without stopping capture
+
+The maintainer reported improved echo cancellation with speakers and incorrect extra speaker labels in a two-person recording. Added connection-scoped participant corrections and **Nueva sesión → Limpiar y continuar**. `pnpm check` passed (65 frontend, 106 Rust, native build), as did `git diff --check`. Synthetic tests covered both active sources, the same provider connection across a clear, late words and translations, stale UI snapshots, corrected history and context. Pending manual check: clear during playback and speak immediately; confirm both sources remain active and correct a misidentified voice. No automated GUI or live provider validation.
+
+## Acoustic echo cancellation and remote speakers — manual acceptance pending
+
+[ADR 0010](adr/0010-echo-and-speakers.md). `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 64 frontend and 103 Rust tests, lint, typecheck, Vite, rustfmt, Clippy, Cargo check and native build. Synthetic delayed playback at 16 kHz passed the residual energy threshold (<25% of unfiltered echo energy) and simultaneous independent signal check after near-end tuning. Synthetic 44.1/48 kHz stereo reference tests checked framing, finite output and sample counts, not acoustic quality. Mocked finals verified three speakers, translation IDs, fallback, history and selected context. No live provider, device or GUI checks.
+
+Manual gate: transcribe both sources using authorized multi-speaker playback over speakers, speak during playback and during pauses, check labels, short replies, drops and latency. Stop each source independently, restart in reverse order and compare with headphones.
+
+## Short speaker echoes
+
+Reproduced the three-word duplicate with synthetic input. Exact three-word turns within one second now keep only the system copy. `pnpm check` passed (62 frontend, 100 Rust, native build). Speaker testing remains manual; no acoustic echo cancellation or speaker identification is enabled.
+
+## Speaker echo follow-up
+
+Three synthetic regressions reproduced duplicate turns with a one-letter suffix difference. Long turns now tolerate one short suffix variation and up to two seconds of finalization skew. All five targeted echo cases passed; `pnpm check` passed (61 frontend, 100 Rust, native build). Pending manual speaker verification. Differently segmented speech can still appear twice.
+
+## PR #6 follow-up — shutdown, profile recovery and speaker echoes
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 57 frontend tests (including React state tests with jsdom and mocked IPC), 100 Rust tests, lint, typecheck, Vite, rustfmt, Clippy, Cargo check and native build. `git diff --check` passed. Synthetic cases cover remote shutdown, profile opt-out, speech cancellation, session isolation, preview failures, promotion and duplicate transcripts. The presentation filter does not perform acoustic echo cancellation. Manual acceptance pending: try speakers with both sources, overlapping speech and intentional repetitions, then check stop/playback in WKWebView. No live providers or devices were exercised.
+
+## Stable live drafts
+
+Only system audio reserves a 22 px live draft line. Microphone turns appear when finalized, with optional finals-only translation. The current turn retains bounded independent scrolling even with just the microphone. `pnpm check` passed (48 frontend, 98 Rust, native build), as did `git diff --check`. Manual check: verify microphone-only and simultaneous capture, pauses and delayed final translations.
+
+## Compact capture indicators and Markdown profile
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed with 48 frontend and 98 Rust tests, lint, typecheck, frontend build, formatting, Clippy, Cargo check and native build. This supersedes the earlier pending build for the Markdown profile. Manual validation of both features remains pending.
+
+## Local Markdown profile — initial static verification
+
+Settings now includes a plain-text Markdown editor, template, opt-in and deletion. See [ADR 0009](adr/0009-local-markdown-profile.md). TypeScript, Biome lint, `git diff --check` and Rust metadata-only type checking of the modules, tests and IPC handlers passed. Validate creation, external edits, stale-save rejection, opt-in, deletion and reply quality with synthetic data. No real profile, GUI or provider was used.
+
+## Live Session history sidebar
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: lint, 46 frontend tests, TypeScript/Vite, formatting, Clippy, 96 Rust tests, Cargo check and native build.
+
+History opens on the right at desktop widths. Its bookmark filter shows marked turns from the in-memory transcript; marking does not add context or request a suggestion. At 820 px or less, the history toggle switches views. `git diff --check` passed. Manual checks pending: read older turns during rapid speech and delayed translations, return to latest, filter bookmarks and add context in both layouts.
+
+## Incremental translation — pending live validation
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: lint, 46 frontend tests, TypeScript/Vite, formatting, Clippy, 96 Rust tests, Cargo check and native build. Synthetic tests reproduced the wait for finalization and head-of-line blocking before the fix. Tests now verify early drafts, correction, exact reuse, consent and independent completion. See [ADR 0008](adr/0008-incremental-translation.md).
+
+Manual: compare live vs finals-only on the same authorized speech, both directions and sources. Check first visible draft versus end of speech, corrections, final pairing, stop/restart and provider usage. No live latency, cost, GUI or device measurements by the agent.
+
+## Meeting overlay — pending manual acceptance
+
+The maintainer approved the visual design. Adding a final now requests an immediate suggestion with the updated context when OpenAI is enabled. Rebuilt with `pnpm check` (45 frontend and 92 Rust tests passed). Manual follow-up: add two segments rapidly and verify only the latest suggestion appears; check real provider latency.
+
+Based on merged PR #5. Live Session and Settings replace the audio test screen. See [ADR 0007](adr/0007-meeting-overlay.md) for the changes to the earlier milestone behavior.
+
+- `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0: Biome, 45 frontend tests, TypeScript/Vite, Rust formatting, Clippy with warnings denied, 92 Rust tests, Cargo check and native custom-protocol build.
+- Manual checks pending: compare both views to the references on light/dark meeting backgrounds; check opacity, resize, title-bar drag, pinning and stopping from Settings. Verify Keychain changes, device selection, one-shot consent on each source, both language directions, bilingual context, cancellation, clipboard and local speech with headphones. No GUI, live provider, credentials or device validation was performed by the agent.
+
 - Working name: Fluent Copilot (availability unverified).
 - Selected direction: Rust + Tauri 2 + React, desktop-first, open-source intent, local installation/BYOK; Rust and English learning.
 - FC-000 (2026-12-15): implemented and accepted by the maintainer. Initial directory contained docs and prompts only; `git status -sb` exited 128 (no Git repository).

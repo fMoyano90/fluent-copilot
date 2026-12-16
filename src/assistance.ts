@@ -32,9 +32,10 @@ export const assistanceErrors = {
 } as const;
 
 export const assistanceDisclosure =
-  "Manual only: nothing is sent when you type, edit or copy a transcript segment, and Fluent Copilot never sends or speaks on your behalf. Pressing Suggest reply sends only the text in the Context/question box off-device to OpenAI at api.openai.com with model gpt-5.4-mini, store:false, no tools and no conversation history. Pressing Turn into English sends only the text in the Spanish idea box the same way. No audio, partial transcript or transcript history is sent. Your OpenAI account's processing and retention terms and charges apply. Requires an OpenAI key saved in the macOS Keychain or an OPENAI_API_KEY environment override. Review every result before using it.";
+  "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste. Al traducir solo se envía tu idea. Aplican cargos y condiciones de retención.";
 
 const knownAssistanceErrors = new Set([
+  "No se pudo leer profile.md. Revisa Mi perfil en Configuración.",
   "No OpenAI API key is available. Save one in the macOS Keychain or set OPENAI_API_KEY.",
   "The OpenAI API key contains invalid characters.",
   "OPENAI_API_KEY is set but empty or invalid. Set a valid key or unset OPENAI_API_KEY to use the saved macOS Keychain key.",
@@ -192,8 +193,15 @@ export function cancelAssistanceRequest(tracker: AssistanceTracker): boolean {
   return hadActive;
 }
 
-export function contextFromTranscriptSegment(segmentText: string): string {
-  return segmentText.trim();
+export function contextFromSegments(
+  manual: string,
+  selected: readonly { text: string; speaker?: number; source?: "mic" | "system" }[],
+): string {
+  const turns = selected.map(({ text, speaker, source }) => {
+    if (source === "mic") return `You: ${text}`;
+    return speaker === undefined ? text : `Participant ${speaker + 1}: ${text}`;
+  });
+  return [manual, ...turns].filter(Boolean).join("\n");
 }
 
 export interface AssistanceOutcome {
@@ -207,6 +215,7 @@ export async function requestAssistance(
   action: AssistanceAction,
   text: string,
   entropy: RequestIdEntropy = cryptoRequestIdEntropy,
+  includeProfile = false,
 ): Promise<AssistanceOutcome> {
   const invalid = validateAssistanceInput(action, text);
   if (invalid) return { current: true, error: invalid };
@@ -216,6 +225,7 @@ export async function requestAssistance(
       requestId,
       action,
       text,
+      ...(action === "reply" && includeProfile ? { includeProfile: true } : {}),
     });
     if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
     const result = action === "reply" ? parseAssistanceReply(data) : parseAssistanceIdea(data);

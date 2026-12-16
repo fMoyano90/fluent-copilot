@@ -1,0 +1,9 @@
+# ADR 0010 — Local echo cancellation and remote speaker turns
+
+Use Sonora 0.3.0 (BSD-3-Clause), a Rust WebRTC AEC3 port, on the existing capture workers. CPAL callbacks still only enqueue. A shared processor consumes mono 10 ms frames at independent device rates, with four frames of microphone lookahead for the reference. Only opted-in transcription streams attach. Dropping either stream releases the processor. Rates without whole 10 ms frames bypass AEC. Neither meter-only capture nor single-source transcription opens another device. No additional audio is sent or persisted.
+
+System transcription alone requests `diarize_model=latest` on Deepgram's streaming endpoint. Group contiguous words by speaker after finalization, deduplicate by the original result timing and use distinct segment IDs for translation. Preserve the original text if labeling is unavailable or malformed. Speaker numbers are connection-local estimates, not identities. Do not compare IDs across connections or sources.
+
+Keep the presentation filter as a fallback. Compare microphone speech against each remote turn and the combined text of turns finalized together. Never remove a remote turn. One- and two-word replies remain visible. This avoids muting the microphone during overlapping speech; it cannot guarantee separation when voices overlap or when playback is transcribed differently.
+
+Conversation lifetime is independent of capture lifetime. `reset_session` clears both sources' conversation data while preserving device workers, AEC, provider connections and consent. Use the sent-audio cursor for late Deepgram words, translation sequence and preview epoch for late translations, and a fresh React conversation for UI state. A reset does not erase the remote diarizer's connection-local model. Manual speaker corrections apply to one raw label, scoped to the capture session and connection, and expire on conversation reset. Do not force a guessed two-person mapping.

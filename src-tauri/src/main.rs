@@ -7,6 +7,8 @@ mod audio;
 #[cfg(target_os = "macos")]
 mod credentials;
 #[cfg(target_os = "macos")]
+mod profile;
+#[cfg(target_os = "macos")]
 mod transcription;
 #[cfg(target_os = "macos")]
 mod translation;
@@ -35,12 +37,16 @@ fn main() -> tauri::Result<()> {
             audio::system::system_outputs,
             audio::set_capture,
             audio::audio_status,
+            audio::reset_session,
             credentials::credential_status,
             credentials::save_deepgram_key,
             credentials::delete_deepgram_key,
             credentials::openai_credential_status,
             credentials::save_openai_key,
             credentials::delete_openai_key,
+            profile::read_profile,
+            profile::save_profile,
+            profile::delete_profile,
             assistance::request_assistance,
             assistance::cancel_assistance
         ])

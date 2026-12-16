@@ -6,6 +6,23 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Live Session keeps the latest turn in a compact purple row above scrollable history, with matching text sizes. Suggestions, context and idea input share a collapsible side panel.
+- **Nueva sesión** clears conversation data and assistance without stopping active sources, echo cancellation, transcription or translation.
+- Correct a participant number from any remote turn. Corrections apply to that voice's history, future turns and selected context within its connection.
+- Local Sonora AEC3 echo cancellation before microphone transcription when both sources are transcribed. System audio remains unchanged.
+- Deepgram speaker diarization for system audio: separate turns, translations and participant labels in history and selected reply context. Text fallback also matches echoes spanning a split final.
+- Suppress likely speaker echoes across sources, including identical three-word turns within one second and long turns with a small word-ending difference and up to two seconds of skew.
+- Keep polling through remote shutdown, guard translation session IDs, and handle intentional playback stops quietly.
+- Allow profile opt-out even when the local file is missing or unreadable. Serialize profile edits and skip stale temporary files.
+- Deduplicate final translation requests after exact draft promotion.
+- Stable Live Session layout with a single system audio draft and a fixed-height current turn. Microphone translation is optional and finals-only.
+- Compact single-row microphone and system indicators with service health icons. Open the session controls for signal, vendor status, errors and latency.
+- Local Markdown profile with an editable CV template in Settings. Opt in to include it in English reply suggestions; translations never use it.
+- Live Session history now opens on the right with independent scrolling, reading-position preservation and a jump back to the latest turn. Narrow windows use a history toggle.
+- Optional live translation of partial speech with replaceable drafts, exact-match reuse and two concurrent final translations per source. Finals-only translation remains available.
+- Adding a finalized segment to context immediately requests a suggestion when OpenAI is enabled. Further additions replace the pending request with the updated context.
+- Translucent macOS meeting window with adjustable opacity, always-on-top control, Spanish Live Session and Settings views, device preferences and independent per-start consent.
+- Spanish-to-English live transcription and translation alongside English-to-Spanish. Timestamped conversation, in-memory bookmarks, editable multi-segment context, copy and optional local English playback for manual suggestions.
 - Desktop shell with a native version command, response validation and error handling.
 - Verified desktop audio feasibility on one Intel Mac: independent microphone and system audio capture, simultaneous capture and device release (FC-POC-001).
 - Local microphone capture with input selection, macOS permission handling, visible level meter, bounded native queue with dropped-frame counts and recovery guidance for permission or device failures (FC-010).
