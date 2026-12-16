@@ -502,6 +502,50 @@ meter {
   border: 1px solid var(--line);
   border-radius: 9px;
 }
+.session-context {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.session-context-heading {
+  gap: 6px;
+  color: #dfceff;
+}
+.session-context-heading > svg {
+  color: var(--accent);
+}
+.session-context-heading label {
+  font-size: 13px;
+  font-weight: 500;
+}
+.session-context textarea {
+  flex-grow: 0;
+  margin-top: 8px;
+  min-height: 42px;
+}
+.session-context-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64efba;
+  background: #14402f;
+  padding: 1px 8px;
+  border-radius: 10px;
+}
+.session-context-badge.over {
+  color: #ffc1cb;
+  background: #401b2bf5;
+}
+.session-context-meta {
+  margin-top: 6px;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.session-context-meta .session-context-badge {
+  margin-right: auto;
+}
+.session-context-meta .session-context-over {
+  color: #ffc1cb;
+}
 .prompt p {
   font-size: 12px;
   max-width: 60ch;

@@ -13,7 +13,9 @@ import {
   Send,
   Sparkles,
   Square,
+  Target,
   Volume2,
+  X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -25,6 +27,7 @@ import {
   contextFromSegments,
   createAssistanceTracker,
   maxAssistanceInput,
+  maxSessionContext,
   requestAssistance,
 } from "./assistance";
 import { isRemoteTranscription } from "./audio";
@@ -195,6 +198,10 @@ function Conversation({ settings, ...props }: LiveProps) {
   ).sort((a, b) => a - b);
   const [manual, edit] = useState("");
   const context = contextFromSegments(manual, selected.map(corrected));
+  const [sessionContext, setSessionContext] = useState("");
+  const sessionLength = [...sessionContext].length;
+  const overSessionContext = sessionLength > maxSessionContext;
+  const sessionActive = sessionContext.trim() !== "";
   const [idea, type] = useState("");
   const [mode, setMode] = useState<"idea" | "draft">("idea");
   const [pending, wait] = useState<AssistanceAction>();
@@ -229,11 +236,24 @@ function Conversation({ settings, ...props }: LiveProps) {
   }
   async function send(action: AssistanceAction, text: string) {
     if (!prefs.openai) return;
+    if (action === "reply" && overSessionContext) {
+      fail(
+        `El contexto de sesión supera los ${maxSessionContext} caracteres. Acórtalo antes de pedir una respuesta.`,
+      );
+      return;
+    }
     if (tracker.active) void cancelAssistance(tracker);
     wait(action);
     fail("");
     show(undefined);
-    const outcome = await requestAssistance(tracker, action, text, undefined, prefs.useProfile);
+    const outcome = await requestAssistance(
+      tracker,
+      action,
+      text,
+      undefined,
+      prefs.useProfile,
+      sessionContext,
+    );
     if (!outcome.current) return;
     wait(undefined);
     fail(outcome.error ?? "");
@@ -380,8 +400,9 @@ function Conversation({ settings, ...props }: LiveProps) {
       >
         <h2 id="reset-title">¿Empezar una nueva sesión?</h2>
         <p>
-          Se borrarán el historial, los marcadores, las correcciones de participantes, el contexto y
-          las respuestas. Las capturas activas seguirán funcionando.
+          Se borrarán el historial, los marcadores, las correcciones de participantes, la pregunta,
+          las intervenciones seleccionadas, el contexto de sesión y las respuestas. Las capturas
+          activas seguirán funcionando.
         </p>
         {resetError && <p role="alert">No se pudo limpiar la sesión. Vuelve a intentarlo.</p>}
         <button
@@ -515,7 +536,7 @@ function Conversation({ settings, ...props }: LiveProps) {
             </label>
             <button
               type="button"
-              title="Borra el contexto, la idea y la respuesta. Conserva tu perfil y la conversación."
+              title="Borra el contexto, la idea y la respuesta. Conserva tu perfil, el contexto de sesión y la conversación."
               disabled={!context && !idea && !result && !pending && !error}
               onClick={() => {
                 cancel();
@@ -549,7 +570,7 @@ function Conversation({ settings, ...props }: LiveProps) {
               <button
                 type="button"
                 className="primary"
-                disabled={!prefs.openai || !context.trim()}
+                disabled={!prefs.openai || !context.trim() || overSessionContext}
                 onClick={() => void send("reply", context)}
               >
                 <Sparkles />
@@ -558,6 +579,63 @@ function Conversation({ settings, ...props }: LiveProps) {
             )}
             {!prefs.openai && <p>Activa OpenAI en Configuración para recibir sugerencias.</p>}
           </div>
+          <section className="session-context" aria-label="Contexto de sesión">
+            <div className="row session-context-heading">
+              <Target />
+              <label className="grow row" htmlFor="session-context">
+                Contexto de sesión
+                {sessionActive && !overSessionContext && (
+                  <span className="session-context-badge">Activo</span>
+                )}
+              </label>
+              <button
+                type="button"
+                title="Borra solo el contexto de sesión"
+                aria-label="Borrar contexto de sesión"
+                disabled={!sessionContext}
+                onClick={() => {
+                  setSessionContext("");
+                  invalidate("reply");
+                }}
+              >
+                <X />
+              </button>
+            </div>
+            <textarea
+              id="session-context"
+              rows={2}
+              aria-label="Contexto de sesión"
+              aria-invalid={overSessionContext || undefined}
+              aria-describedby={
+                overSessionContext
+                  ? "session-context-limit session-context-error"
+                  : "session-context-limit"
+              }
+              placeholder="Objetivo o antecedentes temporales de esta reunión…"
+              value={sessionContext}
+              onChange={(event) => {
+                invalidate("reply");
+                setSessionContext(event.currentTarget.value);
+              }}
+            />
+            <div className="row session-context-meta">
+              {overSessionContext && (
+                <small
+                  id="session-context-error"
+                  className="session-context-badge over"
+                  role="alert"
+                >
+                  Supera los {maxSessionContext} caracteres
+                </small>
+              )}
+              <small
+                id="session-context-limit"
+                className={overSessionContext ? "session-context-over" : undefined}
+              >
+                {sessionLength} / {maxSessionContext}
+              </small>
+            </div>
+          </section>
         </section>
         <form
           className="composer"

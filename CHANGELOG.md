@@ -6,6 +6,7 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Optional, temporary session context in Live Session: an editable, memory-only note (up to 2,048 code points including spaces) sent to OpenAI only with manual reply suggestions, including the one triggered when adding a finalized turn, and never with translation or idea/draft wording. **Limpiar contexto** preserves it; its own clear action or **Nueva sesión** discards it (FC-050).
 - Test English playback and open macOS voice settings from Settings. Use local macOS speech when the WebView cannot find an English voice.
 - Move copy and playback into the suggestion heading. Show OpenAI usage details on hover, focus or click and let the context field expand into available space.
 - Give the current turn up to 164px for multiline translations and float **Volver a lo último** over scrolled history.
