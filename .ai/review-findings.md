@@ -8,3 +8,5 @@
 2026-12-16 | PR #7 | Native stop could arrive before playback registration and be lost | src-tauri/src/speech.rs
 2026-12-16 | FC-041 | A microphone restart could expose an old system question as new when using the mixed conversation feed; fixed by tracking system finals only | src/LiveSession.tsx
 2026-12-16 | FC-041 | Listening-to-listening system session changes could retain automatic consent; fixed by binding opt-in to the transcription session | src/LiveSession.tsx
+2026-12-16 | FC-042 | A microphone reconnect within the same capture session retained permission to include microphone turns in automatic replies | src/LiveSession.tsx
+2026-12-16 | PR #10 | A pre-opt-in system turn stopped the mixed history scan and dropped eligible microphone turns with earlier timestamps; filter each source independently | src/session.ts

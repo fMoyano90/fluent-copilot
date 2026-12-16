@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { RecentConversation } from "./session";
 
 export type AssistanceAction = "reply" | "idea" | "draft";
 export type AssistanceField = "context" | "idea";
@@ -49,7 +50,10 @@ export const assistanceDisclosure =
   "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste y el contexto de sesión si lo escribiste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
 
 export const autoSuggestDisclosure =
-  "Envía a OpenAI cada pregunta nueva del audio del sistema que termine en «?» (solo texto finalizado), con tu perfil si está activo y el contexto de sesión si lo escribiste. Aplican cargos y condiciones de retención de OpenAI.";
+  "Envía a OpenAI cada pregunta nueva del audio del sistema que termine en «?» (solo texto finalizado), junto con hasta 10 intervenciones anteriores y un máximo de 3000 caracteres, tu perfil si está activo y el contexto de sesión si lo escribiste. Aplican cargos y condiciones de retención de OpenAI.";
+
+export const includeMicDisclosure =
+  "Envía a OpenAI solo las transcripciones finalizadas de tu micrófono a partir de que marques esta opción; no hay envío continuo y solo viajan cuando se genera una sugerencia automática. Al desmarcarla, detener o reiniciar el micrófono se descarta el consentimiento. Aplican cargos y condiciones de retención de OpenAI.";
 
 const knownAssistanceErrors = new Set([
   "No se pudo leer profile.md. Revisa Mi perfil en Configuración.",
@@ -241,6 +245,7 @@ export async function requestAssistance(
   entropy: RequestIdEntropy = cryptoRequestIdEntropy,
   includeProfile = false,
   sessionContext = "",
+  recentConversation?: RecentConversation,
 ): Promise<AssistanceOutcome> {
   const invalid = validateAssistanceInput(action, text);
   if (invalid) return { current: true, error: invalid };
@@ -254,6 +259,7 @@ export async function requestAssistance(
       text,
       ...(action === "reply" && includeProfile ? { includeProfile: true } : {}),
       ...(action === "reply" && sessionContext.trim() ? { sessionContext } : {}),
+      ...(action === "reply" && recentConversation?.turns.length ? { recentConversation } : {}),
     });
     if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
     const result = action === "reply" ? parseAssistanceReply(data) : parseAssistanceIdea(data);
