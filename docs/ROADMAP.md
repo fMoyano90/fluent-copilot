@@ -1,6 +1,6 @@
 # Roadmap — one active task at a time
 
-**Current gate: [MVP stabilization](STATUS.md#mvp-stabilization).** PRs #1–#7 are merged (`ba3e86b`); the stabilization follow-up needs manual acceptance. FC-050 is now the active task. The table follows the approved execution order; milestone numbers are stable identifiers.
+**Current gate: [FC-041 — optional auto suggestions](STATUS.md#fc-041--optional-auto-suggestions).** PRs #1–#8 are merged (`5dbc5f4`); FC-050 merged in PR #8. FC-041 is the active task. The table follows the approved execution order; milestone numbers are stable identifiers.
 
 | ID | Scope | Gate / evidence |
 |---|---|---|
@@ -15,8 +15,8 @@
 | FC-030 | Live English-Spanish translation | Merged in PR #4; maintainer confirmed local `pnpm check` passed and live translation works. Perceived delay is noticeable for real-time use and optimization is deferred; the current latency metric starts at final enqueue and future measurement should distinguish speech-to-final from final-to-Spanish latency. 20 synthetic exploratory examples/criteria remain in [FC-030](STATUS.md#fc-030--live-english-spanish-translation); no assumption that every example or remaining manual scenario was tested, and remote CI runner-capacity cancellations stay separate |
 | FC-040 | Manual suggestions and Spanish idea to English | PR #5, Live Session PR #6 and follow-up PR #7 merged. Adding a turn explicitly requests a reply; draft mode and native playback are merged. |
 | MVP | Consolidation and adversarial review | Verify fixes, device restart, clear during speech, playback cancellation and sustained use on the maintainer's Mac. |
-| FC-050 | Session-specific context | **Active task.** Optional, temporary, editable session context in Live Session, bounded to 2,048 code points (spaces count); sent only with manual reply and when adding a turn, independent of the 4,096-character question/turns; separate opt-in profile; no automatic history. **Limpiar contexto** preserves it, a separate clear or **Nueva sesión** discards it, and idea/draft are excluded. |
-| FC-041 | Optional auto suggestions | No duplicate suggestions, opt-in, manual fallback and measured latency |
+| FC-050 | Session-specific context | Merged in PR #8. Optional, temporary, editable session context in Live Session, bounded to 2,048 code points (spaces count); sent only with reply suggestions (manual, or automatic when that opt-in is enabled) and when adding a turn, independent of the 4,096-character question/turns; separate opt-in profile; no automatic history. **Limpiar contexto** preserves it, a separate clear or **Nueva sesión** discards it, and idea/draft are excluded. |
+| FC-041 | Optional auto suggestions | **Active task.** Temporary opt-in off by default; auto reply for new finalized system questions ending `?` after an 800 ms debounce; manual priority/fallback and a single-sample latency that includes the debounce; no duplicate suggestions and no new backend. |
 | Performance | Latency and cost | Compare speech-to-final, final-to-translation, request-to-suggestion and per-session usage without logging content. |
 | FC-060 | English Coach | Voice roleplay, feedback, assistance levels and user learning validation |
 | FC-065 | Windows compatibility | Actual supported Windows host, WASAPI loopback and packaging tests; no unsupported claims |

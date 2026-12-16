@@ -40,6 +40,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root.unmount());
   document.body.replaceChildren();
   localStorage.clear();
@@ -755,3 +756,437 @@ test("editing session context cancels a pending reply and ignores its late resul
   await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
   expect(document.querySelector(".suggestion .speech")).toBeNull();
 });
+
+// FC-041 auto suggestions. The production renders an accessible checkbox named
+// "Sugerencias automáticas" (aria-label or wrapping label) in the suggestions
+// panel. It observes only NEW system finals, debounces 800 ms, and reports the
+// measured latency in milliseconds in the panel after a successful reply.
+function autoSuggestions(): HTMLInputElement {
+  const box = Array.from(
+    document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+  ).find(
+    (input) =>
+      input.getAttribute("aria-label") === "Sugerencias automáticas" ||
+      input.closest("label")?.textContent?.trim() === "Sugerencias automáticas",
+  );
+  if (!box) throw new Error("Missing 'Sugerencias automáticas' checkbox");
+  return box;
+}
+
+function finalQuestion(id: number, text: string): audio.FinalSegment {
+  return { id, text, start_ms: 0, duration_ms: 500, captured_at: id * 1000 };
+}
+
+function listeningStatus(
+  sequence: number,
+  finals: audio.FinalSegment[] = [],
+  partial: string | null = null,
+): audio.SourceStatus {
+  return {
+    ...idle,
+    meter: { ...idle.meter, phase: "running", sequence },
+    transcription: {
+      ...idle.transcription,
+      phase: "listening",
+      sequence,
+      partial,
+      finals,
+    },
+  };
+}
+
+function newSession(
+  sequence: number,
+  phase: "connecting" | "listening",
+): audio.SourceStatus {
+  return {
+    ...idle,
+    meter: { ...idle.meter, session: 2, phase: "running", sequence },
+    transcription: {
+      ...idle.transcription,
+      session: 2,
+      phase,
+      sequence,
+      partial: null,
+      finals: [],
+    },
+    translation: { ...idle.translation, session: 2 },
+  };
+}
+
+function requestCalls() {
+  return vi
+    .mocked(invoke)
+    .mock.calls.filter(([name]) => name === "request_assistance");
+}
+
+test("auto suggestions default off and enable only while system transcription listens", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  const idleBox = autoSuggestions();
+  expect(idleBox.checked).toBe(false);
+  expect(idleBox.disabled).toBe(true);
+
+  await act(async () => emit([idle, listeningStatus(1)]));
+  const box = autoSuggestions();
+  expect(box.disabled).toBe(false);
+  expect(box.checked).toBe(false);
+  await act(async () => box.click());
+  expect(box.checked).toBe(true);
+});
+
+test("auto suggestions stay disabled without OpenAI", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen prefs={{ ...defaults, openai: false }} />));
+  await act(async () => emit([idle, listeningStatus(1)]));
+  expect(autoSuggestions().disabled).toBe(true);
+  expect(autoSuggestions().checked).toBe(false);
+});
+
+test("enabling auto suggestions never replays pre-existing finals", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    await act(async () =>
+      emit([idle, listeningStatus(1, [finalQuestion(1, "Earlier question?")])]),
+    );
+    await act(async () => autoSuggestions().click());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a newer mic line hiding an older system question at enable is not sent after the mic session changes", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+  await act(async () => root.render(<Screen />));
+  await act(async () =>
+    emit([
+      listeningStatus(1, [finalQuestion(2, "Okay")]),
+      listeningStatus(1, [finalQuestion(1, "System question?")]),
+    ]),
+  );
+  await act(async () => autoSuggestions().click());
+  await act(async () =>
+    emit([
+      newSession(2, "listening"),
+      listeningStatus(1, [finalQuestion(1, "System question?")]),
+    ]),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(900);
+  });
+  expect(requestCalls()).toHaveLength(0);
+});
+
+test("only a new trimmed system question triggers after the debounce", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+
+    // A microphone question is ignored.
+    await act(async () =>
+      emit([listeningStatus(2, [finalQuestion(1, "Mic question?")]), listeningStatus(1)]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    // A partial and a statement are ignored.
+    await act(async () => emit([idle, listeningStatus(2, [], "A partial question?")]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    await act(async () =>
+      emit([idle, listeningStatus(3, [finalQuestion(2, "Just a statement.")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    expect(requestCalls()).toHaveLength(0);
+
+    await act(async () =>
+      emit([idle, listeningStatus(4, [finalQuestion(3, "  What's next?  ")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(799);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the latest question wins and repeats or late translations do not duplicate", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "First question?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    await act(async () =>
+      emit([idle, listeningStatus(3, [finalQuestion(2, "Second question?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(799);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(requestCalls()[0][1]).toEqual(
+      expect.objectContaining({ action: "reply", text: "Second question?" }),
+    );
+
+    // Re-emitting the same final after a late translation must not trigger again.
+    await act(async () =>
+      emit([idle, listeningStatus(4, [finalQuestion(2, "Second question?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    expect(requestCalls()).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a new mic line during the debounce neither cancels nor restarts it", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([idle, listeningStatus(1)]));
+  await act(async () => autoSuggestions().click());
+  await act(async () =>
+    emit([idle, listeningStatus(2, [finalQuestion(1, "System question?")])]),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(400);
+  });
+  await act(async () =>
+    emit([
+      listeningStatus(3, [finalQuestion(2, "Okay")]),
+      listeningStatus(2, [finalQuestion(1, "System question?")]),
+    ]),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(400);
+  });
+  expect(requestCalls()).toHaveLength(1);
+  expect(requestCalls()[0][1]).toEqual(
+    expect.objectContaining({ action: "reply", text: "System question?" }),
+  );
+});
+
+test("auto reply carries the session context and profile consent", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen prefs={{ ...defaults, useProfile: true }} />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => typeInto(sessionField(), "Planning sprint"));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "What's next?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(invoke).toHaveBeenCalledWith("request_assistance", {
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+      sessionContext: "Planning sprint",
+      includeProfile: true,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("editing manual context turns auto off, cancels the debounce and keeps manual replies working", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Manual", spanish: "Manual" });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
+    );
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+    expect(autoSuggestions().checked).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    await click("Sugerir respuesta");
+    expect(invoke).toHaveBeenCalledWith(
+      "request_assistance",
+      expect.objectContaining({ action: "reply", text: "Manual question" }),
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an in-flight auto reply is cancelled on manual edit and its late result is ignored", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let finish!: (value: unknown) => void;
+    const late = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(invoke).mockImplementation((name) => {
+      if (name === "cancel_assistance") return Promise.resolve(null);
+      if (name === "request_assistance") return late;
+      return Promise.resolve(null);
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(invoke).toHaveBeenCalledWith(
+      "request_assistance",
+      expect.objectContaining({ text: "Auto question?" }),
+    );
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Manual"));
+    expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+    expect(autoSuggestions().checked).toBe(false);
+    await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed auto suggestion turns itself off", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockImplementation((name) =>
+      name === "request_assistance"
+        ? Promise.reject("OpenAI reported insufficient credits. Check your OpenAI plan and billing.")
+        : Promise.resolve(null),
+    );
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(800);
+    });
+    expect(autoSuggestions().checked).toBe(false);
+    expect(document.querySelector("#suggestions [role=alert]")?.textContent).toContain(
+      "insufficient credits",
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a successful auto suggestion reports latency including the 800 ms debounce", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  let finish!: (value: unknown) => void;
+  const pending = new Promise<unknown>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(invoke).mockImplementation((name) =>
+    name === "request_assistance" ? pending : Promise.resolve(null),
+  );
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([idle, listeningStatus(1)]));
+  await act(async () => autoSuggestions().click());
+  await act(async () =>
+    emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(800);
+  });
+  expect(invoke).toHaveBeenCalledWith("request_assistance", expect.anything());
+  await act(async () =>
+    finish({ kind: "reply", english: "Auto answer", spanish: "Respuesta" }),
+  );
+  const indicator = document.querySelector("#suggestions .auto-indicator")?.textContent ?? "";
+  expect(Number(indicator.match(/\d+/)?.[0])).toBeGreaterThanOrEqual(800);
+});
+
+const loseStateScenarios = [
+  {
+    name: "audio becomes unavailable",
+    lose: () => act(async () => emit(null)),
+    recover: () => act(async () => emit([idle, listeningStatus(3)])),
+  },
+  {
+    name: "system session changes",
+    lose: () => act(async () => emit([idle, newSession(3, "connecting")])),
+    recover: () => act(async () => emit([idle, newSession(4, "listening")])),
+  },
+  {
+    name: "system session id changes while staying listening",
+    lose: () => act(async () => emit([idle, newSession(3, "listening")])),
+    recover: () => act(async () => emit([idle, newSession(4, "listening")])),
+  },
+  {
+    name: "entering Settings",
+    lose: () => act(async () => root.render(<Screen background />)),
+    recover: () => act(async () => root.render(<Screen />)),
+  },
+];
+
+test.each(loseStateScenarios)(
+  "losing state ($name) turns auto off, discards the scheduled send and never re-arms",
+  async ({ lose, recover }) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
+    );
+    expect(autoSuggestions().checked).toBe(true);
+
+    await lose();
+    expect(autoSuggestions().checked).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+
+    await recover();
+    expect(autoSuggestions().checked).toBe(false);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+  },
+);

@@ -17,18 +17,21 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type AssistanceAction,
   type AssistanceResult,
   actionUsesField,
   assistanceDisclosure,
+  autoSuggestDebounceMs,
+  autoSuggestDisclosure,
   cancelAssistance,
   contextFromSegments,
   createAssistanceTracker,
   maxAssistanceInput,
   maxSessionContext,
   requestAssistance,
+  finalizedQuestion,
 } from "./assistance";
 import { isRemoteTranscription } from "./audio";
 import { conversation, type Line, target } from "./session";
@@ -110,6 +113,14 @@ function ReplyActions({ result }: { result: AssistanceResult }) {
     </>
   );
 }
+
+type AutoPhase = "armed" | "waiting" | "generating";
+interface AutoState {
+  on: boolean;
+  phase: AutoPhase;
+  latencyMs: number | null;
+}
+const AUTO_OFF: AutoState = { on: false, phase: "armed", latencyMs: null };
 
 type LiveProps = SessionProps & { settings: boolean };
 
@@ -212,19 +223,160 @@ function Conversation({ settings, ...props }: LiveProps) {
     if ((result || error) && suggestions.current) suggestions.current.scrollTop = 0;
   }, [result, error]);
   const tracker = useRef(createAssistanceTracker()).current;
+  // FC-041 optional auto suggestions: opt-in, default off, no persistence, manual priority.
+  // Observe ONLY the original system finals (not the mixed transcript), keyed by the system
+  // transcription session id and the latest final id of that session.
+  const systemTranscript = audio.status?.[1]?.transcription;
+  const systemSession = systemTranscript?.session;
+  const systemFinals = systemTranscript?.finals;
+  const lastSystemFinal = systemFinals?.[systemFinals.length - 1];
+  const lastFinalId = lastSystemFinal?.id;
+  const lastFinalQuestion = finalizedQuestion(lastSystemFinal);
+  const [auto, setAuto] = useState<AutoState>(AUTO_OFF);
+  const autoRef = useRef<AutoState>(AUTO_OFF);
+  const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoSession = useRef<number | null>(null);
+  const autoMaxId = useRef<number>(-1);
+  const requestKind = useRef<"manual" | "auto" | null>(null);
+  const fireState = useRef({
+    openai: prefs.openai,
+    useProfile: prefs.useProfile,
+    sessionContext,
+  });
+  useEffect(() => {
+    fireState.current = {
+      openai: prefs.openai,
+      useProfile: prefs.useProfile,
+      sessionContext,
+    };
+  });
+  const updateAuto = useCallback((next: AutoState) => {
+    autoRef.current = next;
+    setAuto(next);
+  }, []);
+  const turnOffAuto = useCallback(() => {
+    updateAuto(AUTO_OFF);
+    if (autoTimer.current) {
+      clearTimeout(autoTimer.current);
+      autoTimer.current = null;
+    }
+    if (requestKind.current === "auto") {
+      requestKind.current = null;
+      void cancelAssistance(tracker);
+    }
+  }, [tracker, updateAuto]);
+  function enableAuto() {
+    // Never backfill: only finals after the current system final are observed.
+    autoSession.current = systemSession ?? null;
+    autoMaxId.current = lastFinalId ?? -1;
+    updateAuto({ on: true, phase: "armed", latencyMs: null });
+  }
+  const fireAuto = useCallback(
+    (question: string, at: number) => {
+      if (!autoRef.current.on || !fireState.current.openai) return;
+      if (requestKind.current === "manual") return;
+      requestKind.current = "auto";
+      if (tracker.active) void cancelAssistance(tracker);
+      updateAuto({ on: true, phase: "generating", latencyMs: null });
+      fail("");
+      show(undefined);
+      void (async () => {
+        const outcome = await requestAssistance(
+          tracker,
+          "reply",
+          question,
+          undefined,
+          fireState.current.useProfile,
+          fireState.current.sessionContext,
+        );
+        if (!outcome.current) return;
+        requestKind.current = null;
+        if (outcome.error) {
+          fail(outcome.error);
+          turnOffAuto();
+        } else {
+          fail("");
+          show(outcome.result);
+          updateAuto({
+            on: true,
+            phase: "armed",
+            latencyMs: Math.max(0, Math.round(performance.now() - at)),
+          });
+        }
+      })();
+    },
+    [tracker, updateAuto, turnOffAuto],
+  );
+  const scheduleAutoTimer = useCallback(
+    (question: string, at: number) => {
+      if (autoTimer.current) clearTimeout(autoTimer.current);
+      autoTimer.current = setTimeout(() => {
+        autoTimer.current = null;
+        fireAuto(question, at);
+      }, autoSuggestDebounceMs);
+    },
+    [fireAuto],
+  );
+  const systemListening = systemTranscript?.phase === "listening";
+  const systemStopping = audio.info("system").stopping;
+  const autoAllowed =
+    systemListening &&
+    prefs.openai &&
+    suggestionsOpen &&
+    !settings &&
+    !audio.unavailable &&
+    !systemStopping &&
+    !audio.resetting &&
+    !pending &&
+    !overSessionContext;
+  // Invalidate synchronously (before paint and before any queued timer fires)
+  // when the opt-in conditions drop or the system transcription session changes.
+  useLayoutEffect(() => {
+    if (!autoRef.current.on) return;
+    if (!autoAllowed) turnOffAuto();
+    else if (autoSession.current !== systemSession) turnOffAuto();
+  }, [autoAllowed, systemSession, turnOffAuto]);
+  useEffect(() => {
+    if (!autoRef.current.on) return;
+    if (systemSession !== autoSession.current) return;
+    if (lastFinalId === undefined) return;
+    if (lastFinalId <= autoMaxId.current) return;
+    autoMaxId.current = lastFinalId;
+    // A newer system final supersedes any pending auto work (waiting or in flight).
+    if (requestKind.current === "auto") {
+      requestKind.current = null;
+      void cancelAssistance(tracker);
+    }
+    if (autoTimer.current) {
+      clearTimeout(autoTimer.current);
+      autoTimer.current = null;
+    }
+    if (lastFinalQuestion === undefined) {
+      updateAuto({ on: true, phase: "armed", latencyMs: null });
+      return;
+    }
+    const at = performance.now();
+    updateAuto({ on: true, phase: "waiting", latencyMs: null });
+    scheduleAutoTimer(lastFinalQuestion, at);
+  }, [lastFinalId, lastFinalQuestion, systemSession, updateAuto, scheduleAutoTimer, tracker]);
   useEffect(
     () => () => {
+      if (autoTimer.current) clearTimeout(autoTimer.current);
       void cancelAssistance(tracker);
     },
     [tracker],
   );
   useEffect(() => {
     if (!prefs.openai) {
+      turnOffAuto();
+      requestKind.current = null;
       void cancelAssistance(tracker);
       wait(undefined);
     }
-  }, [prefs.openai, tracker]);
+  }, [prefs.openai, tracker, turnOffAuto]);
   function cancel() {
+    turnOffAuto();
+    requestKind.current = null;
     void cancelAssistance(tracker);
     wait(undefined);
     fail("");
@@ -236,12 +388,14 @@ function Conversation({ settings, ...props }: LiveProps) {
   }
   async function send(action: AssistanceAction, text: string) {
     if (!prefs.openai) return;
+    turnOffAuto();
     if (action === "reply" && overSessionContext) {
       fail(
         `El contexto de sesión supera los ${maxSessionContext} caracteres. Acórtalo antes de pedir una respuesta.`,
       );
       return;
     }
+    requestKind.current = "manual";
     if (tracker.active) void cancelAssistance(tracker);
     wait(action);
     fail("");
@@ -255,6 +409,7 @@ function Conversation({ settings, ...props }: LiveProps) {
       sessionContext,
     );
     if (!outcome.current) return;
+    requestKind.current = null;
     wait(undefined);
     fail(outcome.error ?? "");
     show(outcome.result);
@@ -294,6 +449,7 @@ function Conversation({ settings, ...props }: LiveProps) {
             }
             aria-pressed={included}
             onClick={() => {
+              turnOffAuto();
               const next = included
                 ? selected.filter((item) => item.key !== line.key)
                 : [...selected, line];
@@ -446,6 +602,7 @@ function Conversation({ settings, ...props }: LiveProps) {
                 key={speaker}
                 aria-pressed={corrected(editing).speaker === speaker}
                 onClick={() => {
+                  turnOffAuto();
                   setAliases({
                     ...aliases,
                     [`${editing.speakerScope}:${editing.speaker}`]: speaker,
@@ -521,6 +678,33 @@ function Conversation({ settings, ...props }: LiveProps) {
             {prefs.openai && <AssistanceInfo />}
           </div>
           {prefs.openai && prefs.useProfile && <small>Perfil activo</small>}
+          <section className="auto-suggestions" aria-label="Sugerencias automáticas">
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={auto.on}
+                disabled={!autoAllowed}
+                onChange={(event) => {
+                  if (event.currentTarget.checked) enableAuto();
+                  else turnOffAuto();
+                }}
+              />
+              <span>Sugerencias automáticas</span>
+            </label>
+            {auto.on ? (
+              <small className="auto-indicator" role="status">
+                {auto.phase === "generating"
+                  ? "Generando sugerencia automática…"
+                  : auto.phase === "waiting"
+                    ? "Pregunta detectada · preparando sugerencia…"
+                    : auto.latencyMs !== null
+                      ? `Sugerencia automática · ${auto.latencyMs} ms`
+                      : "Escuchando preguntas del audio del sistema…"}
+              </small>
+            ) : (
+              <small className="auto-disclosure">{autoSuggestDisclosure}</small>
+            )}
+          </section>
           {result && !settings && (
             <>
               <p className="speech" lang="en">
@@ -537,7 +721,14 @@ function Conversation({ settings, ...props }: LiveProps) {
             <button
               type="button"
               title="Borra el contexto, la idea y la respuesta. Conserva tu perfil, el contexto de sesión y la conversación."
-              disabled={!context && !idea && !result && !pending && !error}
+              disabled={
+                !context &&
+                !idea &&
+                !result &&
+                !pending &&
+                !error &&
+                !(auto.on && auto.phase !== "armed")
+              }
               onClick={() => {
                 cancel();
                 select([]);
@@ -556,6 +747,7 @@ function Conversation({ settings, ...props }: LiveProps) {
             placeholder="Escribe una pregunta o selecciona intervenciones…"
             value={context}
             onChange={(event) => {
+              turnOffAuto();
               invalidate("reply");
               select([]);
               edit(event.currentTarget.value);
@@ -594,6 +786,7 @@ function Conversation({ settings, ...props }: LiveProps) {
                 aria-label="Borrar contexto de sesión"
                 disabled={!sessionContext}
                 onClick={() => {
+                  turnOffAuto();
                   setSessionContext("");
                   invalidate("reply");
                 }}
@@ -614,6 +807,7 @@ function Conversation({ settings, ...props }: LiveProps) {
               placeholder="Objetivo o antecedentes temporales de esta reunión…"
               value={sessionContext}
               onChange={(event) => {
+                turnOffAuto();
                 invalidate("reply");
                 setSessionContext(event.currentTarget.value);
               }}
@@ -652,6 +846,7 @@ function Conversation({ settings, ...props }: LiveProps) {
                 aria-pressed={mode === choice}
                 onClick={() => {
                   if (choice === mode) return;
+                  turnOffAuto();
                   invalidate("idea");
                   setMode(choice);
                 }}
@@ -668,6 +863,7 @@ function Conversation({ settings, ...props }: LiveProps) {
               }
               value={idea}
               onChange={(event) => {
+                turnOffAuto();
                 invalidate("idea");
                 type(event.currentTarget.value);
               }}

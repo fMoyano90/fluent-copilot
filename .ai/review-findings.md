@@ -6,3 +6,5 @@
 2026-12-16 | MVP | Native opt-in validation allowed live microphone drafts | src-tauri/src/audio.rs
 2026-12-16 | MVP | Device reset overwrote language and profile preferences | src/Settings.tsx
 2026-12-16 | PR #7 | Native stop could arrive before playback registration and be lost | src-tauri/src/speech.rs
+2026-12-16 | FC-041 | A microphone restart could expose an old system question as new when using the mixed conversation feed; fixed by tracking system finals only | src/LiveSession.tsx
+2026-12-16 | FC-041 | Listening-to-listening system session changes could retain automatic consent; fixed by binding opt-in to the transcription session | src/LiveSession.tsx
