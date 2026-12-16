@@ -72,20 +72,24 @@ function CaptureSource({
                   if (!e.currentTarget.checked) translateText(false);
                 }}
               />{" "}
-              Transcribir audio con Deepgram
+              {id === "system"
+                ? "Transcribir y distinguir voces con Deepgram"
+                : "Transcribir audio con Deepgram"}
             </label>
           )}
           {prefs.openai && prefs.deepgram && (
             <>
-              <label>
-                <input
-                  type="checkbox"
-                  disabled={!transcribe}
-                  checked={translate === "live"}
-                  onChange={(e) => translateText(e.currentTarget.checked ? "live" : false)}
-                />{" "}
-                Traducción en vivo con OpenAI · texto parcial y final
-              </label>
+              {id === "system" && (
+                <label>
+                  <input
+                    type="checkbox"
+                    disabled={!transcribe}
+                    checked={translate === "live"}
+                    onChange={(e) => translateText(e.currentTarget.checked ? "live" : false)}
+                  />{" "}
+                  Traducción en vivo con OpenAI · texto parcial y final
+                </label>
+              )}
               <label>
                 <input
                   type="checkbox"
@@ -189,8 +193,9 @@ export function SessionControls({ audio, prefs, save, configure }: SessionProps)
           </button>
         </div>
         <p>
-          Usa audífonos y audio autorizado. El sistema incluye todas las apps de la salida. Sin
-          marcar opciones solo verás el nivel local.
+          Usa audio autorizado. Al transcribir ambas fuentes, el audio del sistema sirve de
+          referencia local para reducir el eco del micrófono. El sistema incluye todas las apps de
+          la salida. Sin marcar opciones solo verás el nivel local.
         </p>
         <p>
           Al iniciar, el audio marcado va a api.deepgram.com (se solicita excluirlo del

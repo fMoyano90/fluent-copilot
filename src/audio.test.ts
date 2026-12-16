@@ -360,16 +360,107 @@ test("validates translation payloads and pairs Spanish by stable segment id", as
 
 test("live translation requires explicit opt-in and drafts stay out of history", async () => {
   vi.mocked(invoke).mockReset();
-  await setCapture("mic", true, "0123456789abcdef", true, "live");
+  expect(() => setCapture("mic", true, "0123456789abcdef", true, "live")).toThrow(
+    "Live translation requires system audio",
+  );
+  expect(invoke).not.toHaveBeenCalled();
+  await setCapture("system", true, "0123456789abcdef", true, "live");
   expect(invoke).toHaveBeenCalledWith("set_capture", {
-    source: "mic", active: true, input: "0123456789abcdef", transcribe: true, translate: "live",
+    source: "system", active: true, output: "0123456789abcdef", transcribe: true, translate: "live",
   });
   const draft = translationFor(1, { phase: "active", preview: "Vamos a" });
   vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter,
-    { ...transcript, partial: "We will" }, transcript, draft));
+    transcript, { ...transcript, partial: "We will" }, translation, draft));
   const status = await audioStatus();
-  expect(status[0].translation.preview).toBe("Vamos a");
+  expect(status[1].translation.preview).toBe("Vamos a");
   expect(conversation(status)).toEqual([]);
+});
+
+test("a previous session cannot translate a new turn with the same id", () => {
+  const segment = { id: 1, text: "New", start_ms: 0, duration_ms: 200, captured_at: 1000 };
+  const lines = conversation([
+    { meter, transcription: { ...transcript, session: 2, finals: [segment] },
+      translation: translationFor(1, { segments: [{ segment_id: 1, text: "Old" }] }) },
+    { meter, transcription: transcript, translation },
+  ]);
+  expect(lines[0].translation).toBeUndefined();
+});
+
+test.each([1000, -1000, 1850])("speaker echo tolerates a word ending at %i ms skew", (skew) => {
+  const system = {
+    id: 1, start_ms: 0, duration_ms: 3500, captured_at: 3000,
+    text: "When the scheduled job runs it sends a notification to the team.",
+  };
+  const mic = { ...system, captured_at: system.captured_at + skew, text: system.text.replace("runs", "run") };
+  const lines = conversation([
+    { meter, transcription: { ...transcript, finals: [mic] }, translation },
+    { meter, transcription: { ...transcript, finals: [system] }, translation },
+  ]);
+  expect(lines.map((line) => line.source)).toEqual(["system"]);
+});
+
+test("similar long turns retain corrections, negation, added words and delayed repetitions", () => {
+  const system = {
+    id: 1, start_ms: 0, duration_ms: 3500, captured_at: 3000,
+    text: "We can run the scheduled job on 100 servers today",
+  };
+  const mic = [
+    { ...system, text: system.text.replace("100", "1000") },
+    { ...system, id: 2, text: system.text.replace("can", "cannot") },
+    { ...system, id: 3, text: `${system.text} actually` },
+    { ...system, id: 4, captured_at: 5200 },
+  ];
+  const lines = conversation([
+    { meter, transcription: { ...transcript, finals: mic }, translation },
+    { meter, transcription: { ...transcript, finals: [system] }, translation },
+  ]);
+  expect(lines).toHaveLength(5);
+});
+
+test("speaker echo removes a simultaneous three-word match but keeps short replies", () => {
+  const system = { id: 1, text: "Check the results.", start_ms: 0, duration_ms: 880, captured_at: 3000 };
+  const mic = [
+    { ...system, text: "check the results", captured_at: 3850 },
+    { ...system, id: 2, text: "the results" },
+    { ...system, id: 3, captured_at: 4150 },
+    { ...system, id: 4, text: "Check the output" },
+  ];
+  const lines = conversation([
+    { meter, transcription: { ...transcript, finals: mic }, translation },
+    { meter, transcription: { ...transcript, finals: [system] }, translation },
+  ]);
+  expect(lines.map((line) => line.key).sort()).toEqual(["mic:1:2", "mic:1:3", "mic:1:4", "system:1:1"]);
+});
+
+test("speaker echo filtering keeps short replies, additional speech and later repetitions", () => {
+  const segment = { id: 1, text: "Can you explain the design?", start_ms: 0, duration_ms: 800, captured_at: 3000 };
+  const mic = [
+    { ...segment, captured_at: 2900 },
+    { ...segment, id: 2, text: "YOU explain the design.", captured_at: 3400 },
+    { ...segment, id: 3, text: "The design", captured_at: 3500 },
+    { ...segment, id: 4, text: "Can you explain the design? Yes", captured_at: 3600 },
+    { ...segment, id: 5, captured_at: 6000 },
+  ];
+  const lines = conversation([
+    { meter, transcription: { ...transcript, finals: mic }, translation },
+    { meter, transcription: { ...transcript, finals: [segment] }, translation },
+  ]);
+  expect(lines.map((line) => line.key)).toEqual(["mic:1:5", "mic:1:4", "mic:1:3", "system:1:1"]);
+});
+
+test("speaker IDs are validated and a single mic echo cannot collapse separate remote voices", async () => {
+  const first = { id: 1, speaker: 0, text: "Ready now?", start_ms: 0, duration_ms: 500, captured_at: 1000 };
+  const second = { ...first, speaker: 1, id: 2, start_ms: 500, text: "Yes, let's start." };
+  const system = { ...transcript, finals: [first, second] };
+  vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter,
+    { ...transcript, finals: [{ ...first, text: `${first.text} ${second.text}` }] }, system));
+  const lines = conversation(await audioStatus());
+  expect(lines.map(line => [line.source, line.speaker, line.text])).toEqual([
+    ["system", 1, second.text], ["system", 0, first.text],
+  ]);
+  vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter, transcript,
+    { ...system, finals: [{ ...first, speaker: -1 }] }));
+  await expect(audioStatus()).rejects.toThrow();
 });
 
 test("Spanish transcription is explicit and conversation pairs colliding ids by source", async () => {

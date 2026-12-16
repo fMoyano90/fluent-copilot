@@ -5,11 +5,14 @@ import {
   createRequestTracker,
   finishSourceRequest,
   initialPending,
+  isRemoteTranscription,
+  isRemoteTranslation,
   latestSources,
   type Meter,
   microphoneInputs,
   permissions,
   requestIsCurrent,
+  resetSession,
   setSourcePending,
   type Source,
   type Sources,
@@ -67,6 +70,8 @@ export function useAudio(prefs: Preferences) {
   const [unavailable, setUnavailable] = useState(false);
   const [errors, setErrors] = useState<Partial<Record<Source, string>>>({});
   const [pending, setPending] = useState(initialPending);
+  const [sessionKey, setSessionKey] = useState(0);
+  const [resetting, setResetting] = useState(false);
   const requests = useRef(createRequestTracker());
   const devices = {
     mic: useDevices("mic", status?.[0].meter.phase),
@@ -75,7 +80,12 @@ export function useAudio(prefs: Preferences) {
   const listening =
     unavailable ||
     !status ||
-    status.some(({ meter }) => meter.phase !== "idle" && meter.phase !== "failed");
+    status.some(
+      ({ meter, transcription, translation }) =>
+        (meter.phase !== "idle" && meter.phase !== "failed") ||
+        isRemoteTranscription(transcription) ||
+        isRemoteTranslation(translation),
+    );
   useEffect(() => {
     if (!listening) return;
     return watchAudio((next) => {
@@ -154,6 +164,17 @@ export function useAudio(prefs: Preferences) {
       }
     }
   }
-  return { status, unavailable, info, change };
+  async function reset() {
+    setResetting(true);
+    try {
+      const fresh = await resetSession();
+      setStatus((previous) => latestSources(previous, fresh));
+      setUnavailable(false);
+      setSessionKey((key) => key + 1);
+    } finally {
+      setResetting(false);
+    }
+  }
+  return { status, unavailable, info, change, reset, resetting, sessionKey };
 }
 export type AudioControls = ReturnType<typeof useAudio>;

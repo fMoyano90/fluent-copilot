@@ -193,8 +193,15 @@ export function cancelAssistanceRequest(tracker: AssistanceTracker): boolean {
   return hadActive;
 }
 
-export function contextFromSegments(manual: string, selected: readonly { text: string }[]): string {
-  return [manual, ...selected.map(item => item.text)].filter(Boolean).join("\n");
+export function contextFromSegments(
+  manual: string,
+  selected: readonly { text: string; speaker?: number; source?: "mic" | "system" }[],
+): string {
+  const turns = selected.map(({ text, speaker, source }) => {
+    if (source === "mic") return `You: ${text}`;
+    return speaker === undefined ? text : `Participant ${speaker + 1}: ${text}`;
+  });
+  return [manual, ...turns].filter(Boolean).join("\n");
 }
 
 export interface AssistanceOutcome {

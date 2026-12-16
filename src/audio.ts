@@ -43,6 +43,8 @@ export interface Meter {
 }
 
 export interface FinalSegment {
+  connection?: number;
+  speaker?: number;
   captured_at: number;
   id: number;
   text: string;
@@ -182,6 +184,8 @@ function isSegment(value: unknown): value is FinalSegment {
   const s = value as Record<string, unknown>;
   return (
     isCount(s.id) &&
+    (s.connection === undefined || (isCount(s.connection) && s.connection <= 255)) &&
+    (s.speaker === undefined || (isCount(s.speaker) && s.speaker <= 65535)) &&
     isCount(s.captured_at) && s.captured_at <= 8.64e15 &&
     typeof s.text === "string" &&
     isCount(s.start_ms) &&
@@ -272,7 +276,14 @@ export function captureHealth({ meter, transcription, translation }: SourceStatu
 }
 
 export async function audioStatus(wait = false): Promise<Sources> {
-  const result = await invoke<unknown>("audio_status", { wait });
+  return parseSources(await invoke<unknown>("audio_status", { wait }));
+}
+
+export async function resetSession(): Promise<Sources> {
+  return parseSources(await invoke<unknown>("reset_session"));
+}
+
+function parseSources(result: unknown): Sources {
   if (
     !Array.isArray(result) ||
     result.length !== 2 ||
@@ -350,6 +361,9 @@ export function setCapture(
   }
   if (translate && !transcribe) {
     throw new Error("Enable transcription before translation");
+  }
+  if (source === "mic" && translate === "live") {
+    throw new Error("Live translation requires system audio");
   }
   return invoke<void>("set_capture", {
     source,

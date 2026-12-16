@@ -1,8 +1,30 @@
 # Project status
 
+## New conversation without stopping capture
+
+The maintainer reported improved echo cancellation with speakers and incorrect extra speaker labels in a two-person recording. Added connection-scoped participant corrections and **Nueva sesión → Limpiar y continuar**. `pnpm check` passed (65 frontend, 106 Rust, native build), as did `git diff --check`. Synthetic tests covered both active sources, the same provider connection across a clear, late words and translations, stale UI snapshots, corrected history and context. Pending manual check: clear during playback and speak immediately; confirm both sources remain active and correct a misidentified voice. No automated GUI or live provider validation.
+
+## Acoustic echo cancellation and remote speakers — manual acceptance pending
+
+[ADR 0010](adr/0010-echo-and-speakers.md). `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 64 frontend and 103 Rust tests, lint, typecheck, Vite, rustfmt, Clippy, Cargo check and native build. Synthetic delayed playback at 16 kHz passed the residual energy threshold (<25% of unfiltered echo energy) and simultaneous independent signal check after near-end tuning. Synthetic 44.1/48 kHz stereo reference tests checked framing, finite output and sample counts, not acoustic quality. Mocked finals verified three speakers, translation IDs, fallback, history and selected context. No live provider, device or GUI checks.
+
+Manual gate: transcribe both sources using authorized multi-speaker playback over speakers, speak during playback and during pauses, check labels, short replies, drops and latency. Stop each source independently, restart in reverse order and compare with headphones.
+
+## Short speaker echoes
+
+Reproduced the three-word duplicate with synthetic input. Exact three-word turns within one second now keep only the system copy. `pnpm check` passed (62 frontend, 100 Rust, native build). Speaker testing remains manual; no acoustic echo cancellation or speaker identification is enabled.
+
+## Speaker echo follow-up
+
+Three synthetic regressions reproduced duplicate turns with a one-letter suffix difference. Long turns now tolerate one short suffix variation and up to two seconds of finalization skew. All five targeted echo cases passed; `pnpm check` passed (61 frontend, 100 Rust, native build). Pending manual speaker verification. Differently segmented speech can still appear twice.
+
+## PR #6 follow-up — shutdown, profile recovery and speaker echoes
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 57 frontend tests (including React state tests with jsdom and mocked IPC), 100 Rust tests, lint, typecheck, Vite, rustfmt, Clippy, Cargo check and native build. `git diff --check` passed. Synthetic cases cover remote shutdown, profile opt-out, speech cancellation, session isolation, preview failures, promotion and duplicate transcripts. The presentation filter does not perform acoustic echo cancellation. Manual acceptance pending: try speakers with both sources, overlapping speech and intentional repetitions, then check stop/playback in WKWebView. No live providers or devices were exercised.
+
 ## Stable live drafts
 
-One 22 px line per transcribing source stays reserved through pauses. The current turn has bounded independent scrolling while transcribing. `pnpm check` passed (48 frontend, 98 Rust, native build), as did `git diff --check`. Manual check: verify the suggestion position during pauses, overlapping speech, long utterances and delayed final translations.
+Only system audio reserves a 22 px live draft line. Microphone turns appear when finalized, with optional finals-only translation. The current turn retains bounded independent scrolling even with just the microphone. `pnpm check` passed (48 frontend, 98 Rust, native build), as did `git diff --check`. Manual check: verify microphone-only and simultaneous capture, pauses and delayed final translations.
 
 ## Compact capture indicators and Markdown profile
 

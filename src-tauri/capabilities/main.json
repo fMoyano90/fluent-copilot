@@ -6,6 +6,7 @@
     "allow-app-version",
     "allow-set-capture",
     "allow-audio-status",
+    "allow-reset-session",
     "allow-microphone-inputs",
     "allow-system-outputs",
     "allow-credential-status",

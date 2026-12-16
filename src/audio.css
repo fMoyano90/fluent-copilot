@@ -394,7 +394,12 @@ meter {
   background: rgb(17 20 42 / 0.88);
   box-shadow: inset 3px 0 #9468ff;
 }
-.partial + .current {
+.speaker {
+  padding: 0;
+  gap: 3px;
+  color: inherit;
+}
+[data-transcribing="true"] > .current {
   height: clamp(150px, 26dvh, 205px);
   overflow-y: auto;
   scrollbar-width: thin;

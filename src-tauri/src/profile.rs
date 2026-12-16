@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tauri::Manager;
 
 pub(crate) const ERROR: &str = "No se pudo leer profile.md. Revisa Mi perfil en Configuración.";
@@ -35,6 +36,9 @@ fn read(path: &Path) -> Result<Option<String>, &'static str> {
 }
 
 fn update(path: &Path, original: Option<&str>, next: Option<&str>) -> Result<(), &'static str> {
+    // Serialize the original-content check and replacement across editor commands.
+    static NEXT_TEMP: Mutex<u64> = Mutex::new(0);
+    let mut next_id = NEXT_TEMP.lock().map_err(|_| ERROR)?;
     if read(path)?.as_deref() != original {
         return Err(CHANGED);
     }
@@ -45,13 +49,21 @@ fn update(path: &Path, original: Option<&str>, next: Option<&str>) -> Result<(),
         return Err(ERROR);
     }
     fs::create_dir_all(path.parent().ok_or(ERROR)?).map_err(|_| ERROR)?;
-    let temp = path.with_file_name(format!(".profile-{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|_| ERROR)?;
+    let (temp, mut file) = loop {
+        let id = *next_id;
+        *next_id = id.wrapping_add(1);
+        let temp = path.with_file_name(format!(".profile-{}-{id}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(ERROR),
+        }
+    };
     let result = file
         .write_all(text.as_bytes())
         .and_then(|_| file.sync_all())
@@ -104,8 +116,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fluent-profile-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let file = dir.join("profile.md");
+        let orphan = dir.join(format!(".profile-{}-0.tmp", std::process::id()));
+        fs::write(&orphan, "orphan").unwrap();
         let first = "# Perfil\n\n## Stack\nRust";
         update(&file, None, Some(first)).unwrap();
+        assert_eq!(fs::read_to_string(&orphan).unwrap(), "orphan");
+        fs::remove_file(orphan).unwrap();
         assert_eq!(read(&file).unwrap().as_deref(), Some(first));
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
         fs::write(&file, "Edited").unwrap();

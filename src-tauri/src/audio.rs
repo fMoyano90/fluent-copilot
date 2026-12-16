@@ -1,3 +1,4 @@
+mod echo;
 pub mod microphone;
 pub mod system;
 
@@ -182,6 +183,7 @@ impl Slot {
                 .lock()
                 .map_err(|_| "Transcript unavailable")?;
             state.start_session(status.session);
+            state.diarize = transcribe && matches!(source, Source::System);
             state.language = language.unwrap_or_default();
             if transcribe {
                 // Enabled state exists synchronously before worker creation.
@@ -329,6 +331,7 @@ enum StartStep {
 
 #[derive(Default)]
 pub struct Capture {
+    echo: Arc<Mutex<echo::Pair>>,
     sessions: Mutex<Sessions>,
     notifier: Notifier,
 }
@@ -466,6 +469,7 @@ impl Capture {
         let worker_key = key.take();
         let worker_openai_key = openai_key.take();
         let key_device = selected.to_owned();
+        let echo = Arc::clone(&self.echo);
         let translation = Arc::clone(&slot.translation);
         let result = slot.start(
             source,
@@ -475,6 +479,7 @@ impl Capture {
             self.notifier.clone(),
             move |meter, transcript, cancel, notifier| {
                 measure(
+                    echo,
                     source,
                     &key_device,
                     transcribe,
@@ -599,6 +604,33 @@ pub async fn set_capture(
 }
 
 #[tauri::command]
+pub async fn reset_session(
+    state: tauri::State<'_, Capture>,
+) -> Result<[AudioEvent; 2], &'static str> {
+    state.reset()
+}
+
+impl Capture {
+    fn reset(&self) -> Result<[AudioEvent; 2], &'static str> {
+        let sessions = self.sessions.lock().map_err(|_| "Controls unavailable")?;
+        for slot in &sessions.slots {
+            let mut transcript = slot
+                .transcript
+                .lock()
+                .map_err(|_| "Transcript unavailable")?;
+            let mut translation = slot
+                .translation
+                .lock()
+                .map_err(|_| "Translation unavailable")?;
+            transcript.clear_conversation();
+            translation.clear_conversation(transcript.sequence);
+        }
+        self.notifier.signal();
+        sessions.snapshot()
+    }
+}
+
+#[tauri::command]
 pub async fn audio_status(
     state: tauri::State<'_, Capture>,
     wait: bool,
@@ -688,6 +720,7 @@ fn stalled(
 
 #[allow(clippy::too_many_arguments)]
 fn measure(
+    echo: Arc<Mutex<echo::Pair>>,
     source: Source,
     selected: &str,
     transcribe: bool,
@@ -806,11 +839,17 @@ fn measure(
     } else {
         None
     };
+    let mut echo = if transcription.is_some() {
+        Some(echo::Stream::attach(echo, source, rate)?)
+    } else {
+        None
+    };
     let started = Instant::now();
+    let mut last_notification = started;
     let mut last_data = started;
     let mut last_access_check = last_data;
     loop {
-        thread::park_timeout(Duration::from_millis(100));
+        thread::park_timeout(Duration::from_millis(if transcribe { 20 } else { 100 }));
         if cancel.is_cancelled() {
             break;
         }
@@ -821,11 +860,18 @@ fn measure(
             }
             last_access_check = Instant::now();
         }
+        let mut processing = Ok(());
         let (count, level) = drain_with(&mut rx, |samples| {
-            if let Some(session) = &transcription {
-                session.push_samples(samples, width);
+            if !samples.is_empty()
+                && let (Some(session), Some(filter)) = (&transcription, &mut echo)
+            {
+                match filter.process(samples, width) {
+                    Ok((pcm, channels)) => session.push_samples(pcm, channels),
+                    Err(error) => processing = Err(error),
+                }
             }
         })?;
+        processing?;
         let mut status = meter.lock().map_err(|_| "Meter unavailable")?;
         if status.phase == Phase::Stopping {
             break;
@@ -849,7 +895,10 @@ fn measure(
         status.frames += (count / width) as u64;
         status.observe(level, stalled(source, &mut last_data, count, now)?);
         drop(status);
-        notifier.signal();
+        if now.duration_since(last_notification) >= Duration::from_millis(100) {
+            notifier.signal();
+            last_notification = now;
+        }
     }
     Ok(())
 }
@@ -1098,6 +1147,46 @@ mod tests {
         let later = now + Duration::from_secs(5);
         assert!(stalled(Source::Mic, &mut last, 0, later).is_err());
         assert_eq!(stalled(Source::System, &mut last, 0, later), Ok(true));
+    }
+
+    #[test]
+    fn new_session_clears_both_sources_without_stopping_capture() {
+        let capture = Capture::default();
+        {
+            let sessions = capture.sessions.lock().unwrap();
+            for slot in &sessions.slots {
+                let mut meter = slot.meter.lock().unwrap();
+                meter.start();
+                meter.observe(0.4, false);
+                let mut transcript = slot.transcript.lock().unwrap();
+                transcript.start_session(meter.session);
+                transcript.begin(meter.session);
+                transcript.partial = Some("Synthetic".into());
+                let mut translation = slot.translation.lock().unwrap();
+                translation.start_session(meter.session, true);
+                translation.preview = Some("Synthetic".into());
+            }
+        }
+        let events = capture.reset().unwrap();
+        for event in events {
+            assert!(event.meter.session > 0);
+            assert_eq!(event.meter.phase, Phase::Running);
+            assert_eq!(event.transcription.phase, TranscribePhase::Connecting);
+            assert_eq!(event.translation.phase, TranslationPhase::Active);
+            assert_eq!(event.transcription.session, event.meter.session);
+            assert_eq!(event.translation.session, event.meter.session);
+            assert!(event.transcription.partial.is_none());
+            assert!(event.translation.preview.is_none());
+        }
+        assert!(
+            capture
+                .sessions
+                .lock()
+                .unwrap()
+                .slots
+                .iter()
+                .all(|slot| !slot.cancel.is_cancelled())
+        );
     }
 
     #[test]

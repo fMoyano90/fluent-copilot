@@ -6,7 +6,15 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Stable Live Session layout while speaking: one compact draft line per transcribing source and a fixed-height current turn with independent overflow.
+- **Nueva sesión** clears conversation data and assistance without stopping active sources, echo cancellation, transcription or translation.
+- Correct a participant number from any remote turn. Corrections apply to that voice's history, future turns and selected context within its connection.
+- Local Sonora AEC3 echo cancellation before microphone transcription when both sources are transcribed. System audio remains unchanged.
+- Deepgram speaker diarization for system audio: separate turns, translations and participant labels in history and selected reply context. Text fallback also matches echoes spanning a split final.
+- Suppress likely speaker echoes across sources, including identical three-word turns within one second and long turns with a small word-ending difference and up to two seconds of skew.
+- Keep polling through remote shutdown, guard translation session IDs, and handle intentional playback stops quietly.
+- Allow profile opt-out even when the local file is missing or unreadable. Serialize profile edits and skip stale temporary files.
+- Deduplicate final translation requests after exact draft promotion.
+- Stable Live Session layout with a single system audio draft and a fixed-height current turn. Microphone translation is optional and finals-only.
 - Compact single-row microphone and system indicators with service health icons. Open the session controls for signal, vendor status, errors and latency.
 - Local Markdown profile with an editable CV template in Settings. Opt in to include it in English reply suggestions; translations never use it.
 - Live Session history now opens on the right with independent scrolling, reading-position preservation and a jump back to the latest turn. Narrow windows use a history toggle.

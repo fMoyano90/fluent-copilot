@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "app_version",
         "set_capture",
         "audio_status",
+        "reset_session",
         "microphone_inputs",
         "system_outputs",
         "credential_status",

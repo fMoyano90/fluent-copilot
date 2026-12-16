@@ -60,6 +60,9 @@ pub(crate) enum Language {
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct FinalSegment {
+    pub(crate) connection: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker: Option<u16>,
     pub(crate) captured_at: u64,
     pub(crate) id: u64,
     pub(crate) text: String,
@@ -69,6 +72,12 @@ pub(crate) struct FinalSegment {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Transcript {
+    #[serde(skip)]
+    pub(crate) diarize: bool,
+    #[serde(skip)]
+    sent_ms: u64,
+    #[serde(skip)]
+    cleared_ms: u64,
     pub(crate) language: Language,
     pub(crate) session: u64,
     pub(crate) sequence: u64,
@@ -106,10 +115,19 @@ impl Dedupe {
 
 #[derive(Debug, Clone, PartialEq)]
 struct ParsedResult {
+    turns: Vec<Turn>,
     is_final: bool,
     start_ms: u64,
     duration_ms: u64,
     text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Turn {
+    speaker: u16,
+    text: String,
+    start_ms: u64,
+    end_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,14 +415,15 @@ impl Session {
                 return None;
             }
         };
-        let language = transcript
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .language;
-        let request = ListenRequest {
-            url: listen_url(sample_rate, language),
-            key,
+        let url = {
+            let state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+            let mut url = listen_url(sample_rate, state.language);
+            if state.diarize {
+                url.push_str("&diarize_model=latest");
+            }
+            url
         };
+        let request = ListenRequest { url, key };
         let (audio, audio_rx) = mpsc::channel(AUDIO_QUEUE_CHUNKS);
         let worker_state = Arc::clone(&transcript);
         let worker_notifier = notifier.clone();
@@ -558,6 +577,46 @@ fn parse_millis(value: Option<&serde_json::Value>) -> Option<u64> {
     Some(millis as u64)
 }
 
+// Reject incomplete attribution as a unit so no words disappear or shift speakers.
+fn speaker_turns(alternative: &serde_json::Value) -> Option<Vec<Turn>> {
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut remaining = MAX_TEXT_CHARS;
+    for word in alternative.get("words")?.as_array()? {
+        let speaker = u16::try_from(word.get("speaker")?.as_u64()?).ok()?;
+        let start_ms = parse_millis(word.get("start"))?;
+        let end_ms = parse_millis(word.get("end"))?;
+        let text = word
+            .get("punctuated_word")
+            .or_else(|| word.get("word"))?
+            .as_str()?
+            .trim();
+        if text.is_empty()
+            || end_ms < start_ms
+            || turns.last().is_some_and(|last| start_ms < last.start_ms)
+        {
+            return None;
+        }
+        remaining = remaining.checked_sub(text.chars().count())?;
+        if let Some(last) = turns.last_mut().filter(|last| last.speaker == speaker) {
+            remaining = remaining.checked_sub(1)?;
+            last.text.push(' ');
+            last.text.push_str(text);
+            last.end_ms = end_ms;
+        } else {
+            if turns.len() >= MAX_FINALS {
+                return None;
+            }
+            turns.push(Turn {
+                speaker,
+                start_ms,
+                end_ms,
+                text: text.to_owned(),
+            });
+        }
+    }
+    Some(turns)
+}
+
 fn parse_result(value: &serde_json::Value) -> Option<ParsedResult> {
     let is_final = value
         .get("is_final")
@@ -565,14 +624,18 @@ fn parse_result(value: &serde_json::Value) -> Option<ParsedResult> {
         .unwrap_or(false);
     let start_ms = parse_millis(value.get("start"))?;
     let duration_ms = parse_millis(value.get("duration"))?;
-    let transcript = value
+    let alternative = value
         .get("channel")?
         .get("alternatives")?
         .as_array()?
-        .first()?
-        .get("transcript")?
-        .as_str()?;
+        .first()?;
+    let transcript = alternative.get("transcript")?.as_str()?;
     Some(ParsedResult {
+        turns: if is_final {
+            speaker_turns(alternative).unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         is_final,
         start_ms,
         duration_ms,
@@ -580,10 +643,40 @@ fn parse_result(value: &serde_json::Value) -> Option<ParsedResult> {
     })
 }
 
+#[cfg(test)]
 fn parse_message(raw: &str) -> ProviderMessage {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+    parse_after(raw, 0)
+}
+
+fn parse_after(raw: &str, cleared_ms: u64) -> ProviderMessage {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
         return ProviderMessage::Ignored;
     };
+    // A final may straddle the clear action; keep only words spoken after the boundary.
+    if value["type"] == "Results"
+        && parse_millis(value.get("start")).is_some_and(|start| start < cleared_ms)
+    {
+        let Some(alt) = value
+            .get_mut("channel")
+            .and_then(|c| c.get_mut("alternatives"))
+            .and_then(|a| a.get_mut(0))
+        else {
+            return ProviderMessage::Ignored;
+        };
+        let Some(words) = alt.get_mut("words").and_then(|w| w.as_array_mut()) else {
+            return ProviderMessage::Ignored;
+        };
+        words.retain(|w| parse_millis(w.get("start")).is_some_and(|start| start >= cleared_ms));
+        if words.is_empty() {
+            return ProviderMessage::Ignored;
+        }
+        let text = words
+            .iter()
+            .filter_map(|w| w.get("punctuated_word").or_else(|| w.get("word"))?.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        alt["transcript"] = text.into();
+    }
     match value.get("type").and_then(serde_json::Value::as_str) {
         Some("Results") => parse_result(&value)
             .map(ProviderMessage::Result)
@@ -594,6 +687,14 @@ fn parse_message(raw: &str) -> ProviderMessage {
 }
 
 impl Transcript {
+    pub(crate) fn clear_conversation(&mut self) {
+        self.cleared_ms = self.sent_ms;
+        self.finals.clear();
+        self.partial = None;
+        self.latency_ms = None;
+        self.touch();
+    }
+
     pub(crate) fn start_session(&mut self, session: u64) {
         *self = Self {
             session,
@@ -648,6 +749,8 @@ impl Transcript {
             || self.latency_ms.is_some();
         if changed {
             self.phase = TranscribePhase::Listening;
+            self.sent_ms = 0;
+            self.cleared_ms = 0;
             self.partial = None;
             self.error = None;
             self.latency_ms = None;
@@ -731,23 +834,49 @@ impl Transcript {
             if !dedupe.insert((result.start_ms, result.duration_ms)) {
                 return false;
             }
-            if self.finals.len() >= MAX_FINALS {
-                self.finals.remove(0);
-            }
             self.partial = None;
             self.error = None;
-            self.touch();
-            let id = self.sequence;
-            self.finals.push(FinalSegment {
-                captured_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64,
-                id,
-                text: result.text,
-                start_ms: result.start_ms,
-                duration_ms: result.duration_ms,
-            });
+            let captured_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let turns = if self.diarize {
+                result.turns
+            } else {
+                Vec::new()
+            };
+            let mut append = |speaker, text, start_ms, duration_ms| {
+                if self.finals.len() >= MAX_FINALS {
+                    self.finals.remove(0);
+                }
+                self.touch();
+                self.finals.push(FinalSegment {
+                    connection: self.reconnects,
+                    captured_at,
+                    id: self.sequence,
+                    speaker,
+                    text,
+                    start_ms,
+                    duration_ms,
+                });
+            };
+            if turns.len() <= 1 {
+                append(
+                    turns.first().map(|t| t.speaker),
+                    result.text,
+                    result.start_ms,
+                    result.duration_ms,
+                );
+            } else {
+                for turn in turns {
+                    append(
+                        Some(turn.speaker),
+                        turn.text,
+                        turn.start_ms,
+                        turn.end_ms - turn.start_ms,
+                    );
+                }
+            }
             true
         } else {
             let end_ms = result.start_ms.saturating_add(result.duration_ms);
@@ -842,7 +971,11 @@ fn handle_provider_text(
     notifier: &Notifier,
     translation: Option<&TranslationSink>,
 ) {
-    let message = parse_message(raw);
+    let boundary = transcript
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cleared_ms;
+    let message = parse_after(raw, boundary);
     if matches!(message, ProviderMessage::Ignored) {
         return;
     }
@@ -851,9 +984,13 @@ fn handle_provider_text(
         ProviderMessage::Result(result) if result.is_final && !result.text.is_empty()
     );
     let sent_ms = sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
-    let mut finalized = None;
+    let mut finalized = Vec::new();
     let changed = {
         let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cleared_ms != boundary {
+            return;
+        }
+        let previous = state.sequence;
         let changed = match message {
             ProviderMessage::Result(result) => state.apply_result(session, result, sent_ms, dedupe),
             ProviderMessage::Error => state.provider_error(session),
@@ -865,20 +1002,17 @@ fn handle_provider_text(
         {
             sink.partial(state.partial.as_deref());
         }
-        // An accepted non-empty final is always appended last and has a unique stable id.
-        if changed
-            && candidate_final
-            && translation.is_some()
-            && let Some(segment) = state.finals.last()
-        {
-            finalized = Some((segment.id, segment.text.clone()));
+        if changed && candidate_final && translation.is_some() {
+            for segment in state.finals.iter().filter(|segment| segment.id > previous) {
+                finalized.push((segment.id, segment.text.clone()));
+            }
         }
         changed
     };
-    if let Some((segment_id, text)) = finalized
-        && let Some(sink) = translation
-    {
-        sink.enqueue(segment_id, text);
+    if let Some(sink) = translation {
+        for (segment_id, text) in finalized {
+            sink.enqueue(segment_id, text);
+        }
     }
     if changed {
         notifier.signal();
@@ -1091,6 +1225,8 @@ async fn run_session<P: ListenProvider>(
                     };
                     if matches!(result, Ok(Ok(()))) {
                         sent_samples = sent_samples.saturating_add(u64::from(chunk.frames));
+                        transcript.lock().unwrap_or_else(|e| e.into_inner()).sent_ms =
+                            sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
                         last_audio_or_keepalive = Instant::now();
                     } else {
                         // The dequeued chunk was not confirmed sent; count it once.
@@ -1201,6 +1337,7 @@ mod tests {
         assert_eq!(
             parsed,
             ProviderMessage::Result(ParsedResult {
+                turns: vec![],
                 is_final: false,
                 start_ms: 250,
                 duration_ms: 500,
@@ -1255,6 +1392,7 @@ mod tests {
         assert!(t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: false,
                 start_ms: 100,
                 duration_ms: 200,
@@ -1268,6 +1406,7 @@ mod tests {
         assert!(t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: true,
                 start_ms: 100,
                 duration_ms: 200,
@@ -1285,6 +1424,7 @@ mod tests {
         assert!(!t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: true,
                 start_ms: 100,
                 duration_ms: 200,
@@ -1298,6 +1438,7 @@ mod tests {
         assert!(t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: true,
                 start_ms: 800,
                 duration_ms: 300,
@@ -1312,6 +1453,7 @@ mod tests {
         assert!(t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: false,
                 start_ms: 1200,
                 duration_ms: 100,
@@ -1329,6 +1471,7 @@ mod tests {
         assert!(t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: true,
                 start_ms: 1200,
                 duration_ms: 100,
@@ -1351,6 +1494,7 @@ mod tests {
         assert!(!t.apply_result(
             1,
             ParsedResult {
+                turns: vec![],
                 is_final: true,
                 start_ms: 0,
                 duration_ms: 100,
@@ -1365,6 +1509,7 @@ mod tests {
         assert!(t.apply_result(
             2,
             ParsedResult {
+                turns: vec![],
                 is_final: false,
                 start_ms: 0,
                 duration_ms: 100,
@@ -1377,6 +1522,8 @@ mod tests {
         assert_eq!(t.partial.as_deref(), Some("fresh"));
         // A stop after failure clears the error but keeps completed finals.
         t.finals.push(FinalSegment {
+            connection: 0,
+            speaker: None,
             captured_at: 0,
             id: 1,
             text: "kept".into(),
@@ -1404,6 +1551,7 @@ mod tests {
             assert!(t.apply_result(
                 1,
                 ParsedResult {
+                    turns: vec![],
                     is_final: true,
                     start_ms: index * 100,
                     duration_ms: 50,
@@ -1692,6 +1840,40 @@ mod tests {
             Some(Sent::Audio(bytes)) => bytes,
             _ => panic!("expected audio frame"),
         }
+    }
+
+    #[tokio::test]
+    async fn clear_keeps_the_connection_and_rejects_delayed_words() {
+        let mut h = spawn_session(vec![Ok(())], test_policy());
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        h.audio.send(chunk(1)).await.unwrap();
+        expect_audio(&mut handle.sent).await;
+        wait_until(|| h.state.lock().unwrap().sent_ms == 100).await;
+        h.state.lock().unwrap().clear_conversation();
+        handle
+            .incoming
+            .send(Frame::Text(result_json(true, 0.0, 0.09, "Old")))
+            .unwrap();
+        h.audio.send(chunk(2)).await.unwrap();
+        expect_audio(&mut handle.sent).await;
+        let mixed = serde_json::json!({
+            "type":"Results","is_final":true,"start":0,"duration":0.2,
+            "channel":{"alternatives":[{"transcript":"Old new","words":[
+                {"word":"Old","start":0}, {"word":"new","start":0.11}
+            ]}]}
+        });
+        handle
+            .incoming
+            .send(Frame::Text(mixed.to_string()))
+            .unwrap();
+        wait_until(|| !h.state.lock().unwrap().finals.is_empty()).await;
+        let state = h.state.lock().unwrap().clone();
+        assert_eq!(state.finals.len(), 1);
+        assert_eq!(state.finals[0].text, "new");
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
     }
 
     #[tokio::test]
@@ -2254,6 +2436,64 @@ mod tests {
         );
         drop(worker);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn speaker_changes_split_one_final_into_distinct_translation_jobs() {
+        let (state, notifier) = started(1);
+        state.lock().unwrap().diarize = true;
+        let translations = Arc::new(Mutex::new(TranslationState::default()));
+        translations.lock().unwrap().start_session(1, true);
+        let (sink, mut queue) = test_sink(translations, notifier.clone(), Cancel::default(), 1);
+        let mut dedupe = Dedupe::default();
+        let mut result = serde_json::json!({
+            "type":"Results", "is_final":true, "start":0, "duration":2,
+            "channel":{"alternatives":[{"transcript":"Ready now? Yes. Next.", "words":[
+                {"speaker":0,"word":"Ready","start":0,"end":0.3},
+                {"speaker":0,"word":"now","punctuated_word":"now?","start":0.3,"end":0.5},
+                {"speaker":1,"word":"Yes.","start":0.6,"end":0.8},
+                {"speaker":2,"word":"Next.","start":1.0,"end":1.3}
+            ]}]}
+        });
+        for _ in 0..2 {
+            handle_provider_text(
+                &result.to_string(),
+                1,
+                &mut dedupe,
+                0,
+                16000,
+                &state,
+                &notifier,
+                Some(&sink),
+            );
+        }
+        let segments = state.lock().unwrap().finals.clone();
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].duration_ms, 500);
+        for (index, expected) in ["Ready now?", "Yes.", "Next."].iter().enumerate() {
+            let segment = &segments[index];
+            assert_eq!(segment.speaker, Some(index as u16));
+            assert_eq!(segment.text, *expected);
+            let job = queue.try_recv().unwrap();
+            assert_eq!(job.segment_id, segment.id);
+            assert_eq!(job.text, *expected);
+        }
+        assert!(queue.try_recv().is_err());
+        result["start"] = 3.into();
+        result["channel"]["alternatives"][0]["words"][1]["speaker"] = (-1).into();
+        handle_provider_text(
+            &result.to_string(),
+            1,
+            &mut dedupe,
+            0,
+            16000,
+            &state,
+            &notifier,
+            None,
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.finals[3].speaker, None);
+        assert_eq!(state.finals[3].text, "Ready now? Yes. Next.");
     }
 
     #[test]

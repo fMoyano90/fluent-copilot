@@ -49,6 +49,8 @@ pub(crate) struct TranslationState {
     preview_source: String,
     #[serde(skip)]
     preview_epoch: u64,
+    #[serde(skip)]
+    cleared_through: Option<u64>,
     pub(crate) session: u64,
     pub(crate) sequence: u64,
     pub(crate) phase: TranslationPhase,
@@ -419,6 +421,14 @@ impl TranslationSink {
         if text.trim().is_empty() || self.cancel.is_cancelled() {
             return;
         }
+        if !self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(segment_id)
+        {
+            return;
+        }
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !state.active(self.session) {
@@ -446,12 +456,6 @@ impl TranslationSink {
             enqueued_at: Instant::now(),
         };
         self.cancel.run_if_active(|| {
-            {
-                let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-                if !seen.insert(segment_id) {
-                    return;
-                }
-            }
             match self.queue.try_send(job) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
@@ -633,6 +637,20 @@ fn mutate(
 }
 
 impl TranslationState {
+    pub(crate) fn clear_conversation(&mut self, sequence: u64) {
+        self.cleared_through = Some(sequence);
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        self.preview = None;
+        self.preview_source.clear();
+        self.segments.clear();
+        self.latency_ms = None;
+        self.touch();
+    }
+
+    fn stale(&self, id: u64) -> bool {
+        self.cleared_through.is_some_and(|last| id <= last)
+    }
+
     pub(crate) fn start_session(&mut self, session: u64, enabled: bool) {
         *self = Self {
             session,
@@ -676,7 +694,7 @@ impl TranslationState {
         text: String,
         latency_ms: u64,
     ) -> bool {
-        if !self.active(session) || text.trim().is_empty() {
+        if !self.active(session) || self.stale(segment_id) || text.trim().is_empty() {
             return false;
         }
         if self.segments.len() >= MAX_SEGMENTS {
@@ -811,6 +829,14 @@ async fn run_worker<P: TranslationProvider + Send>(
         queue.recv().await.map(|job| (job, queue))
     });
     let results = jobs
+        .filter(|job| {
+            std::future::ready(
+                !state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stale(job.segment_id),
+            )
+        })
         .map(|job| async {
             if !state
                 .lock()
@@ -868,12 +894,19 @@ async fn run_worker<P: TranslationProvider + Send>(
                 );
             }
             Err(failure) => {
+                let mut stale = false;
                 mutate(
                     &state,
                     session,
-                    |t| t.fail_terminal(session, failure.message()),
+                    |t| {
+                        stale = t.stale(job.segment_id);
+                        !stale && t.fail_terminal(session, failure.message())
+                    },
                     &notifier,
                 );
+                if stale {
+                    continue;
+                }
                 return;
             }
         }
@@ -1593,6 +1626,80 @@ mod tests {
         sink.enqueue(999, "duplicate overflow".into());
         assert_eq!(state.lock().unwrap().dropped_segments, 1);
         assert!(state.lock().unwrap().segments.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_provider_limits_stop_only_drafts() {
+        for failure in [
+            TranslationFailure::RateLimit,
+            TranslationFailure::Credits,
+            TranslationFailure::KeyRejected,
+        ] {
+            let state = active_state(1);
+            let cancel = Cancel::default();
+            let notifier = Notifier::default();
+            let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+            let (tx, rx) = watch::channel(None);
+            sink.previews = Some(tx);
+            let provider = FakeProvider::new(vec![
+                FakeReply::Immediate(Err(failure)),
+                FakeReply::Immediate(Ok("Texto final".into())),
+            ]);
+            let requests = provider.requests.clone();
+            let task = tokio::spawn(run_worker(
+                provider,
+                "synthetic".into(),
+                queue,
+                Some(rx),
+                state.clone(),
+                notifier,
+                1,
+                cancel.clone(),
+                Duration::from_secs(5),
+            ));
+            sink.partial(Some("Initial draft"));
+            wait_until(|| sink.previews.as_ref().unwrap().is_closed()).await;
+            sink.partial(Some("Another draft"));
+            sink.enqueue(1, "Final text".into());
+            wait_until(|| !state.lock().unwrap().segments.is_empty()).await;
+            assert_eq!(state.lock().unwrap().segments[0].text, "Texto final");
+            assert_eq!(requests.lock().unwrap().len(), 2);
+            cancel.cancel();
+            task.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn clearing_keeps_translation_active_and_rejects_old_finals() {
+        let mut state = TranslationState::default();
+        state.start_session(1, true);
+        assert!(state.apply_result(1, 1, "Old".into(), 1));
+        state.clear_conversation(3);
+        assert!(state.segments.is_empty());
+        assert!(!state.apply_result(1, 2, "Late".into(), 1));
+        assert!(state.apply_result(1, 4, "New".into(), 1));
+        assert_eq!(state.segments.len(), 1);
+    }
+
+    #[test]
+    fn promoted_preview_deduplicates_repeated_final_ids() {
+        let state = active_state(1);
+        let (mut sink, mut queue) =
+            test_sink(state.clone(), Notifier::default(), Cancel::default(), 1);
+        let (tx, _rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        {
+            let mut inner = state.lock().unwrap();
+            inner.preview_source = "The branch".into();
+            inner.preview = Some("La rama".into());
+        }
+        sink.enqueue(42, "The branch".into());
+        sink.enqueue(42, "The branch".into());
+        assert_eq!(state.lock().unwrap().segments[0].text, "La rama");
+        assert!(matches!(
+            queue.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ import {
   MessageSquareText,
   ArrowUp,
   PanelRight,
+  RotateCcw,
   Plus,
   Send,
   Sparkles,
@@ -26,7 +27,7 @@ import {
   requestAssistance,
 } from "./assistance";
 import { isRemoteTranscription } from "./audio";
-import { conversation, type Line, sources, target } from "./session";
+import { conversation, type Line, target } from "./session";
 import { CaptureIndicators, SessionControls, type SessionProps } from "./SessionControls";
 
 const clock = new Intl.DateTimeFormat("es-CL", {
@@ -55,8 +56,9 @@ function Reply({ result }: { result: AssistanceResult }) {
     speech.voice = voice;
     speech.lang = voice.lang;
     speech.onend = () => play(false);
-    speech.onerror = () => {
+    speech.onerror = ({ error }) => {
       play(false);
+      if (error === "canceled" || error === "interrupted") return;
       notify("Se interrumpió la reproducción.");
     };
     notify("");
@@ -99,7 +101,13 @@ function Reply({ result }: { result: AssistanceResult }) {
   );
 }
 
-export function LiveSession({ settings, ...props }: SessionProps & { settings: boolean }) {
+type LiveProps = SessionProps & { settings: boolean };
+
+export function LiveSession(props: LiveProps) {
+  return <Conversation key={props.audio.sessionKey} {...props} />;
+}
+
+function Conversation({ settings, ...props }: LiveProps) {
   const { audio, prefs } = props;
   const lines = conversation(audio.status);
   const [current, ...history] = lines;
@@ -156,8 +164,25 @@ export function LiveSession({ settings, ...props }: SessionProps & { settings: b
     if (Math.abs(shift) >= 1) pane.scrollTop += shift;
   });
   const [selected, select] = useState<Line[]>([]);
+  const [aliases, setAliases] = useState<Record<string, number>>({});
+  const [editing, setEditing] = useState<Line>();
+  const resetDialog = useRef<HTMLDialogElement>(null);
+  const speakerDialog = useRef<HTMLDialogElement>(null);
+  const [resetError, setResetError] = useState(false);
+  function corrected(line: Line) {
+    if (line.speaker === undefined) return line;
+    const speaker = aliases[`${line.speakerScope}:${line.speaker}`] ?? line.speaker;
+    return { ...line, speaker };
+  }
+  const speakers = Array.from(
+    new Set(
+      lines
+        .filter((line) => line.speakerScope === editing?.speakerScope)
+        .flatMap((line) => (line.speaker === undefined ? [] : [line.speaker])),
+    ),
+  ).sort((a, b) => a - b);
   const [manual, edit] = useState("");
-  const context = contextFromSegments(manual, selected);
+  const context = contextFromSegments(manual, selected.map(corrected));
   const [expanded, expand] = useState(false);
   const [idea, type] = useState("");
   const [pending, wait] = useState<AssistanceAction>();
@@ -204,7 +229,22 @@ export function LiveSession({ settings, ...props }: SessionProps & { settings: b
     return (
       <article key={line.key} className={latest ? "current panel" : "past"}>
         <div className="row">
-          <strong>{line.source === "mic" ? "Tú" : "Audio del sistema"}</strong>
+          {line.speaker === undefined ? (
+            <strong>{line.source === "mic" ? "Tú" : "Audio del sistema"}</strong>
+          ) : (
+            <button
+              type="button"
+              className="speaker"
+              title="Corregir participante"
+              onClick={() => {
+                setEditing(line);
+                speakerDialog.current?.showModal();
+              }}
+            >
+              <strong>Participante {(corrected(line).speaker ?? line.speaker) + 1}</strong>
+              <ChevronDown size={14} />
+            </button>
+          )}
           <time>{clock.format(line.time)}</time>
           <button
             type="button"
@@ -221,7 +261,7 @@ export function LiveSession({ settings, ...props }: SessionProps & { settings: b
               const next = included
                 ? selected.filter((item) => item.key !== line.key)
                 : [...selected, line];
-              const nextContext = contextFromSegments(manual, next);
+              const nextContext = contextFromSegments(manual, next.map(corrected));
               if (!included && [...nextContext].length > maxAssistanceInput) {
                 fail("El contexto supera los 4096 caracteres. Quita alguna intervención.");
                 return;
@@ -263,6 +303,11 @@ export function LiveSession({ settings, ...props }: SessionProps & { settings: b
     );
   }
   const visible = markedOnly ? lines.filter((line) => marks.includes(line.key)) : history;
+  const system = audio.status?.[1];
+  const speech = system?.transcription;
+  const preview =
+    speech?.partial && system?.translation.session === speech.session && system.translation.preview;
+  const draft = preview || speech?.partial || "…";
   const transcribing = audio.status?.some(({ transcription }) =>
     isRemoteTranscription(transcription),
   );
@@ -271,6 +316,16 @@ export function LiveSession({ settings, ...props }: SessionProps & { settings: b
       <div className="toolbar row">
         <h1>Live Session</h1>
         <SessionControls {...props} />
+        <button
+          type="button"
+          title="Limpiar conversación y mantener las capturas"
+          onClick={() => {
+            setResetError(false);
+            resetDialog.current?.showModal();
+          }}
+        >
+          <RotateCcw /> Nueva sesión
+        </button>
         <button
           type="button"
           className="counter"
@@ -289,23 +344,88 @@ export function LiveSession({ settings, ...props }: SessionProps & { settings: b
           <PanelRight /> Historial
         </button>
       </div>
-      <div className="session-feed">
+      <dialog
+        ref={resetDialog}
+        aria-labelledby="reset-title"
+        onCancel={(event) => {
+          if (audio.resetting) event.preventDefault();
+        }}
+      >
+        <h2 id="reset-title">¿Empezar una nueva sesión?</h2>
+        <p>
+          Se borrarán el historial, los marcadores, las correcciones de participantes, el contexto y
+          las respuestas. Las capturas activas seguirán funcionando.
+        </p>
+        {resetError && <p role="alert">No se pudo limpiar la sesión. Vuelve a intentarlo.</p>}
+        <button
+          type="button"
+          disabled={audio.resetting}
+          onClick={() => resetDialog.current?.close()}
+        >
+          Cancelar
+        </button>
+        <button
+          type="button"
+          className="primary"
+          disabled={audio.resetting}
+          onClick={async () => {
+            cancel();
+            try {
+              await audio.reset();
+            } catch {
+              setResetError(true);
+            }
+          }}
+        >
+          {audio.resetting ? "Limpiando…" : "Limpiar y continuar"}
+        </button>
+      </dialog>
+      <dialog
+        ref={speakerDialog}
+        aria-labelledby="speaker-title"
+        onClose={() => setEditing(undefined)}
+      >
+        <h2 id="speaker-title">Corregir participante</h2>
+        {editing?.speaker !== undefined && (
+          <>
+            <p>
+              Deepgram identificó esta voz como Participante {editing.speaker + 1}. Elige a quién
+              corresponde para corregir sus intervenciones anteriores y futuras en esta conexión.
+            </p>
+            {speakers.map((speaker) => (
+              <button
+                type="button"
+                key={speaker}
+                aria-pressed={corrected(editing).speaker === speaker}
+                onClick={() => {
+                  setAliases({
+                    ...aliases,
+                    [`${editing.speakerScope}:${editing.speaker}`]: speaker,
+                  });
+                  invalidate("reply");
+                  speakerDialog.current?.close();
+                }}
+              >
+                Participante {speaker + 1}
+                {speaker === editing.speaker ? " (original)" : ""}
+              </button>
+            ))}
+          </>
+        )}
+        <button type="button" onClick={() => speakerDialog.current?.close()}>
+          Cancelar
+        </button>
+      </dialog>
+      <div className="session-feed" data-transcribing={transcribing}>
         <CaptureIndicators audio={audio} />
-        {transcribing && (
-          <section className="partial" aria-label="Borradores en vivo">
-            {audio.status?.map(({ transcription: t, translation }, index) => {
-              if (!isRemoteTranscription(t)) return null;
-              const preview = t.partial && translation.preview;
-              const text = preview || t.partial || "…";
-              return (
-                <div key={sources[index]} className="draft-line">
-                  <small>{index === 0 ? "Tú" : "Sistema"} · Borrador</small>
-                  <p lang={preview ? target[t.language] : t.language} title={text}>
-                    <span>{text}</span>
-                  </p>
-                </div>
-              );
-            })}
+        {speech && isRemoteTranscription(speech) && (
+          <section className="partial" aria-label="Borrador en vivo">
+            <div className="draft-line">
+              <small>Sistema · Borrador</small>
+              <p lang={preview ? target[speech.language] : speech.language} title={draft}>
+                <span>{draft}</span>
+              </p>
+            </div>
           </section>
         )}
         {current ? (

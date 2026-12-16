@@ -37,6 +37,7 @@ fn main() -> tauri::Result<()> {
             audio::system::system_outputs,
             audio::set_capture,
             audio::audio_status,
+            audio::reset_session,
             credentials::credential_status,
             credentials::save_deepgram_key,
             credentials::delete_deepgram_key,

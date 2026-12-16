@@ -146,6 +146,18 @@ export function ProfileEditor({
         !error && <p role="status">Leyendo profile.md…</p>
       )}
       {error && <p role="alert">{error}</p>}
+      {enabled && (!valid || error) && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            saved(false, "Uso del perfil desactivado");
+            close();
+          }}
+        >
+          Desactivar perfil sin modificar el archivo
+        </button>
+      )}
     </dialog>
   );
 }
