@@ -263,8 +263,8 @@ export function CaptureIndicators({ audio }: { audio: AudioControls }) {
             aria-label={description}
           >
             {id === "mic" ? <Mic /> : <Monitor />}
-            {names[id]}
             <Icon aria-label={label} />
+            <span>{id === "mic" ? names.mic : "Sistema"}</span>
             {running && (
               <meter
                 max={1}

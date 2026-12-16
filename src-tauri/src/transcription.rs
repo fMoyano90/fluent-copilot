@@ -78,6 +78,8 @@ pub(crate) struct Transcript {
     sent_ms: u64,
     #[serde(skip)]
     cleared_ms: u64,
+    #[serde(skip)]
+    conversation: u64,
     pub(crate) language: Language,
     pub(crate) session: u64,
     pub(crate) sequence: u64,
@@ -328,6 +330,7 @@ impl Default for RetryPolicy {
 }
 
 struct AudioChunk {
+    conversation: u64,
     bytes: Vec<u8>,
     frames: u32,
 }
@@ -499,7 +502,14 @@ impl Session {
         }
     }
 
-    pub(crate) fn push_samples(&self, data: &[f32], channels: usize) {
+    pub(crate) fn conversation(&self) -> u64 {
+        self.transcript
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .conversation
+    }
+
+    pub(crate) fn push_samples(&self, data: &[f32], channels: usize, conversation: u64) {
         if self.cancel.is_cancelled() {
             return;
         }
@@ -508,6 +518,7 @@ impl Session {
             return;
         }
         let chunk = AudioChunk {
+            conversation,
             bytes,
             frames: frames as u32,
         };
@@ -688,6 +699,7 @@ fn parse_after(raw: &str, cleared_ms: u64) -> ProviderMessage {
 
 impl Transcript {
     pub(crate) fn clear_conversation(&mut self) {
+        self.conversation = self.conversation.wrapping_add(1);
         self.cleared_ms = self.sent_ms;
         self.finals.clear();
         self.partial = None;
@@ -1213,6 +1225,9 @@ async fn run_session<P: ListenProvider>(
                         mutate(&transcript, session, |t| t.stop(session), &notifier);
                         return;
                     };
+                    if chunk.conversation != transcript.lock().unwrap_or_else(|e| e.into_inner()).conversation {
+                        continue;
+                    }
                     let sending = writer.send_audio(&chunk.bytes);
                     tokio::pin!(sending);
                     let result = tokio::select! {
@@ -1225,8 +1240,12 @@ async fn run_session<P: ListenProvider>(
                     };
                     if matches!(result, Ok(Ok(()))) {
                         sent_samples = sent_samples.saturating_add(u64::from(chunk.frames));
-                        transcript.lock().unwrap_or_else(|e| e.into_inner()).sent_ms =
-                            sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
+                        let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
+                        state.sent_ms = sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
+                        // An old chunk already in flight still advances the provider's clock.
+                        if chunk.conversation != state.conversation {
+                            state.cleared_ms = state.sent_ms;
+                        }
                         last_audio_or_keepalive = Instant::now();
                     } else {
                         // The dequeued chunk was not confirmed sent; count it once.
@@ -1622,10 +1641,10 @@ mod tests {
             session: 1,
         };
         for _ in 0..AUDIO_QUEUE_CHUNKS {
-            session.push_samples(&[0.25, 0.25], 2);
+            session.push_samples(&[0.25, 0.25], 2, 0);
         }
         assert_eq!(state.lock().unwrap().dropped_frames, 0);
-        session.push_samples(&[0.25, 0.25], 2);
+        session.push_samples(&[0.25, 0.25], 2, 0);
         assert_eq!(state.lock().unwrap().dropped_frames, 1);
     }
 
@@ -1646,6 +1665,7 @@ mod tests {
         #[default]
         Normal,
         FailAfter(Arc<tokio::sync::Notify>),
+        FinishAfter(Arc<tokio::sync::Notify>),
         Hang,
     }
 
@@ -1668,6 +1688,11 @@ mod tests {
         async fn send_audio(&mut self, bytes: &[u8]) -> Result<(), ()> {
             match &self.mode {
                 SendMode::Normal => self.sent.send(Sent::Audio(bytes.to_vec())).map_err(|_| ()),
+                SendMode::FinishAfter(notify) => {
+                    let _ = self.sent.send(Sent::SendStarted);
+                    notify.notified().await;
+                    Ok(())
+                }
                 SendMode::FailAfter(notify) => {
                     let _ = self.sent.send(Sent::SendStarted);
                     notify.notified().await;
@@ -1810,6 +1835,7 @@ mod tests {
 
     fn chunk(marker: u8) -> AudioChunk {
         AudioChunk {
+            conversation: 0,
             bytes: vec![marker; 4],
             frames: 1600, // 100 ms at 16 kHz
         }
@@ -1843,6 +1869,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_during_send_excludes_the_late_final_without_reconnecting() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut h = spawn_session_with_mode(
+            vec![Ok(())],
+            test_policy(),
+            SendMode::FinishAfter(release.clone()),
+        );
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        h.audio.send(chunk(1)).await.unwrap();
+        wait_send_started(&mut handle.sent).await;
+        h.state.lock().unwrap().clear_conversation();
+        release.notify_one();
+        handle
+            .incoming
+            .send(Frame::Text(result_json(true, 0.0, 0.1, "Old")))
+            .unwrap();
+        handle
+            .incoming
+            .send(Frame::Text(result_json(true, 0.1, 0.1, "New")))
+            .unwrap();
+        wait_until(|| {
+            h.state
+                .lock()
+                .unwrap()
+                .finals
+                .last()
+                .is_some_and(|line| line.text == "New")
+        })
+        .await;
+        assert_eq!(h.state.lock().unwrap().finals.len(), 1);
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_excludes_audio_queued_before_the_boundary() {
+        let mut h = spawn_session(vec![Ok(())], test_policy());
+        let mut handle = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        // No yield: the first chunk is still queued at the time of the reset.
+        h.audio.try_send(chunk(1)).unwrap();
+        h.state.lock().unwrap().clear_conversation();
+        h.audio
+            .try_send(AudioChunk {
+                conversation: 1,
+                ..chunk(2)
+            })
+            .unwrap();
+        let first = expect_audio(&mut handle.sent).await;
+        assert_eq!(first, vec![2; 4]);
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn clear_keeps_the_connection_and_rejects_delayed_words() {
         let mut h = spawn_session(vec![Ok(())], test_policy());
         let mut handle = next_handle(&mut h.handles).await;
@@ -1855,7 +1938,13 @@ mod tests {
             .incoming
             .send(Frame::Text(result_json(true, 0.0, 0.09, "Old")))
             .unwrap();
-        h.audio.send(chunk(2)).await.unwrap();
+        h.audio
+            .send(AudioChunk {
+                conversation: 1,
+                ..chunk(2)
+            })
+            .await
+            .unwrap();
         expect_audio(&mut handle.sent).await;
         let mixed = serde_json::json!({
             "type":"Results","is_final":true,"start":0,"duration":0.2,
@@ -2145,11 +2234,11 @@ mod tests {
             notifier,
             session: 1,
         };
-        session.push_samples(&[0.25, 0.25], 2);
+        session.push_samples(&[0.25, 0.25], 2, 0);
         assert!(rx.try_recv().is_ok());
         cancel.cancel();
-        session.push_samples(&[0.25, 0.25], 2);
-        session.push_samples(&[0.25, 0.25], 2);
+        session.push_samples(&[0.25, 0.25], 2, 0);
+        session.push_samples(&[0.25, 0.25], 2, 0);
         assert!(rx.try_recv().is_err(), "no send may occur after cancel");
         let _ = session;
     }

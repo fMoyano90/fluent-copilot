@@ -1,5 +1,33 @@
 # Project status
 
+## MVP stabilization
+
+2026-12-16 · Local changes awaiting manual acceptance. Astra reviewed `572f251` through the working tree with independent read-only reports from Sol and Gemini (two providers total). Five confirmed issues are recorded in `.ai/review-findings.md`: unstable device keys, reset crossing audio queues and pending writes, stale translations after word corrections, missing native protection against live mic drafts, and Settings reset overwriting profile consent and language.
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: lint, 72 frontend tests, TypeScript/Vite, rustfmt, Clippy, 112 Rust tests, Cargo check and native debug build. Synthetic tests include queued and in-flight audio, echo lookahead and Web Speech cancellation on changing views. Meter-only audio remains outside AEC by design (ADR 0010). The parent preserves opacity on Settings save.
+
+Manual gate on the new build: reselect legacy devices once and verify persistence across launches; clear mid-phrase with both sources and check that only new speech appears; check rapid native Play/Stop (stop before native registration remains an unverified timing risk), sustained capture, live providers, echo and the UI checks below. No live or GUI verification in this pass. The personal DMG predates these fixes.
+
+## Active language label
+
+Lowered the disabled select rule's specificity so the language overlay stays transparent during capture. Frontend lint, 14 session tests and the TypeScript/Vite build passed. Manual visual check pending in an active session.
+
+## Local playback and compact suggestions
+
+The maintainer reported missing English speech; `/usr/bin/say -v '?'` listed Samantha and Daniel on this Mac. Added a native fallback, a sample in Settings and a link to macOS voice settings. Copy and playback now sit next to the heading; disclosure opens on hover, focus or click. `pnpm check` passed (70 frontend, 107 Rust, native debug build). The Intel release passed ad hoc signature verification and `hdiutil verify` before replacing `Fluent-Copilot-0.1.0-intel.dmg`. Manual checks pending: audible playback, stopping, system settings destination, tooltip and long suggestions.
+
+## Live reading update
+
+The maintainer confirmed the sidebar installation and both wording modes. The latest turn now has up to 164px and **Volver a lo último** floats over scrolled history independently of anchor detection. `pnpm check` passed (68 frontend, 106 Rust); corrected a CSS ordering warning and reran lint successfully. The release app passed ad hoc signature verification and `Fluent-Copilot-0.1.0-intel-live.dmg` passed `hdiutil verify`. Pending manual multiline and live scrolling checks.
+
+## Sidebar update
+
+Audio indicators now live in navigation. **Limpiar contexto** sits beside the context count. `pnpm check` passed (67 frontend, 106 Rust), including mocked clearing without profile operations. The release app passed ad hoc signature verification and `Fluent-Copilot-0.1.0-intel-sidebar.dmg` passed `hdiutil verify`. Manual layout and installed-app checks pending.
+
+## Typed intention and local Intel build
+
+Added **Traducir** and **Redactar**. `pnpm check` passed (67 frontend, 106 Rust, native debug build). Mocked IPC covered mode changes and late results. Built a personal macOS 14.6+ x86_64 release via Tauri with a local bundle override and generated ICNS. The staged app passed ad hoc `codesign --verify --deep --strict`; `hdiutil verify` passed for `Fluent-Copilot-0.1.0-intel.dmg`. No Developer ID or notarization. Pending manual installation, permissions, Keychain access, capture and live OpenAI wording checks.
+
 ## Conversation-first layout
 
 The maintainer approved the compact 116px latest turn. Removed the history heading row and moved the bookmark filter to the toolbar. `pnpm check` passed again (66 frontend, 106 Rust, native build). Manual layout check pending.

@@ -3,8 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { type AssistanceIdea, assistanceDisclosure } from "./assistance";
 import * as audio from "./audio";
 import { LiveSession } from "./LiveSession";
+import { CaptureIndicators } from "./SessionControls";
 import { defaults, preferenceKey, readPreferences } from "./session";
 import { Settings } from "./Settings";
 import { useAudio } from "./useAudio";
@@ -69,34 +71,51 @@ test("preferences discard corrupt JSON and validate each stored value independen
   }
 });
 
-function Screen({ settings = false }) {
-  const controls = useAudio(defaults);
+function Screen({ settings = false, background = false, prefs = defaults }) {
+  const controls = useAudio(prefs);
   return settings ? (
     <Settings
-      prefs={{ ...defaults, useProfile: true }}
+      prefs={{ ...prefs, useProfile: true }}
       save={save}
       audio={controls}
       saving={false}
       setSaving={vi.fn()}
     />
   ) : (
-    <LiveSession
-      settings={false}
-      prefs={defaults}
-      save={save}
-      audio={controls}
-      configure={vi.fn()}
-    />
+    <>
+      <CaptureIndicators audio={controls} />
+      <LiveSession
+        settings={background}
+        prefs={prefs}
+        save={save}
+        audio={controls}
+        configure={vi.fn()}
+      />
+    </>
   );
 }
 
 async function click(label: string) {
   const button = Array.from(document.querySelectorAll("button")).find(
-    (item) => item.textContent?.trim() === label,
+    (item) => (item.getAttribute("aria-label") ?? item.textContent?.trim()) === label,
   );
   if (!button) throw new Error(`Missing button: ${label}`);
   await act(async () => button.click());
 }
+
+test("resetting devices and services keeps the active profile and session language", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  const prefs = {
+    ...defaults,
+    language: "es" as const,
+    micDevice: "0123456789abcdef",
+    openai: false,
+  };
+  await act(async () => root.render(<Screen settings prefs={prefs} />));
+  await click("Restablecer");
+  await click("Guardar cambios");
+  expect(save).toHaveBeenCalledWith({ ...defaults, language: "es", useProfile: true });
+});
 
 test.each(["missing", "unreadable"])(
   "Settings can revoke consent for a %s profile",
@@ -236,6 +255,8 @@ test("new session clears the conversation without interrupting either capture", 
   expect(document.body.textContent).not.toContain("Previous");
   expect(document.querySelector(".counter")?.textContent).toContain("Contexto: 0");
   expect(document.querySelectorAll(".signal")).toHaveLength(2);
+  expect(document.querySelector(".session-feed .signal")).toBeNull();
+  expect(document.querySelectorAll(".signals meter")).toHaveLength(2);
   await act(async () =>
     emit([
       running,
@@ -250,6 +271,44 @@ test("new session clears the conversation without interrupting either capture", 
     ]),
   );
   expect(document.querySelector(".draft-line")?.textContent).toContain("New speech");
+});
+
+test("jump to latest returns to the newest turn even without a measurable scroll anchor", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  const list = document.querySelector(".history-list");
+  if (!list) throw new Error("Missing conversation history");
+  expect(document.querySelector(".jump-live")).toBeNull();
+  await act(async () => {
+    list.scrollTop = 180;
+    list.dispatchEvent(new Event("scroll"));
+  });
+  await click("Volver a lo último");
+  expect(list.scrollTop).toBe(0);
+  expect(document.querySelector(".jump-live")).toBeNull();
+});
+
+test("OpenAI disclosure previews on hover, stays on click and closes with Escape", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  const info = document.querySelector(".assistance-info");
+  const tooltip = document.querySelector<HTMLElement>('[role="tooltip"]');
+  if (!info || !tooltip) throw new Error("Missing assistance disclosure");
+  expect(tooltip.hidden).toBe(true);
+  await act(async () => {
+    info.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+  });
+  expect(tooltip.hidden).toBe(false);
+  expect(tooltip.textContent).toBe(assistanceDisclosure);
+  await click("Qué se envía a OpenAI");
+  await act(async () => {
+    info.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+  });
+  expect(tooltip.hidden).toBe(false);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  });
+  expect(tooltip.hidden).toBe(true);
 });
 
 test("adding an earlier turn opens suggestions alongside the latest turn", async () => {
@@ -273,10 +332,19 @@ test("adding an earlier turn opens suggestions alongside the latest turn", async
   expect(panel?.hidden).toBe(false);
   expect(panel?.querySelector("textarea")?.value).toContain("Question 1");
   expect(panel?.querySelector(".speech")?.textContent).toBe("A reply");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  await click("Copiar");
+  expect(writeText).toHaveBeenCalledWith("A reply");
   expect(panel?.querySelector(".composer input")).toBeTruthy();
   expect(document.querySelector(".transcript .current")?.textContent).toContain("Question 2");
   expect(document.querySelector(".history-list")).toBe(list);
   expect(list?.textContent).not.toContain("Question 2");
+  await click("Limpiar contexto");
+  expect(panel?.querySelector("textarea")?.value).toBe("");
+  expect(panel?.querySelector(".speech")).toBeNull();
+  expect(list?.textContent).toContain("Question 1");
+  expect(vi.mocked(invoke).mock.calls.some(([name]) => name.endsWith("_profile"))).toBe(false);
 });
 
 test("remote speaker labels follow turns into history and selected context", async () => {
@@ -339,36 +407,103 @@ test("remote speaker labels follow turns into history and selected context", asy
   expect(document.querySelector(".current strong")?.textContent).toBe("Participante 3");
 });
 
-test.each(["canceled", "interrupted", "network"])("local voice handles %s", async (error) => {
-  vi.mocked(invoke).mockImplementation(async (name) =>
-    name === "request_assistance"
-      ? { kind: "reply", english: "Synthetic reply", spanish: "Respuesta" }
-      : null,
-  );
-  vi.stubGlobal("SpeechSynthesisUtterance", class {});
-  const speak = vi.fn();
-  vi.stubGlobal("speechSynthesis", {
-    getVoices: () => [{ localService: true, lang: "en-US" }],
-    speak,
-    cancel: () => speak.mock.calls[0][0].onerror({ error }),
+test("switching from translation to drafting keeps the idea and ignores a late translation", async () => {
+  let finish!: (value: AssistanceIdea) => void;
+  const late = new Promise<AssistanceIdea>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name !== "request_assistance") return null;
+    return (args as { action: string }).action === "idea"
+      ? late
+      : { kind: "idea", english: "I can't work tomorrow." };
   });
   await act(async () => root.render(<Screen />));
-  await act(async () =>
-    emit([
-      idle,
-      {
-        ...idle,
-        transcription: {
-          ...idle.transcription,
-          finals: [{ id: 1, text: "Question", start_ms: 0, duration_ms: 500, captured_at: 1000 }],
-        },
-      },
-    ]),
+  const input = document.querySelector<HTMLInputElement>(".composer input");
+  if (!input) throw new Error("Missing idea input");
+  const text = "Quiero decirle que mañana no puedo trabajar";
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submit = document.querySelector<HTMLButtonElement>(".composer [type=submit]");
+  if (!submit) throw new Error("Missing submit button");
+  await act(async () => submit.click());
+  expect(invoke).toHaveBeenCalledWith(
+    "request_assistance",
+    expect.objectContaining({ action: "idea", text }),
   );
-  await act(async () => document.querySelector<HTMLButtonElement>(".context-action")?.click());
+  await click("Redactar");
+  expect(input.value).toBe(text);
+  expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+  await act(async () => submit.click());
+  expect(invoke).toHaveBeenCalledWith("request_assistance", {
+    requestId: expect.any(Number),
+    action: "draft",
+    text,
+  });
+  await act(async () => finish({ kind: "idea", english: "Late translation" }));
+  expect(document.querySelector(".suggestion .speech")?.textContent).toBe("I can't work tomorrow.");
+  vi.stubGlobal("speechSynthesis", { getVoices: () => [] });
   await click("Escuchar");
-  await click("Detener");
-  expect(document.body.textContent?.includes("Se interrumpió la reproducción.")).toBe(
-    error === "network",
-  );
+  expect(invoke).toHaveBeenCalledWith("speak_english", { text: "I can't work tomorrow." });
 });
+
+test("voice setup opens macOS settings and retries native speech without a WebView voice", async () => {
+  vi.stubGlobal("speechSynthesis", { getVoices: () => [] });
+  let attempts = 0;
+  vi.mocked(invoke).mockImplementation(async (name) => {
+    if (name !== "speak_english") return null;
+    if (++attempts === 1) throw "No English voice";
+    return new Promise(() => {});
+  });
+  await act(async () => root.render(<Screen settings />));
+  await click("Probar voz");
+  expect(document.body.textContent).toContain("Descarga una voz en Configuración");
+  await click("Abrir voces de macOS");
+  expect(invoke).toHaveBeenCalledWith("open_voice_settings");
+  await click("Probar voz");
+  await click("Detener");
+  expect(invoke).toHaveBeenCalledWith("stop_speech");
+  expect(attempts).toBe(2);
+});
+
+test.each(["canceled", "interrupted", "network", "switch-view"])(
+  "local voice handles %s",
+  async (error) => {
+    vi.mocked(invoke).mockImplementation(async (name) =>
+      name === "request_assistance"
+        ? { kind: "reply", english: "Synthetic reply", spanish: "Respuesta" }
+        : null,
+    );
+    vi.stubGlobal("SpeechSynthesisUtterance", class {});
+    const speak = vi.fn();
+    const cancel = vi.fn(() => speak.mock.calls[0][0].onerror({ error }));
+    vi.stubGlobal("speechSynthesis", {
+      getVoices: () => [{ localService: true, lang: "en-US" }],
+      speak,
+      cancel,
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () =>
+      emit([
+        idle,
+        {
+          ...idle,
+          transcription: {
+            ...idle.transcription,
+            finals: [{ id: 1, text: "Question", start_ms: 0, duration_ms: 500, captured_at: 1000 }],
+          },
+        },
+      ]),
+    );
+    await act(async () => document.querySelector<HTMLButtonElement>(".context-action")?.click());
+    await click("Escuchar");
+    if (error === "switch-view") await act(async () => root.render(<Screen background />));
+    else await click("Detener");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent?.includes("Se interrumpió la reproducción.")).toBe(
+      error === "network",
+    );
+  },
+);

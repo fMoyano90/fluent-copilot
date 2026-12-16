@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import {
   AudioLines,
   Check,
@@ -12,6 +13,7 @@ import {
   Settings as Gear,
   Trash2,
   UserRound,
+  Volume2,
 } from "lucide-react";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
@@ -31,6 +33,7 @@ import {
 import { defaults, names, type Preferences, sources } from "./session";
 import type { AudioControls } from "./useAudio";
 import { ProfileEditor } from "./ProfileEditor";
+import { useSpeech } from "./useSpeech";
 
 const services = {
   deepgram: {
@@ -259,6 +262,43 @@ function ServiceCard({
   );
 }
 
+function VoiceSettings() {
+  const { playing, listen, message, notify } = useSpeech(
+    "Hello! This is how your suggestions will sound.",
+  );
+  return (
+    <section className="setting-card">
+      <div className="row">
+        <Volume2 />
+        <h2>Voz en inglés</h2>
+      </div>
+      <p>
+        En Accesibilidad → Leer y hablar (o Contenido leído) → Voz del sistema, selecciona
+        Administrar voces. Descarga una voz en inglés y vuelve a probar.
+      </p>
+      <div className="row voice-actions">
+        <button type="button" className="outline" onClick={listen}>
+          {playing ? "Detener" : "Probar voz"}
+        </button>
+        <button
+          type="button"
+          className="outline"
+          onClick={async () => {
+            try {
+              await invoke("open_voice_settings");
+            } catch {
+              notify("Abre Ajustes del Sistema → Accesibilidad en tu Mac.");
+            }
+          }}
+        >
+          Abrir voces de macOS
+        </button>
+      </div>
+      <p role="status">{message}</p>
+    </section>
+  );
+}
+
 export function Settings({
   prefs,
   save,
@@ -452,6 +492,7 @@ export function Settings({
           );
         })}
       </div>
+      <VoiceSettings />
       <footer className="settings-footer">
         <div className="summary">
           {ready && <Check />}
@@ -480,8 +521,13 @@ export function Settings({
           onClick={() => {
             deepgram.clear();
             openai.clear();
-            edit({ ...defaults, opacity: prefs.opacity });
-            notify("Valores iniciales · claves conservadas");
+            edit({
+              ...defaults,
+              opacity: prefs.opacity,
+              language: prefs.language,
+              useProfile: prefs.useProfile,
+            });
+            notify("Servicios y dispositivos restablecidos · claves conservadas");
           }}
         >
           Restablecer

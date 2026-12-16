@@ -53,6 +53,10 @@ impl Stream {
         })
     }
 
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
     // Runs on the capture worker, never in the CoreAudio callback.
     pub fn process<'a>(
         &'a mut self,
@@ -117,6 +121,23 @@ impl Drop for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_drops_microphone_lookahead_without_detaching_the_streams() {
+        let pair = Arc::default();
+        let _system = Stream::attach(Arc::clone(&pair), Source::System, 48000).unwrap();
+        let mut mic = Stream::attach(pair, Source::Mic, 48000).unwrap();
+        let old = [0.1; 480 * LOOKAHEAD];
+        assert!(mic.process(&old, 1).unwrap().0.is_empty());
+        mic.clear_pending();
+        assert!(
+            mic.process(&[0.0; 480 * LOOKAHEAD], 1)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(mic.process(&[0.0; 480], 1).unwrap().0.len(), 480);
+    }
 
     #[test]
     fn stereo_reference_and_mic_keep_independent_rates_across_ring_wraps() {

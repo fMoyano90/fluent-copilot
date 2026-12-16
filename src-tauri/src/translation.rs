@@ -377,6 +377,14 @@ pub(crate) struct TranslationSink {
     seen: Mutex<SeenSegments>,
 }
 
+// A changed word ("can" → "can't") is a correction, not a longer phrase.
+fn extends_phrase(latest: &str, prior: &str) -> bool {
+    prior.is_empty()
+        || latest
+            .strip_prefix(prior)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+}
+
 impl TranslationSink {
     pub(crate) fn partial(&self, text: Option<&str>) {
         let Some(tx) = &self.previews else { return };
@@ -388,7 +396,7 @@ impl TranslationSink {
             return;
         }
         let input = text.unwrap_or_default();
-        if input.is_empty() || !input.starts_with(&state.preview_source) {
+        if input.is_empty() || !extends_phrase(input, &state.preview_source) {
             state.preview_epoch = state.preview_epoch.wrapping_add(1);
             state.preview_source.clear();
             if state.preview.take().is_some() {
@@ -765,7 +773,7 @@ async fn run_previews(
                 biased;
                 changed = rx.changed() => {
                     if changed.is_err() { return; }
-                    if !rx.borrow().as_ref().is_some_and(|(id, text)| *id == epoch && text.starts_with(&input)) {
+                    if !rx.borrow().as_ref().is_some_and(|(id, text)| *id == epoch && extends_phrase(text, &input)) {
                         break None;
                     }
                 }
@@ -787,10 +795,9 @@ async fn run_previews(
                 |state| {
                     if !state.active(session)
                         || state.preview_epoch != epoch
-                        || !rx
-                            .borrow()
-                            .as_ref()
-                            .is_some_and(|(id, latest)| *id == epoch && latest.starts_with(&input))
+                        || !rx.borrow().as_ref().is_some_and(|(id, latest)| {
+                            *id == epoch && extends_phrase(latest, &input)
+                        })
                     {
                         return false;
                     }
@@ -1679,6 +1686,23 @@ mod tests {
         assert!(!state.apply_result(1, 2, "Late".into(), 1));
         assert!(state.apply_result(1, 4, "New".into(), 1));
         assert_eq!(state.segments.len(), 1);
+    }
+
+    #[test]
+    fn a_contraction_invalidates_the_previous_positive_preview() {
+        let state = active_state(1);
+        let (mut sink, _) = test_sink(state.clone(), Notifier::default(), Cancel::default(), 1);
+        let (tx, _rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        {
+            let mut inner = state.lock().unwrap();
+            inner.preview_source = "We can".into();
+            inner.preview = Some("Podemos".into());
+        }
+        sink.partial(Some("We can ship"));
+        assert!(state.lock().unwrap().preview.is_some());
+        sink.partial(Some("We can't ship"));
+        assert!(state.lock().unwrap().preview.is_none());
     }
 
     #[test]

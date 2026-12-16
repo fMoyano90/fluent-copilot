@@ -4,6 +4,9 @@
   "windows": ["main"],
   "permissions": [
     "allow-app-version",
+    "allow-speak-english",
+    "allow-stop-speech",
+    "allow-open-voice-settings",
     "allow-set-capture",
     "allow-audio-status",
     "allow-reset-session",

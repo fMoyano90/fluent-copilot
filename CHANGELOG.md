@@ -6,6 +6,12 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Test English playback and open macOS voice settings from Settings. Use local macOS speech when the WebView cannot find an English voice.
+- Move copy and playback into the suggestion heading. Show OpenAI usage details on hover, focus or click and let the context field expand into available space.
+- Give the current turn up to 164px for multiline translations and float **Volver a lo último** over scrolled history.
+- Move microphone and system audio status and levels into navigation to free up conversation space.
+- Replace the trash icon next to profile status with **Limpiar contexto** beside the context count.
+- Choose **Traducir** for the exact thought or **Redactar** to turn a described intention into ready-to-say English. Switching modes keeps the input and cancels unfinished wording.
 - Live Session keeps the latest turn in a compact purple row above scrollable history, with matching text sizes. Suggestions, context and idea input share a collapsible side panel.
 - **Nueva sesión** clears conversation data and assistance without stopping active sources, echo cancellation, transcription or translation.
 - Correct a participant number from any remote turn. Corrections apply to that voice's history, future turns and selected context within its connection.
@@ -47,6 +53,14 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Translation consent in the UI and tests reuses the shared `ConsentState` helpers with two independent per-source state values instead of duplicate translation-consent helpers, while keeping the transcription prerequisite and distinct active-phase display.
 - Credential resolution, status, save and delete use shared generic internals for the fixed Deepgram and OpenAI accounts with isolated environment overrides and static error allowlists; the existing Deepgram Keychain account and commands are preserved.
 - `reqwest 0.13.5` is now a direct dependency with `rustls-no-provider` (reusing the pinned rustls ring provider and platform verifier) for the fixed HTTPS client; the pinned `Cargo.lock` adds only the transitive TLS platform packages.
+
+### Fixed
+
+- Retain selected devices across launches. Previously saved random IDs require one explicit reselection.
+- Discard pre-reset queued audio and echo lookahead, and exclude delayed results for writes already in progress.
+- Invalidate draft translations when the last word changes, including contractions. Reject live microphone translation in the native command.
+- Preserve the conversation language and profile preference when resetting devices and services.
+- Keep the native language selector transparent during capture so the language pair appears only once.
 
 ### Security
 

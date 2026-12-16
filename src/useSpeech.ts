@@ -1,0 +1,70 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useRef, useState } from "react";
+
+export function useSpeech(text: string) {
+  const [playing, play] = useState(false);
+  const [message, notify] = useState("");
+  const active = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      const stop = active.current;
+      active.current = null;
+      stop?.();
+    },
+    [],
+  );
+
+  function listen() {
+    if (active.current) {
+      active.current();
+      active.current = null;
+      play(false);
+      return;
+    }
+    notify("");
+    play(true);
+    const synth = window.speechSynthesis;
+    const voices = synth?.getVoices().filter((v) => v.localService && /^en[-_]/i.test(v.lang));
+    const voice = voices?.find((v) => /^(Samantha|Daniel)\b/.test(v.name)) ?? voices?.[0];
+    function nativeSpeech() {
+      const stop = () =>
+        void invoke("stop_speech").catch(() => notify("No se pudo detener la voz."));
+      active.current = stop;
+      void invoke("speak_english", { text })
+        .catch((error) => {
+          if (active.current === stop)
+            notify(
+              error === "No English voice"
+                ? "Descarga una voz en Configuración → Voz en inglés."
+                : "No se pudo reproducir. Prueba la voz en Configuración.",
+            );
+        })
+        .finally(() => {
+          if (active.current !== stop) return;
+          active.current = null;
+          play(false);
+        });
+    }
+    if (!voice) return nativeSpeech();
+    const speech = new SpeechSynthesisUtterance(text);
+    speech.voice = voice;
+    speech.lang = voice.lang;
+    const stop = () => synth.cancel();
+    active.current = stop;
+    speech.onend = () => {
+      if (active.current !== stop) return;
+      active.current = null;
+      play(false);
+    };
+    speech.onerror = ({ error }) => {
+      if (active.current !== stop) return;
+      if (error === "voice-unavailable" || error === "language-unavailable") return nativeSpeech();
+      active.current = null;
+      play(false);
+      if (error !== "canceled" && error !== "interrupted")
+        notify("Se interrumpió la reproducción.");
+    };
+    synth.speak(speech);
+  }
+  return { playing, listen, message, notify };
+}

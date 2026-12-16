@@ -9,6 +9,8 @@ mod credentials;
 #[cfg(target_os = "macos")]
 mod profile;
 #[cfg(target_os = "macos")]
+mod speech;
+#[cfg(target_os = "macos")]
 mod transcription;
 #[cfg(target_os = "macos")]
 mod translation;
@@ -31,8 +33,12 @@ fn main() -> tauri::Result<()> {
     let builder = builder
         .manage(audio::Capture::default())
         .manage(assistance::Assistance::default())
+        .manage(speech::Speech::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
+            speech::speak_english,
+            speech::stop_speech,
+            speech::open_voice_settings,
             audio::microphone::microphone_inputs,
             audio::system::system_outputs,
             audio::set_capture,
@@ -56,6 +62,7 @@ fn main() -> tauri::Result<()> {
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
             ) {
                 window.state::<assistance::Assistance>().shutdown();
+                window.state::<speech::Speech>().stop();
                 window.state::<audio::Capture>().shutdown();
             }
         });
@@ -70,6 +77,7 @@ fn main() -> tauri::Result<()> {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 _app.state::<assistance::Assistance>().shutdown();
+                _app.state::<speech::Speech>().stop();
                 _app.state::<audio::Capture>().shutdown();
             }
         });

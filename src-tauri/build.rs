@@ -1,6 +1,9 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = tauri_build::AppManifest::new().commands(&[
         "app_version",
+        "speak_english",
+        "stop_speech",
+        "open_voice_settings",
         "set_capture",
         "audio_status",
         "reset_session",
