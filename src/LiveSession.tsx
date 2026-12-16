@@ -113,14 +113,18 @@ function Conversation({ settings, ...props }: LiveProps) {
   const [current, ...history] = lines;
   const [marks, mark] = useState<string[]>([]);
   const [markedOnly, filter] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(() => !matchMedia("(max-width: 820px)").matches);
+  const [compact, setCompact] = useState(() => matchMedia("(max-width: 820px)").matches);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(!compact);
   const [reading, setReading] = useState(false);
   const list = useRef<HTMLDivElement>(null);
   const anchor = useRef<{ item: Element; top: number } | null>(null);
 
   useEffect(() => {
     const narrow = matchMedia("(max-width: 820px)");
-    const resize = () => setHistoryOpen(!narrow.matches);
+    const resize = () => {
+      setCompact(narrow.matches);
+      setSuggestionsOpen(!narrow.matches);
+    };
     narrow.addEventListener("change", resize);
     return () => narrow.removeEventListener("change", resize);
   }, []);
@@ -183,11 +187,14 @@ function Conversation({ settings, ...props }: LiveProps) {
   ).sort((a, b) => a - b);
   const [manual, edit] = useState("");
   const context = contextFromSegments(manual, selected.map(corrected));
-  const [expanded, expand] = useState(false);
   const [idea, type] = useState("");
   const [pending, wait] = useState<AssistanceAction>();
   const [result, show] = useState<AssistanceResult>();
   const [error, fail] = useState("");
+  const suggestions = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if ((result || error) && suggestions.current) suggestions.current.scrollTop = 0;
+  }, [result, error]);
   const tracker = useRef(createAssistanceTracker()).current;
   useEffect(
     () => () => {
@@ -262,15 +269,14 @@ function Conversation({ settings, ...props }: LiveProps) {
                 ? selected.filter((item) => item.key !== line.key)
                 : [...selected, line];
               const nextContext = contextFromSegments(manual, next.map(corrected));
+              if (!included) setSuggestionsOpen(true);
               if (!included && [...nextContext].length > maxAssistanceInput) {
                 fail("El contexto supera los 4096 caracteres. Quita alguna intervención.");
                 return;
               }
               select(next);
-              if (matchMedia("(max-width: 820px)").matches) setHistoryOpen(false);
               if (included || !prefs.openai) invalidate("reply");
               else void send("reply", nextContext);
-              expand(true);
             }}
           >
             {included ? <Check /> : <Plus />}
@@ -302,7 +308,7 @@ function Conversation({ settings, ...props }: LiveProps) {
       </article>
     );
   }
-  const visible = markedOnly ? lines.filter((line) => marks.includes(line.key)) : history;
+  const visible = markedOnly ? history.filter((line) => marks.includes(line.key)) : history;
   const system = audio.status?.[1];
   const speech = system?.transcription;
   const preview =
@@ -312,7 +318,7 @@ function Conversation({ settings, ...props }: LiveProps) {
     isRemoteTranscription(transcription),
   );
   return (
-    <section className={historyOpen ? "live split" : "live"}>
+    <section className={suggestionsOpen ? "live split" : "live"}>
       <div className="toolbar row">
         <h1>Live Session</h1>
         <SessionControls {...props} />
@@ -328,20 +334,32 @@ function Conversation({ settings, ...props }: LiveProps) {
         </button>
         <button
           type="button"
-          className="counter"
-          aria-expanded={expanded}
-          onClick={() => expand(!expanded)}
+          title="Solo marcadas"
+          aria-pressed={markedOnly}
+          onClick={() => {
+            followLive();
+            filter(!markedOnly);
+            if (compact) setSuggestionsOpen(false);
+          }}
         >
-          <Layers /> Contexto: {selected.length + Number(!!manual.trim())} <ChevronDown />
+          <Bookmark fill={markedOnly ? "currentColor" : "none"} />
         </button>
         <button
           type="button"
-          aria-expanded={historyOpen}
-          aria-controls="history"
-          title={historyOpen ? "Ocultar conversación" : "Mostrar conversación"}
-          onClick={() => setHistoryOpen(!historyOpen)}
+          className="toggle-suggestions"
+          aria-expanded={suggestionsOpen}
+          aria-controls="suggestions"
+          onClick={() => setSuggestionsOpen(!suggestionsOpen)}
         >
-          <PanelRight /> Historial
+          {compact && suggestionsOpen ? (
+            <>
+              <MessageSquareText /> Conversación
+            </>
+          ) : (
+            <>
+              <PanelRight /> Sugerencias
+            </>
+          )}
         </button>
       </div>
       <dialog
@@ -416,7 +434,7 @@ function Conversation({ settings, ...props }: LiveProps) {
           Cancelar
         </button>
       </dialog>
-      <div className="session-feed" data-transcribing={transcribing}>
+      <section className="session-feed" aria-label="Conversación">
         <CaptureIndicators audio={audio} />
         {speech && isRemoteTranscription(speech) && (
           <section className="partial" aria-label="Borrador en vivo">
@@ -428,24 +446,46 @@ function Conversation({ settings, ...props }: LiveProps) {
             </div>
           </section>
         )}
-        {current ? (
-          renderLine(current, true)
-        ) : (
-          <article className="current panel">
-            <h2>
-              {transcribing
-                ? "Esperando la primera intervención…"
-                : "Tu conversación aparecerá aquí"}
-            </h2>
-            {!transcribing && (
-              <p>
-                En «Iniciar sesión», elige una fuente y activa la transcripción. Puedes añadir la
-                traducción antes de iniciar.
-              </p>
+        <div className="transcript panel">
+          {current ? (
+            renderLine(current, true)
+          ) : (
+            <article className="current panel">
+              <h2>
+                {transcribing
+                  ? "Esperando la primera intervención…"
+                  : "Tu conversación aparecerá aquí"}
+              </h2>
+              {!transcribing && (
+                <p>
+                  En «Iniciar sesión», elige una fuente y activa la transcripción. Puedes añadir la
+                  traducción antes de iniciar.
+                </p>
+              )}
+            </article>
+          )}
+          <section className="history" aria-label="Historial de conversación">
+            {reading && (
+              <button type="button" onClick={followLive}>
+                <ArrowUp /> Volver a lo último
+              </button>
             )}
-          </article>
-        )}
-        <section className="suggestion panel">
+            <div className="history-list" ref={list} onScroll={rememberPosition}>
+              {visible.length ? (
+                visible.map((line) => renderLine(line))
+              ) : (
+                <p>
+                  {markedOnly
+                    ? "Sin intervenciones anteriores marcadas."
+                    : "Aquí verás las intervenciones anteriores."}
+                </p>
+              )}
+            </div>
+          </section>
+        </div>
+      </section>
+      <aside id="suggestions" hidden={!suggestionsOpen} aria-label="Sugerencias">
+        <section className="suggestion panel" ref={suggestions}>
           <div className="row">
             <Sparkles />
             <h2 className="grow">Respuesta sugerida</h2>
@@ -464,26 +504,24 @@ function Conversation({ settings, ...props }: LiveProps) {
               <Trash2 />
             </button>
           </div>
-          {expanded && (
-            <textarea
-              aria-label="Contexto o pregunta"
-              placeholder="Escribe una pregunta o selecciona intervenciones…"
-              value={context}
-              onChange={(event) => {
-                invalidate("reply");
-                select([]);
-                edit(event.currentTarget.value);
-              }}
-            />
-          )}
           {result && !settings && <Reply result={result} />}
           {error && <p role="alert">{error}</p>}
+          <label className="counter row" htmlFor="reply-context">
+            <Layers /> Contexto: {selected.length + Number(!!manual.trim())}
+          </label>
+          <textarea
+            id="reply-context"
+            rows={3}
+            aria-label="Contexto o pregunta"
+            placeholder="Escribe una pregunta o selecciona intervenciones…"
+            value={context}
+            onChange={(event) => {
+              invalidate("reply");
+              select([]);
+              edit(event.currentTarget.value);
+            }}
+          />
           <div className="row prompt">
-            <p>
-              {prefs.openai
-                ? assistanceDisclosure
-                : "Activa OpenAI en Configuración para recibir sugerencias."}
-            </p>
             {pending ? (
               <button type="button" className="outline" onClick={cancel}>
                 Generando… Cancelar
@@ -492,84 +530,45 @@ function Conversation({ settings, ...props }: LiveProps) {
               <button
                 type="button"
                 className="primary"
-                disabled={!prefs.openai}
-                onClick={() => {
-                  if (!context.trim()) {
-                    expand(true);
-                    return;
-                  }
-                  void send("reply", context);
-                }}
+                disabled={!prefs.openai || !context.trim()}
+                onClick={() => void send("reply", context)}
               >
                 <Sparkles />
-                {context.trim() ? "Sugerir respuesta" : "Añadir contexto"}
+                Sugerir respuesta
               </button>
             )}
+            <p>
+              {prefs.openai
+                ? assistanceDisclosure
+                : "Activa OpenAI en Configuración para recibir sugerencias."}
+            </p>
           </div>
         </section>
-      </div>
-      <form
-        className="composer row"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!pending) void send("idea", idea);
-        }}
-      >
-        <input
-          aria-label="Idea en español"
-          placeholder="Escribe brevemente lo que quieres decir…"
-          value={idea}
-          onChange={(event) => {
-            invalidate("idea");
-            type(event.currentTarget.value);
+        <form
+          className="composer row"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!pending) void send("idea", idea);
           }}
-        />
-        <button
-          className="primary"
-          type="submit"
-          title="Traducir idea al inglés con OpenAI"
-          disabled={!!pending || !idea.trim() || !prefs.openai}
         >
-          <Send />
-        </button>
-      </form>
-      <aside
-        className="history panel"
-        id="history"
-        hidden={!historyOpen}
-        aria-label="Historial de conversación"
-      >
-        <div className="row">
-          <MessageSquareText /> <h2 className="grow">Conversación</h2>
-          <button
-            type="button"
-            className="filter"
-            title="Solo marcadas"
-            aria-pressed={markedOnly}
-            onClick={() => {
-              followLive();
-              filter(!markedOnly);
+          <input
+            aria-label="Idea en español"
+            placeholder="Tu idea en español…"
+            value={idea}
+            onChange={(event) => {
+              invalidate("idea");
+              type(event.currentTarget.value);
             }}
+          />
+          <button
+            className="primary"
+            type="submit"
+            title="Traducir idea al inglés con OpenAI"
+            disabled={!!pending || !idea.trim() || !prefs.openai}
           >
-            <Bookmark fill={markedOnly ? "currentColor" : "none"} />
+            <Send />
           </button>
-        </div>
-        {reading && (
-          <button type="button" className="outline" onClick={followLive}>
-            <ArrowUp /> Volver a lo último
-          </button>
-        )}
-        <div className="history-list" ref={list} onScroll={rememberPosition}>
-          {visible.length ? (
-            visible.map((line) => renderLine(line))
-          ) : (
-            <p>
-              {markedOnly
-                ? "Sin intervenciones marcadas."
-                : "Aquí verás las intervenciones anteriores."}
-            </p>
-          )}
-        </div>
+        </form>
       </aside>
     </section>
   );

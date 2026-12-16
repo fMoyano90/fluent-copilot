@@ -229,7 +229,7 @@ main {
 }
 .live {
   display: grid;
-  grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
   gap: 12px;
   height: 100%;
   max-width: 1380px;
@@ -238,20 +238,29 @@ main {
 .live.split {
   grid-template-columns: minmax(0, 1fr) minmax(300px, 36%);
 }
-.session-feed,
+.suggestion,
+.current,
 .history-list {
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   min-height: 0;
 }
-.session-feed {
+.session-feed,
+#suggestions:not([hidden]) {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-height: 0;
+  min-width: 0;
 }
-.session-feed > * {
-  flex: none;
+.transcript.panel {
+  display: grid;
+  grid-template-rows: min(42%, 116px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
 }
 .toolbar,
 .signal,
@@ -303,7 +312,7 @@ main {
   width: 100%;
   opacity: 0;
 }
-.counter,
+.toggle-suggestions,
 .context-action,
 .actions small {
   margin-left: auto;
@@ -389,21 +398,22 @@ meter {
   padding: 16px 21px;
   overflow-wrap: anywhere;
 }
-.current {
-  border-color: #a786ffb8;
-  background: rgb(17 20 42 / 0.88);
-  box-shadow: inset 3px 0 #9468ff;
+.current.panel {
+  padding-block: 10px;
+  border: 0;
+  border-bottom: 1px solid #a786ff99;
+  border-radius: 0;
+  background: linear-gradient(112deg, #422777ed, #282052ed);
+  overflow-anchor: none;
+}
+.current > .row,
+.suggestion .row {
+  flex-wrap: wrap;
 }
 .speaker {
   padding: 0;
   gap: 3px;
   color: inherit;
-}
-[data-transcribing="true"] > .current {
-  height: clamp(150px, 26dvh, 205px);
-  overflow-y: auto;
-  scrollbar-width: thin;
-  overflow-anchor: none;
 }
 :where(.current h2) + p,
 .speech,
@@ -427,8 +437,15 @@ meter {
   color: #c9cee5;
 }
 .suggestion {
-  background: linear-gradient(112deg, #392467ed, #1e1b42e8);
-  border-color: #aa85ff70;
+  flex: 1;
+  padding: 15px;
+}
+.suggestion .counter {
+  margin-top: 16px;
+  font-size: 13px;
+}
+.prompt > :where(button) {
+  width: 100%;
 }
 .suggestion > .row:where(:first-child) {
   color: #dfceff;
@@ -449,27 +466,24 @@ meter {
   margin-right: auto;
 }
 .composer {
+  flex: none;
   padding: 7px 8px 7px 16px;
   background: #10142aeb;
 }
 .composer input {
   flex: 1;
+  min-width: 0;
 }
 ::placeholder {
   color: #acb2cb;
   opacity: 1;
 }
-.history:not([hidden]) {
-  grid-column: 2;
-  grid-row: 2 / -1;
+.history {
   display: flex;
   flex-direction: column;
-  padding: 12px 15px 0;
+  padding: 6px 21px 0;
   gap: 8px;
   min-height: 0;
-}
-.history h2 {
-  font-size: 16px;
 }
 .history-list {
   overflow-anchor: none;
@@ -487,14 +501,15 @@ meter {
 }
 .past {
   padding: 8px 0 12px;
+}
+.past + .past {
   border-top: 1px solid var(--line);
 }
-.past .speech {
-  font-size: 16px;
+.transcript .speech {
+  font-size: 18px;
   margin-top: 3px;
 }
-.past .meaning {
-  font-size: 14px;
+.transcript .meaning {
   margin-top: 4px;
 }
 dialog {
@@ -764,23 +779,30 @@ button:enabled:hover {
     width: 100%;
   }
 }
-@media (max-width: 1020px) {
-  .current > .row,
-  .actions,
-  .prompt {
-    flex-wrap: wrap;
-  }
-}
 @media (max-width: 820px) {
   .live.split {
     grid-template-columns: minmax(0, 1fr);
   }
-  .split .session-feed,
-  .split .composer {
+  .split .session-feed {
     display: none;
   }
-  .history:not([hidden]) {
-    grid-column: 1;
+  .history {
+    padding-inline: 12px;
+  }
+}
+@media (max-height: 580px) {
+  .toolbar {
+    padding-block: 4px;
+  }
+  .toolbar h1 {
+    display: none;
+  }
+  .session-feed {
+    gap: 4px;
+    overflow-y: auto;
+  }
+  .transcript.panel {
+    min-height: 205px;
   }
 }
 @media (max-width: 760px) {

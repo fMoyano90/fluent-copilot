@@ -1,5 +1,11 @@
 # Project status
 
+## Conversation-first layout
+
+The maintainer approved the compact 116px latest turn. Removed the history heading row and moved the bookmark filter to the toolbar. `pnpm check` passed again (66 frontend, 106 Rust, native build). Manual layout check pending.
+
+The highlighted latest turn and scrollable history share a column. Selecting context opens the suggestions panel with the reply above the context and the idea input below. `pnpm check` passed (66 frontend, 106 Rust, native build) and `git diff --check` passed. jsdom covered reopening suggestions from history. Manual acceptance pending: reading position during incoming translations, long turns and narrow-window switching.
+
 ## New conversation without stopping capture
 
 The maintainer reported improved echo cancellation with speakers and incorrect extra speaker labels in a two-person recording. Added connection-scoped participant corrections and **Nueva sesión → Limpiar y continuar**. `pnpm check` passed (65 frontend, 106 Rust, native build), as did `git diff --check`. Synthetic tests covered both active sources, the same provider connection across a clear, late words and translations, stale UI snapshots, corrected history and context. Pending manual check: clear during playback and speak immediately; confirm both sources remain active and correct a misidentified voice. No automated GUI or live provider validation.

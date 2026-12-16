@@ -6,6 +6,7 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Live Session keeps the latest turn in a compact purple row above scrollable history, with matching text sizes. Suggestions, context and idea input share a collapsible side panel.
 - **Nueva sesión** clears conversation data and assistance without stopping active sources, echo cancellation, transcription or translation.
 - Correct a participant number from any remote turn. Corrections apply to that voice's history, future turns and selected context within its connection.
 - Local Sonora AEC3 echo cancellation before microphone transcription when both sources are transcribed. System audio remains unchanged.

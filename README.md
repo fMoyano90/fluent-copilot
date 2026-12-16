@@ -12,6 +12,8 @@ Our goal is to help people express their own ideas in the moment and practice af
 
 ## What works today
 
+**Follow the conversation:** The newest turn stays highlighted above scrollable history. Adding a turn to context opens **Sugerencias** with the reply and idea input. In narrow windows, choose **Conversación** to return to the transcript.
+
 **Start fresh:** Choose **Nueva sesión → Limpiar y continuar** to discard history, drafts, bookmarks, speaker corrections, selected context, typed ideas and suggestions. Active devices, echo cancellation, Deepgram connections and translation stay on. Use **Detener** to stop audio. Preferences and the optional profile are preserved.
 
 **Correct a voice:** Click a participant label and choose another number if Deepgram split one person across labels. This applies to that detected voice in the same connection, including future turns and selected context. Choose the original number to undo it. Corrections do not rewrite manually edited text or trigger a new request.

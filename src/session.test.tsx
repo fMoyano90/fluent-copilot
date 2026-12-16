@@ -252,6 +252,33 @@ test("new session clears the conversation without interrupting either capture", 
   expect(document.querySelector(".draft-line")?.textContent).toContain("New speech");
 });
 
+test("adding an earlier turn opens suggestions alongside the latest turn", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A reply", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await click("Sugerencias");
+  const panel = document.querySelector<HTMLElement>("#suggestions");
+  expect(panel?.hidden).toBe(true);
+  const finals = [1, 2].map((id) => ({
+    id,
+    text: `Question ${id}`,
+    start_ms: id * 500,
+    duration_ms: 500,
+    captured_at: id * 1000,
+  }));
+  await act(async () =>
+    emit([idle, { ...idle, transcription: { ...idle.transcription, finals } }]),
+  );
+  const list = document.querySelector(".transcript .history-list");
+  await act(async () => list?.querySelector<HTMLButtonElement>(".context-action")?.click());
+  expect(panel?.hidden).toBe(false);
+  expect(panel?.querySelector("textarea")?.value).toContain("Question 1");
+  expect(panel?.querySelector(".speech")?.textContent).toBe("A reply");
+  expect(panel?.querySelector(".composer input")).toBeTruthy();
+  expect(document.querySelector(".transcript .current")?.textContent).toContain("Question 2");
+  expect(document.querySelector(".history-list")).toBe(list);
+  expect(list?.textContent).not.toContain("Question 2");
+});
+
 test("remote speaker labels follow turns into history and selected context", async () => {
   vi.mocked(invoke).mockResolvedValue(null);
   await act(async () => root.render(<Screen />));
