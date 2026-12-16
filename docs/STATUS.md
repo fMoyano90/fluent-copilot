@@ -15,7 +15,7 @@ System turns become eligible when automatic suggestions are enabled. Microphone 
 
 ### Checks
 
-`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 117 frontend and 121 Rust tests, lint, TypeScript/Vite, rustfmt, Clippy, Cargo check and native debug build. The same-session microphone reconnect test failed before the fix and passed afterward. Synthetic tests cover IPC consent, ordering, limits and payload separation. Manual acceptance pending: use authorized practice audio and compare "What challenges did you face?" with and without prior turns. No GUI, live provider, device or credential checks were run.
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 118 frontend and 121 Rust tests, lint, TypeScript/Vite, rustfmt, Clippy, Cargo check and native debug build. Regression tests for same-session microphone reconnects and eligible microphone turns timestamped before the system baseline failed before their fixes and passed afterward. Synthetic tests cover IPC consent, ordering, limits and payload separation. Manual acceptance pending: use authorized practice audio and compare "What challenges did you face?" with and without prior turns. No GUI, live provider, device or credential checks were run.
 
 ## MVP stabilization
 

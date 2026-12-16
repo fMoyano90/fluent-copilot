@@ -86,3 +86,21 @@ test("recentTurns drops a turn that alone exceeds the budget instead of truncati
   expect(recentTurns(newestFirst([oversized, question(2, 2000)]), "system:1:2", 0)).toEqual([]);
   expect(recentTurns(newestFirst([exact, question(2, 2000)]), "system:1:2", 0)).toHaveLength(1);
 });
+
+test("recentTurns skips a pre-opt-in system turn without dropping later consented microphone turns", () => {
+  const lines = newestFirst([
+    question(20, 10_000),
+    priorTurn("system", 11, "Consented system turn.", 9500, 1),
+    priorTurn("system", 9, "Pre-opt-in system turn.", 9000, 0),
+    priorTurn("mic", 7, "Consented microphone turn.", 8500),
+    priorTurn("mic", 5, "Pre-opt-in microphone turn.", 8000),
+    priorTurn("system", 8, "Older pre-opt-in system turn.", 7500),
+  ]);
+  expect(recentTurns(lines, "system:1:20", 10, 5)).toEqual([
+    { source: "mic", text: "Consented microphone turn." },
+    { source: "system", text: "Consented system turn.", speaker: 1 },
+  ]);
+  expect(recentTurns(lines, "system:1:20", 10)).toEqual([
+    { source: "system", text: "Consented system turn.", speaker: 1 },
+  ]);
+});

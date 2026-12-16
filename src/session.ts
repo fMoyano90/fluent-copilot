@@ -156,7 +156,7 @@ export function recentTurns(
     const id = Number(line.key.split(":")[2]);
     if (line.source === "mic") {
       if (micAfter === undefined || id <= micAfter) continue;
-    } else if (id <= systemAfter) break;
+    } else if (id <= systemAfter) continue;
     const size = [...line.text].length;
     if (turns.length === maxRecentTurns || size > budget) break;
     budget -= size;
