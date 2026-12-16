@@ -102,7 +102,7 @@ trait TranslationProvider {
     async fn translate(&self, key: &str, text: &str) -> Result<String, TranslationFailure>;
 }
 
-struct OpenAi {
+pub(crate) struct OpenAi {
     client: OnceLock<Result<reqwest::Client, TranslationFailure>>,
     #[cfg(test)]
     endpoint: String,
@@ -111,7 +111,7 @@ struct OpenAi {
 }
 
 impl OpenAi {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             client: OnceLock::new(),
             #[cfg(test)]
@@ -166,6 +166,45 @@ impl OpenAi {
             Ok(client) => Ok(client),
             Err(failure) => Err(*failure),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn client_is_initialized(&self) -> bool {
+        self.client.get().is_some()
+    }
+
+    pub(crate) async fn post_responses(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, TranslationFailure> {
+        let client = self.client()?;
+        let mut response = client
+            .post(self.endpoint())
+            .header(reqwest::header::AUTHORIZATION, authorization_header(key)?)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(request_failure)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(status_failure(status.as_u16()));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
+        {
+            return Err(TranslationFailure::TooLarge);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_failure)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(TranslationFailure::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 }
 
@@ -257,32 +296,7 @@ fn request_failure(error: reqwest::Error) -> TranslationFailure {
 impl TranslationProvider for OpenAi {
     async fn translate(&self, key: &str, text: &str) -> Result<String, TranslationFailure> {
         let body = request_json(text)?;
-        let client = self.client()?;
-        let mut response = client
-            .post(self.endpoint())
-            .header(reqwest::header::AUTHORIZATION, authorization_header(key)?)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(request_failure)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(status_failure(status.as_u16()));
-        }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(TranslationFailure::TooLarge);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(request_failure)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(TranslationFailure::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = self.post_responses(key, body).await?;
         parse_response(&bytes)
     }
 }

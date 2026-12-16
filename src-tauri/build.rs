@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "openai_credential_status",
         "save_openai_key",
         "delete_openai_key",
+        "request_assistance",
+        "cancel_assistance",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
     Ok(())

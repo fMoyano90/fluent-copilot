@@ -1,6 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { FormEvent } from "react";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { AssistancePanel, useAssistance } from "./AssistancePanel";
 import {
   type CredentialStatus,
   credentialErrorMessage,
@@ -291,6 +292,7 @@ export function AudioTest() {
   const [status, setStatus] = useState<Sources>();
   const [consent, setConsentState] = useState<ConsentState>(initialConsent);
   const [translateConsent, setTranslateConsentState] = useState<ConsentState>(initialConsent);
+  const assistance = useAssistance();
   const [unavailable, setUnavailable] = useState(false);
   const [controlError, setControlError] = useState<string>();
   const [pending, setPending] = useState(initialPending);
@@ -383,7 +385,7 @@ export function AudioTest() {
   }
 
   return (
-    <section aria-label="Audio capture and transcription">
+    <section aria-label="Audio capture, transcription and manual assistance">
       <h2>Audio capture</h2>
       <p>
         Use headphones and authorized audio only. No audio is recorded or saved. A source stays
@@ -585,11 +587,18 @@ export function AudioTest() {
                 )}
                 {t.finals.length > 0 && (
                   <ol aria-label={`${name} finalized transcript`}>
-                    {t.finals.map((segment) => {
+                    {t.finals.map((segment, index) => {
                       const spanish = translationForSegment(tr, segment.id);
                       return (
                         <li key={segment.id}>
-                          <span>{segment.text}</span>
+                          <span>{segment.text}</span>{" "}
+                          <button
+                            type="button"
+                            aria-label={`Use finalized ${name.toLowerCase()} segment ${index + 1} as response context`}
+                            onClick={() => assistance.copySegmentToContext(segment.text)}
+                          >
+                            Use as context
+                          </button>
                           {spanish && (
                             <span className="translation" lang="es">
                               {" "}
@@ -606,6 +615,7 @@ export function AudioTest() {
           </fieldset>
         );
       })}
+      <AssistancePanel state={assistance} />
       <button type="button" aria-pressed={pinned} onClick={togglePin}>
         Always on top: {pinned ? "on" : "off"}
       </button>

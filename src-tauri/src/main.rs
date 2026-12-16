@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(target_os = "macos")]
+mod assistance;
+#[cfg(target_os = "macos")]
 mod audio;
 #[cfg(target_os = "macos")]
 mod credentials;
@@ -26,6 +28,7 @@ fn main() -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let builder = builder
         .manage(audio::Capture::default())
+        .manage(assistance::Assistance::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
             audio::microphone::microphone_inputs,
@@ -37,13 +40,16 @@ fn main() -> tauri::Result<()> {
             credentials::delete_deepgram_key,
             credentials::openai_credential_status,
             credentials::save_openai_key,
-            credentials::delete_openai_key
+            credentials::delete_openai_key,
+            assistance::request_assistance,
+            assistance::cancel_assistance
         ])
         .on_window_event(|window, event| {
             if matches!(
                 event,
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
             ) {
+                window.state::<assistance::Assistance>().shutdown();
                 window.state::<audio::Capture>().shutdown();
             }
         });
@@ -57,6 +63,7 @@ fn main() -> tauri::Result<()> {
                 _event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
+                _app.state::<assistance::Assistance>().shutdown();
                 _app.state::<audio::Capture>().shutdown();
             }
         });
