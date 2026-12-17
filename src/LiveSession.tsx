@@ -28,11 +28,17 @@ import {
   cancelAssistance,
   contextFromSegments,
   createAssistanceTracker,
+  emptyAssistanceTimings,
   includeMicDisclosure,
   maxAssistanceInput,
   maxSessionContext,
+  recordAssistanceAttempt,
+  recordAssistanceSuccess,
   requestAssistance,
   finalizedQuestion,
+  type AssistanceTimingKey,
+  type AssistanceTimings,
+  type AssistanceUsage,
 } from "./assistance";
 import { isRemoteTranscription } from "./audio";
 import {
@@ -234,6 +240,19 @@ function Conversation({ settings, ...props }: LiveProps) {
     if ((result || error) && suggestions.current) suggestions.current.scrollTop = 0;
   }, [result, error]);
   const tracker = useRef(createAssistanceTracker()).current;
+  const [assistanceTimings, setAssistanceTimings] =
+    useState<AssistanceTimings>(emptyAssistanceTimings);
+  const observeAssistance = useCallback(
+    (key: AssistanceTimingKey) => ({
+      onRequest: () =>
+        setAssistanceTimings((current) => recordAssistanceAttempt(current, key)),
+      onSuccess: (elapsedMs: number, usage?: AssistanceUsage) =>
+        setAssistanceTimings((current) =>
+          recordAssistanceSuccess(current, key, elapsedMs, usage),
+        ),
+    }),
+    [],
+  );
   // FC-041 optional auto suggestions: opt-in, default off, no persistence, manual priority.
   // Observe ONLY the original system finals (not the mixed transcript), keyed by the system
   // transcription session id and the latest final id of that session.
@@ -348,6 +367,7 @@ function Conversation({ settings, ...props }: LiveProps) {
           fireState.current.useProfile,
           fireState.current.sessionContext,
           recent,
+          observeAssistance("autoReply"),
         );
         if (!outcome.current) return;
         requestKind.current = null;
@@ -365,7 +385,7 @@ function Conversation({ settings, ...props }: LiveProps) {
         }
       })();
     },
-    [tracker, updateAuto, turnOffAuto],
+    [tracker, updateAuto, turnOffAuto, observeAssistance],
   );
   const scheduleAutoTimer = useCallback(
     (question: string, at: number, recent: RecentConversation) => {
@@ -478,6 +498,8 @@ function Conversation({ settings, ...props }: LiveProps) {
       undefined,
       prefs.useProfile,
       sessionContext,
+      undefined,
+      observeAssistance(action === "reply" ? "manualReply" : "ideaDraft"),
     );
     if (!outcome.current) return;
     requestKind.current = null;
@@ -577,7 +599,7 @@ function Conversation({ settings, ...props }: LiveProps) {
     <section className={suggestionsOpen ? "live split" : "live"}>
       <div className="toolbar row">
         <h1>Live Session</h1>
-        <SessionControls {...props} />
+        <SessionControls {...props} assistance={assistanceTimings} />
         <button
           type="button"
           title="Limpiar conversación y mantener las capturas"

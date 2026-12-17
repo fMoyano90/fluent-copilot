@@ -70,6 +70,13 @@ pub(crate) struct FinalSegment {
     pub(crate) duration_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct TranscriptMetrics {
+    pub(crate) audio_ms: u64,
+    pub(crate) final_count: u64,
+    pub(crate) final_lag_ms_total: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Transcript {
     #[serde(skip)]
@@ -90,6 +97,7 @@ pub(crate) struct Transcript {
     pub(crate) reconnects: u8,
     pub(crate) dropped_frames: u64,
     pub(crate) latency_ms: Option<u64>,
+    pub(crate) metrics: TranscriptMetrics,
     #[serde(skip)]
     closed: bool,
 }
@@ -121,6 +129,7 @@ struct ParsedResult {
     is_final: bool,
     start_ms: u64,
     duration_ms: u64,
+    last_word_end_ms: Option<u64>,
     text: String,
 }
 
@@ -628,6 +637,17 @@ fn speaker_turns(alternative: &serde_json::Value) -> Option<Vec<Turn>> {
     Some(turns)
 }
 
+fn last_word_end_ms(alternative: &serde_json::Value, segment_start_ms: u64) -> Option<u64> {
+    let word = alternative.get("words")?.as_array()?.last()?;
+    let end_ms = parse_millis(word.get("end"))?;
+    if end_ms < segment_start_ms
+        || parse_millis(word.get("start")).is_some_and(|start_ms| end_ms < start_ms)
+    {
+        return None;
+    }
+    Some(end_ms)
+}
+
 fn parse_result(value: &serde_json::Value) -> Option<ParsedResult> {
     let is_final = value
         .get("is_final")
@@ -650,6 +670,7 @@ fn parse_result(value: &serde_json::Value) -> Option<ParsedResult> {
         is_final,
         start_ms,
         duration_ms,
+        last_word_end_ms: last_word_end_ms(alternative, start_ms),
         text: clamp_text(transcript),
     })
 }
@@ -704,14 +725,29 @@ impl Transcript {
         self.finals.clear();
         self.partial = None;
         self.latency_ms = None;
+        self.metrics = TranscriptMetrics::default();
         self.touch();
     }
 
     pub(crate) fn start_session(&mut self, session: u64) {
+        let metrics = self.metrics;
         *self = Self {
             session,
+            metrics,
             ..Self::default()
         };
+    }
+
+    fn record_sent(&mut self, sent_ms: u64, conversation: u64) {
+        self.metrics.audio_ms = self
+            .metrics
+            .audio_ms
+            .saturating_add(sent_ms.saturating_sub(self.sent_ms));
+        self.sent_ms = sent_ms;
+        // An old chunk already in flight still advances the provider's clock.
+        if conversation != self.conversation {
+            self.cleared_ms = sent_ms;
+        }
     }
 
     pub(crate) fn stop(&mut self, session: u64) -> bool {
@@ -845,6 +881,13 @@ impl Transcript {
             // Segment identity is provider timing within this connection, never its text.
             if !dedupe.insert((result.start_ms, result.duration_ms)) {
                 return false;
+            }
+            if let Some(end_ms) = result.last_word_end_ms
+                && let Some(lag_ms) = sent_ms.checked_sub(end_ms)
+            {
+                self.metrics.final_count = self.metrics.final_count.saturating_add(1);
+                self.metrics.final_lag_ms_total =
+                    self.metrics.final_lag_ms_total.saturating_add(lag_ms);
             }
             self.partial = None;
             self.error = None;
@@ -1240,12 +1283,10 @@ async fn run_session<P: ListenProvider>(
                     };
                     if matches!(result, Ok(Ok(()))) {
                         sent_samples = sent_samples.saturating_add(u64::from(chunk.frames));
+                        let next_sent_ms =
+                            sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
                         let mut state = transcript.lock().unwrap_or_else(|e| e.into_inner());
-                        state.sent_ms = sent_samples.saturating_mul(1000) / u64::from(sample_rate.max(1));
-                        // An old chunk already in flight still advances the provider's clock.
-                        if chunk.conversation != state.conversation {
-                            state.cleared_ms = state.sent_ms;
-                        }
+                        state.record_sent(next_sent_ms, chunk.conversation);
                         last_audio_or_keepalive = Instant::now();
                     } else {
                         // The dequeued chunk was not confirmed sent; count it once.
@@ -1360,6 +1401,7 @@ mod tests {
                 is_final: false,
                 start_ms: 250,
                 duration_ms: 500,
+                last_word_end_ms: None,
                 text: "hello".into(),
             })
         );
@@ -1415,6 +1457,7 @@ mod tests {
                 is_final: false,
                 start_ms: 100,
                 duration_ms: 200,
+                last_word_end_ms: None,
                 text: "helo".into(),
             },
             500,
@@ -1429,6 +1472,7 @@ mod tests {
                 is_final: true,
                 start_ms: 100,
                 duration_ms: 200,
+                last_word_end_ms: None,
                 text: "hello".into(),
             },
             900,
@@ -1447,6 +1491,7 @@ mod tests {
                 is_final: true,
                 start_ms: 100,
                 duration_ms: 200,
+                last_word_end_ms: None,
                 text: "hello.".into(),
             },
             900,
@@ -1461,6 +1506,7 @@ mod tests {
                 is_final: true,
                 start_ms: 800,
                 duration_ms: 300,
+                last_word_end_ms: None,
                 text: "hello".into(),
             },
             1400,
@@ -1476,6 +1522,7 @@ mod tests {
                 is_final: false,
                 start_ms: 1200,
                 duration_ms: 100,
+                last_word_end_ms: None,
                 text: "next".into(),
             },
             1200,
@@ -1494,6 +1541,7 @@ mod tests {
                 is_final: true,
                 start_ms: 1200,
                 duration_ms: 100,
+                last_word_end_ms: None,
                 text: String::new(),
             },
             1200,
@@ -1517,6 +1565,7 @@ mod tests {
                 is_final: true,
                 start_ms: 0,
                 duration_ms: 100,
+                last_word_end_ms: None,
                 text: "stale".into(),
             },
             100,
@@ -1532,6 +1581,7 @@ mod tests {
                 is_final: false,
                 start_ms: 0,
                 duration_ms: 100,
+                last_word_end_ms: None,
                 text: "fresh".into(),
             },
             300,
@@ -1574,6 +1624,7 @@ mod tests {
                     is_final: true,
                     start_ms: index * 100,
                     duration_ms: 50,
+                    last_word_end_ms: None,
                     text: format!("segment {index}"),
                 },
                 index * 100 + 50,
@@ -2469,12 +2520,21 @@ mod tests {
 
     #[tokio::test]
     async fn live_translation_starts_before_any_final() {
-        use crate::translation::{TranslationFailure, TranslationProvider, TranslationSession};
+        use crate::translation::{
+            ParsedResponse, TranslationFailure, TranslationProvider, TranslationSession,
+        };
         struct Probe(mpsc::Sender<String>);
         impl TranslationProvider for Probe {
-            async fn translate(&self, _: &str, text: &str) -> Result<String, TranslationFailure> {
+            async fn translate(
+                &self,
+                _: &str,
+                text: &str,
+            ) -> Result<ParsedResponse, TranslationFailure> {
                 self.0.try_send(text.to_owned()).unwrap();
-                Ok("Estamos probando".into())
+                Ok(ParsedResponse {
+                    text: "Estamos probando".into(),
+                    usage: None,
+                })
             }
         }
         let (tx, mut rx) = mpsc::channel(2);
@@ -2828,5 +2888,227 @@ mod tests {
             queue.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    fn parsed(f: bool, s: u64, dur: u64, end: Option<u64>, text: &str) -> ParsedResult {
+        ParsedResult {
+            turns: vec![],
+            is_final: f,
+            start_ms: s,
+            duration_ms: dur,
+            last_word_end_ms: end,
+            text: text.into(),
+        }
+    }
+
+    fn m(audio_ms: u64, final_count: u64, final_lag_ms_total: u64) -> TranscriptMetrics {
+        TranscriptMetrics {
+            audio_ms,
+            final_count,
+            final_lag_ms_total,
+        }
+    }
+
+    fn pm(raw: &str) -> ParsedResult {
+        match parse_message(raw) {
+            ProviderMessage::Result(result) => result,
+            _ => panic!("expected result"),
+        }
+    }
+
+    macro_rules! run {
+        ($t:expr, $d:expr, $r:expr, $s:expr) => {{
+            let session = $t.session;
+            $t.apply_result(session, $r, $s, &mut $d)
+        }};
+    }
+
+    #[test]
+    fn transcript_metrics_serialize_count_samples_and_aggregate_until_clear() {
+        let (state, _notifier) = started(1);
+        let mut t = state.lock().unwrap();
+        let mut d = Dedupe::default();
+        assert_eq!(
+            serde_json::to_value(&*t).unwrap()["metrics"],
+            serde_json::json!({"audio_ms": 0, "final_count": 0, "final_lag_ms_total": 0})
+        );
+        assert!(run!(t, d, parsed(false, 100, 200, Some(250), "helo"), 500));
+        assert_eq!(
+            (t.partial.as_deref(), t.latency_ms),
+            (Some("helo"), Some(200))
+        );
+        assert_eq!(t.metrics, m(0, 0, 0));
+        assert!(run!(t, d, parsed(true, 100, 200, Some(800), "hello"), 950));
+        assert_eq!((t.metrics, t.latency_ms), (m(0, 1, 150), Some(200)));
+        assert!(!run!(
+            t,
+            d,
+            parsed(true, 100, 200, Some(100), "hello."),
+            2000
+        ));
+        for (start, dur, end, text, sent) in [
+            (400, 200, None, "none", 1000),
+            (700, 200, Some(1600), "ahead", 1500),
+            (1000, 100, Some(1500), "exact", 1500),
+        ] {
+            assert!(run!(t, d, parsed(true, start, dur, end, text), sent));
+        }
+        assert_eq!((t.finals.len(), t.metrics), (4, m(0, 2, 150)));
+        t.diarize = true;
+        let mut diarized = parsed(true, 1200, 300, Some(1400), "one two");
+        diarized.turns = vec![
+            Turn {
+                speaker: 0,
+                text: "one".into(),
+                start_ms: 1200,
+                end_ms: 1300,
+            },
+            Turn {
+                speaker: 1,
+                text: "two".into(),
+                start_ms: 1300,
+                end_ms: 1450,
+            },
+        ];
+        assert!(run!(t, d, diarized, 1500));
+        assert_eq!((t.finals.len(), t.metrics), (6, m(0, 3, 250)));
+        assert!(run!(t, d, parsed(false, 1700, 100, None, "draft"), 2000));
+        assert!(run!(t, d, parsed(true, 1700, 100, Some(1800), ""), 2000));
+        assert_eq!(t.metrics, m(0, 3, 250));
+        t.record_sent(400, 0);
+        let aggregate = m(400, 3, 250);
+        assert!(t.stop(1));
+        t.start_session(2);
+        assert_eq!((t.metrics, t.phase), (aggregate, TranscribePhase::Off));
+        assert!(t.begin(2) && t.listening(2) && t.fail(2, "synthetic failure"));
+        assert_eq!(t.metrics, aggregate);
+        t.clear_conversation();
+        assert_eq!(t.metrics, m(0, 0, 0));
+        let conversation = t.conversation;
+        t.record_sent(100, conversation);
+        t.record_sent(250, conversation);
+        assert_eq!(t.metrics, m(250, 0, 0));
+        t.start_session(3);
+        assert!(t.begin(3) && t.listening(3));
+        t.record_sent(100, 0);
+        t.metrics = m(u64::MAX - 4, u64::MAX, u64::MAX - 4);
+        t.record_sent(200, 0);
+        assert!(run!(t, d, parsed(true, 1800, 100, Some(100), "max"), 2000));
+        assert_eq!(t.metrics, m(u64::MAX, u64::MAX, u64::MAX));
+        assert_eq!(
+            serde_json::to_value(&*t).unwrap()["metrics"],
+            serde_json::json!({"audio_ms": u64::MAX, "final_count": u64::MAX, "final_lag_ms_total": u64::MAX})
+        );
+    }
+
+    #[test]
+    fn synthetic_results_parse_last_word_end_and_drive_metrics() {
+        let res =
+            |final_: bool, start: f64, duration: f64, text: &str, words: serde_json::Value| {
+                serde_json::json!({
+                    "type": "Results", "is_final": final_, "start": start, "duration": duration,
+                    "channel": {"alternatives": [{"transcript": text, "words": words}]}
+                })
+                .to_string()
+            };
+        let w = |end: f64| serde_json::json!([{"word": "x", "end": end}]);
+        let words = serde_json::json!([{"word":"a","end":0.4},{"word":"b","start":0.4,"end":0.8}]);
+        let parsed = pm(&res(true, 0.1, 0.8, "hello there", words.clone()));
+        assert!(parsed.turns.is_empty(), "microphone words have no speaker");
+        assert_eq!(parsed.last_word_end_ms, Some(800));
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!([{"word": "x"}]),
+            serde_json::json!([{"word": "x", "end": "0.9"}]),
+            serde_json::json!([{"word": "x", "end": -0.1}]),
+            serde_json::json!([{"word": "x", "end": 1e16}]),
+            w(0.05),
+            serde_json::json!([{"word": "x", "start": 0.4, "end": 0.2}]),
+        ] {
+            assert_eq!(
+                pm(&res(true, 0.1, 0.8, "x", invalid)).last_word_end_ms,
+                None
+            );
+        }
+        assert_eq!(pm(r#"{"type":"Results","is_final":true,"start":0,"duration":1,"channel":{"alternatives":[{"transcript":"x"}]}}"#).last_word_end_ms, None);
+
+        let (state, notifier) = started(1);
+        let mut d = Dedupe::default();
+        let send = |raw: String, d: &mut Dedupe| {
+            handle_provider_text(&raw, 1, d, 16000, 16000, &state, &notifier, None);
+        };
+        send(res(false, 0.1, 0.6, "hello", w(0.7)), &mut d);
+        {
+            let t = state.lock().unwrap();
+            assert_eq!(t.partial.as_deref(), Some("hello"));
+            assert_eq!((t.latency_ms, t.metrics), (Some(300), m(0, 0, 0)));
+        }
+        send(res(true, 0.1, 0.8, "hello there", words), &mut d);
+        {
+            let t = state.lock().unwrap();
+            assert_eq!((t.finals.len(), t.latency_ms), (1, Some(300)));
+            assert_eq!(t.metrics, m(0, 1, 200));
+        }
+        send(res(true, 0.1, 0.8, "hello there", w(0.2)), &mut d);
+        send(res(true, 0.9, 0.2, "bad", w(-0.1)), &mut d);
+        send(res(true, 0.3, 0.1, "ahead", w(1.5)), &mut d);
+        let t = state.lock().unwrap();
+        assert_eq!(t.finals.len(), 3, "only the duplicate is rejected");
+        assert_eq!(t.metrics, m(0, 1, 200));
+    }
+
+    #[tokio::test]
+    async fn transcript_metrics_account_audio_across_connections_clear_and_stop() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mode = SendMode::FinishAfter(Arc::clone(&release));
+        let mut h = spawn_session_with_mode(vec![Ok(()), Ok(())], test_policy(), mode);
+        let mut first = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        let sequence_before = h.state.lock().unwrap().sequence;
+        for (index, target) in [6u64, 12, 18, 25].into_iter().enumerate() {
+            let mut small = chunk(index as u8);
+            small.frames = 100;
+            h.audio.send(small).await.unwrap();
+            wait_send_started(&mut first.sent).await;
+            release.notify_one();
+            wait_until(|| h.state.lock().unwrap().metrics.audio_ms == target).await;
+        }
+        {
+            let t = h.state.lock().unwrap();
+            assert_eq!(
+                (t.sent_ms, t.sequence),
+                (25, sequence_before),
+                "6+6+6+7 ms, no touch"
+            );
+        }
+        drop(first.incoming);
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Reconnecting).await;
+        let mut second = next_handle(&mut h.handles).await;
+        wait_until(|| h.state.lock().unwrap().phase == TranscribePhase::Listening).await;
+        assert_eq!(h.state.lock().unwrap().sent_ms, 0);
+        h.audio.send(chunk(2)).await.unwrap();
+        wait_send_started(&mut second.sent).await;
+        release.notify_one();
+        wait_until(|| h.state.lock().unwrap().metrics.audio_ms == 125).await;
+        h.audio.send(chunk(3)).await.unwrap();
+        wait_send_started(&mut second.sent).await;
+        h.state.lock().unwrap().clear_conversation();
+        assert_eq!(h.state.lock().unwrap().metrics, m(0, 0, 0));
+        release.notify_one();
+        wait_until(|| h.state.lock().unwrap().metrics.audio_ms == 100).await;
+        let sequence_before_stop = {
+            let t = h.state.lock().unwrap();
+            assert_eq!(
+                (t.sent_ms, t.cleared_ms, t.metrics.audio_ms),
+                (200, 200, 100)
+            );
+            t.sequence
+        };
+        h.cancel.take().unwrap().cancel();
+        h.task.await.unwrap();
+        let t = h.state.lock().unwrap().clone();
+        assert_eq!(t.metrics, m(100, 0, 0));
+        let stopped = sequence_before_stop.wrapping_add(1);
+        assert_eq!((t.phase, t.sequence), (TranscribePhase::Off, stopped));
     }
 }

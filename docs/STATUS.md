@@ -1,14 +1,40 @@
 # Project status
 
+## Drafting from notes
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed after the prompt update (129 frontend and 138 Rust tests, lint, type checks, formatting, Clippy and builds). Tests check routing and instructions, not live response quality.
+
+Manual acceptance pending: compare **Traducir** and **Redactar** using the same synthetic notes. A draft should start with the message itself, connect the supplied facts into a short spoken answer and avoid invented responsibilities or outcomes. Also check a technical explanation and a short question. Only the typed brief is sent.
+
+## Performance — latency and cost
+
+**Performance P1 implemented and checked locally; live comparison pending.** PR #10 (FC-042) merged at `c834cd3` with desktop checks passed. Open **Captura de audio → Rendimiento de la sesión** to compare sources. Finalization estimates the gap between the last word and the sent audio position when Deepgram returns a final. It skips unavailable or inconsistent timings and is not a wall-clock measurement. Translation reports mean enqueue-to-result time for accepted finals, plus final and draft attempts.
+
+Assistance groups IPC attempts by manual reply, automatic reply and **Traducir/Redactar**. Successful request averages exclude the automatic wait; the existing individual indicator includes it. The panel also shows input and output tokens reported by OpenAI for successful responses, grouped for assistance (manual reply, automatic reply, **Traducir/Redactar**) and for translation drafts versus finals. These are reported usage, not billed amount; cancellations, stale, failed or missing usage can be absent, and an exact draft promoted to a final is counted once. Current automatic suggestions wait 350 ms (was 800 ms) with the same model. Aggregates contain no content and stay in memory; they survive capture restarts and reset with **Nueva sesión**. No new calls or storage.
+
+Anonymized manual aggregate baseline before these changes (not an A/B; no measured gains yet):
+
+- System audio (7 min 44 s sent): estimated finalization 632 ms (n=55); final translation mean 753 ms, 55 completed, 54 final attempts, 78 previews.
+- Microphone (9 min 1 s sent): estimated finalization 544 ms (n=59); final translation mean 788 ms, 59 completed, 59 final attempts, 0 previews.
+- Assistance: manual reply 1199 ms (5/6 successes); automatic reply 1017 ms (5/5 successes, excluding the old 800 ms wait).
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 129 frontend and 138 Rust tests, lint, TypeScript/Vite, rustfmt, Clippy, Cargo check and native debug build. Synthetic tests cover the 349/350 ms boundary, cancellation, optional usage, draft reuse and session totals/reset. `git diff --check` passed.
+
+Manual P1 check pending: replay the same authorized practice clip with the same settings. Compare the individual automatic indicator (includes the wait), attempts versus successes and reported tokens by category. Watch for superseded requests. No live-provider, device or visual checks were run for P1.
+
 ## Compact automatic suggestions disclosure
 
 The information button beside **Sugerencias automáticas** opens the existing disclosure on hover, focus or click without toggling consent. All 43 session tests, frontend lint and the TypeScript/Vite build passed. Manual layout verification is pending; the current DMG predates this UI change.
+
+## Stable local macOS signing
+
+The Intel DMG for `4013715` was signed with a local code-signing identity instead of an ad hoc hash. The delivered image and a separate rebuild with `scripts/package-macos.sh` passed `hdiutil verify` and strict verification of the mounted app against the expected identifier and leaf certificate. Both releases had different code hashes but identical designated requirements. The test rebuild redirected the final move to temporary storage. No global trust or privacy settings were changed. Manual checks pending: grant microphone access after migration and verify access survives a subsequent update signed with the same identity. This is a personal build, not an Apple-notarized distribution.
 
 ## FC-042 — recent conversation for automatic suggestions
 
 **Implemented and checked locally; awaiting manual acceptance.** Extends [FC-041](#fc-041--optional-auto-suggestions). At question detection, automatic replies take up to 10 preceding finalized turns (3,000 Unicode code points total), oldest first. They exclude partials, translations, assistant replies and the current question. Manual requests do not attach this history.
 
-System turns become eligible when automatic suggestions are enabled. Microphone turns require a separate temporary opt-in, **Incluir mis intervenciones**, off by default and cleared on microphone stop, restart, reconnect or disabling automatic suggestions. Each opt-in starts from newly received finals: Deepgram may finalize a phrase already in progress after enabling. The optional `recentConversation` travels with the existing `request_assistance` reply, keeping the 800 ms wait, `gpt-5.4-mini`, optional profile and session note. No extra provider calls or app persistence.
+System turns become eligible when automatic suggestions are enabled. Microphone turns require a separate temporary opt-in, **Incluir mis intervenciones**, off by default and cleared on microphone stop, restart, reconnect or disabling automatic suggestions. Each opt-in starts from newly received finals: Deepgram may finalize a phrase already in progress after enabling. The optional `recentConversation` travels with the existing `request_assistance` reply, keeping the wait (350 ms now; originally 800 ms), `gpt-5.4-mini`, optional profile and session note. No extra provider calls or app persistence.
 
 - Limits: automatic triggering remains system audio only and finalized questions ending in `?`; at most 10 turns and 3,000 Unicode code points, taking the newest contiguous suffix and leaving out an older turn that would exceed either limit rather than truncating it; no cross-session memory, partials, translations or assistant output; microphone history requires its own consent and is never backfilled. More input can increase OpenAI token usage and cost; no measured improvement in suggestion quality is claimed.
 - IPC: optional `recentConversation` on `request_assistance`, validated consistently in Rust and TypeScript and omitted for all manual reply, idea and draft requests; `speaker` is allowed only on system turns and microphone turns require `includeMicrophone: true`. See [ADR 0006](adr/0006-openai-manual-assistance.md).
@@ -302,10 +328,10 @@ These are synthetic inputs for manual exploration; no outputs, model behavior or
 **Merged in PR #9 (`4013715`); awaiting manual acceptance.** PR #8 (`5dbc5f4`) merged FC-050. A frontend-only follow-up to FC-040 with no new backend, command, capability or dependency: it reuses the existing `request_assistance` reply action. Live Session gains a temporary opt-in that automatically requests a reply suggestion when a new finalized system-audio question arrives.
 
 - Opt-in is **off by default**, per-session and never persisted (a WebView reload/remount resets it). It is disabled unless the system source is listening, OpenAI is enabled, the suggestions panel is open, the window is not in Settings and audio is not unavailable. Any manual action (reply, idea/draft, adding/removing context, clearing), a disabling condition, or an auto error turns it off; enabling marks the already-visible final as observed, so there is no backfill.
-- Triggers only on a **newly finalized system-audio turn whose trimmed text ends in `?`**: microphone turns, partials, transcript history and translations are never candidates. A new system final waits an **800 ms debounce** before sending; a newer system final cancels and replaces any pending or in-flight auto request and restarts the timer.
+- Triggers only on a **newly finalized system-audio turn whose trimmed text ends in `?`**: microphone turns, partials, transcript history and translations are never candidates. A new system final waits a debounce (800 ms originally; 350 ms now) before sending; a newer system final cancels and replaces any pending or in-flight auto request and restarts the timer.
 - Payload is the finalized question text sent through the reply action with the opt-in profile and written session context when present (same shape as a manual reply). FC-041 itself attached neither the microphone track, the manual context field, translations nor transcript history; [FC-042](#fc-042--recent-conversation-for-automatic-suggestions) later adds a bounded recent-conversation suffix only for automatic replies. OpenAI account terms and charges apply to each request actually sent.
-- Manual suggestions always work and take priority over auto suggestions. The displayed **auto latency** is measured from question detection (before the 800 ms debounce) to result, so it includes the debounce wait plus the OpenAI request round trip; it is a single latest sample, not a percentile.
-- Limitations: system audio only, finalized questions ending in `?` only, and opt-in resets on reload. A detected question is sent (and billed) only if it survives the 800 ms debounce: a newer system final or a manual action within that window discards it before sending, so not every detected question incurs a request.
+- Manual suggestions always work and take priority over auto suggestions. The displayed **auto latency** is measured from question detection (before the current 350 ms debounce) to result, so it includes the debounce wait plus the OpenAI request round trip; it is a single latest sample, not a percentile.
+- Limitations: system audio only, finalized questions ending in `?` only, and opt-in resets on reload. A detected question is sent (and billed) only if it survives the current 350 ms debounce: a newer system final or a manual action within that window discards it before sending, so not every detected question incurs a request.
 
 ### Evidence
 
