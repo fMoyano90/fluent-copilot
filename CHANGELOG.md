@@ -45,6 +45,8 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - English and Spanish setup guides, community policies, issue and PR templates, Rust and TypeScript tests, local quality checks and a macOS CI workflow.
 - AGPL-3.0-only licensing for the project.
 
+- Repeatable local Intel macOS packaging in `scripts/package-macos.sh`: it requires an explicit certificate fingerprint, rebuilds and signs the app, verifies the exact designated requirement and produces a verified DMG. See `scripts/README.md`.
+
 ### Changed
 
 - Deepgram credentials now resolve from an explicit saved macOS Keychain entry, with `DEEPGRAM_API_KEY` in the environment acting as a clearly labelled override that is never imported automatically. Local meter-only capture needs no key.

@@ -4,6 +4,10 @@
 
 The information button beside **Sugerencias automáticas** opens the existing disclosure on hover, focus or click without toggling consent. All 43 session tests, frontend lint and the TypeScript/Vite build passed. Manual layout verification is pending; the current DMG predates this UI change.
 
+## Stable local macOS signing
+
+The Intel DMG for `4013715` was signed with a local code-signing identity instead of an ad hoc hash. The delivered image and a separate rebuild with `scripts/package-macos.sh` passed `hdiutil verify` and strict verification of the mounted app against the expected identifier and leaf certificate. Both releases had different code hashes but identical designated requirements. The test rebuild redirected the final move to temporary storage. No global trust or privacy settings were changed. Manual checks pending: grant microphone access after migration and verify access survives a subsequent update signed with the same identity. This is a personal build, not an Apple-notarized distribution.
+
 ## FC-042 — recent conversation for automatic suggestions
 
 **Implemented and checked locally; awaiting manual acceptance.** Extends [FC-041](#fc-041--optional-auto-suggestions). At question detection, automatic replies take up to 10 preceding finalized turns (3,000 Unicode code points total), oldest first. They exclude partials, translations, assistant replies and the current question. Manual requests do not attach this history.
