@@ -1,12 +1,22 @@
 # Project status
 
+## FC-044 — unified assistance composer
+
+**Implemented locally; awaiting manual acceptance.** The footer has one text area and three modes with independent information buttons. **Responder** keeps the question and its transcript anchor separate from the idea shared by **Redactar** and **Traducir**. Enter submits, Shift+Enter inserts a newline. **Contexto de sesión** starts closed; folding it keeps the note available to replies.
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 167 frontend and 139 Rust tests, lint, TypeScript/Vite, rustfmt, Clippy, Cargo check and native debug build. A mocked regression reproduced and verified the fix for a saved idea preventing an automatic question from appearing in an empty **Responder** field.
+
+Manual acceptance: check the mode controls and information bubbles at narrow widths, enter a session note before a practice meeting, collapse it and confirm that the active indicator stays visible. Check that switching modes restores the intended text. No live-provider or visual validation has been performed for FC-044.
+
 ## FC-043 — conversation memory
+
+**20/20 investigation:** The maintainer reported automatic suggestions stopping at full memory. Two mocked IPC tests continued to show new answers through 28 mixed turns and after 100 system finals rotated. The session suite passed (78 tests), lint passed and the Rust validation test accepted 20 turns. The live failure remains unresolved. The signed Intel DMG for `417a48e` passed signature and disk image verification before replacing the previous download.
 
 **PR #12 review:** The split-echo filter now accounts for the second segment's duration while retaining the two-second cutoff at the end of the phrase. The counter tracks available memory independently of the selected question; retries still exclude later speech. Both regressions failed before the fixes and passed afterward. `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed locally (161 frontend and 139 Rust tests, lint, type checks, formatting and builds). The new cases used synthetic transcripts and mocked IPC; device and visual checks remain pending.
 
 **Echo follow-up:** Synthetic playback split across two system finals reproduced a duplicate microphone turn in both the feed and reply history. The exact-pair filter passed tests with and without speaker labels, in both finalization orders, while preserving changed numbers, negations and additional speech. `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed after the fix (158 frontend and 139 Rust tests plus lint, type checks, formatting and builds). The maintainer reported substantially better separation after the fix; this is qualitative feedback, not a measured echo rate.
 
-**Implemented and checked locally; awaiting manual acceptance.** FC-043 follows Performance P1 (PR #11, `62f5ad0`) and supersedes [FC-042](#fc-042--recent-conversation-for-automatic-suggestions)'s automatic-only history and 10-turn/3,000-code-point limits.
+**Merged in PR #12 (`e4c0148`).** FC-043 follows Performance P1 (PR #11, `62f5ad0`) and supersedes [FC-042](#fc-042--recent-conversation-for-automatic-suggestions)'s automatic-only history and 10-turn/3,000-code-point limits.
 
 - **Manual replies:** **Responder** on one transcript line replaces the current question with that line and sends the single reply request immediately, with no manual accumulation. A typed question uses the latest eligible prior turns. Manual input turns automatic suggestions off while memory consent and stored turns remain.
 - **Shared memory:** Manual and automatic replies use the same optional `recentConversation` field on the existing `request_assistance` reply call. **Memoria conversacional** is off by default, per session and never persisted, independent of automatic suggestions, and available while system audio is listening. A separate off-by-default **Incluir mis intervenciones** checkbox adds only future finalized microphone turns.

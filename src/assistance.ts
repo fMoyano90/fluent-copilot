@@ -52,6 +52,15 @@ export const assistanceErrors = {
 export const assistanceDisclosure =
   "Pulsar «Responder» o «Sugerir respuesta» envía la pregunta actual a OpenAI y genera una sugerencia. Si activas «Memoria conversacional», también envía las intervenciones previas consentidas. Las sugerencias incluyen tu perfil si lo activaste y el contexto de sesión si lo escribiste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
 
+export const replyModeDisclosure =
+  "Responder: convierte la pregunta actual en una respuesta breve y natural en inglés con su significado en español. Envía a OpenAI la pregunta actual, tu perfil si está activo y el contexto de sesión si lo escribiste; si activas «Memoria conversacional», también envía las intervenciones previas consentidas. Aplican cargos y condiciones de retención.";
+
+export const draftModeDisclosure =
+  "Redactar: convierte tus notas en un mensaje en inglés natural para comunicar tu idea. Solo se envía a OpenAI el texto que escribes en este campo; no envía la conversación, el perfil, la memoria ni el contexto de sesión. Aplican cargos y condiciones de retención.";
+
+export const translateModeDisclosure =
+  "Traducir: traduce al inglés natural la frase en español que escribes, preservando tu intención. Solo se envía a OpenAI el texto que escribes en este campo; no envía la conversación, el perfil, la memoria ni el contexto de sesión. Aplican cargos y condiciones de retención.";
+
 export const autoSuggestDisclosure =
   "Envía a OpenAI cada pregunta nueva del audio del sistema que termine en «?» (solo texto finalizado), tu perfil si está activo y el contexto de sesión si lo escribiste. No envía historial salvo que actives «Memoria conversacional». Aplican cargos y condiciones de retención de OpenAI.";
 
