@@ -432,7 +432,7 @@ function Conversation({ settings, ...props }: LiveProps) {
     },
     [activeMemory, activeMicConsent, correctedLines],
   );
-  const memoryCount = buildRecent(questionKey)?.turns.length ?? 0;
+  const memoryCount = buildRecent(undefined)?.turns.length ?? 0;
   const fireAuto = useCallback(
     (question: string, at: number, recent: RecentConversation | undefined) => {
       if (!autoRef.current.on || !fireState.current.openai) return;

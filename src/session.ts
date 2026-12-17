@@ -117,7 +117,10 @@ export function conversation(status?: Sources): Line[] {
     }
   }
   const playbackWords = playback.map((line) => ({ line, words: normalizedWords(line.text) }));
-  const pairs = new Map<string, { language: Language; first: number; second: number }[]>();
+  const pairs = new Map<
+    string,
+    { language: Language; first: number; second: number; duration: number }[]
+  >();
   const byConnection = new Map<FinalSegment["connection"], FinalSegment[]>();
   for (const final of status[1].transcription.finals) {
     const group = byConnection.get(final.connection);
@@ -137,6 +140,7 @@ export function conversation(status?: Sources): Line[] {
         language: status[1].transcription.language,
         first: first.captured_at,
         second: second.captured_at,
+        duration: second.duration_ms,
       };
       const candidates = pairs.get(key);
       if (candidates) candidates.push(candidate);
@@ -154,8 +158,9 @@ export function conversation(status?: Sources): Line[] {
         candidates?.some(
           (pair) =>
             pair.language === line.language &&
-            Math.abs(pair.first - line.time) <= windowMs &&
-            Math.abs(pair.second - line.time) <= windowMs,
+            Math.abs(pair.second - line.time) <= windowMs &&
+            pair.first <= line.time + windowMs &&
+            pair.first >= line.time - windowMs - pair.duration,
         )
       ) {
         return false;

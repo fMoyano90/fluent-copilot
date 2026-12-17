@@ -739,6 +739,42 @@ test.each([
   }
 });
 
+const longSplitFinals = (speaker?: number): FinalSegment[] => {
+  const [first, second] = splitFinals(speaker);
+  return [
+    { ...first, captured_at: 4000 },
+    { ...second, duration_ms: 3400, captured_at: 7600 },
+  ];
+};
+
+test("long second final hides its microphone echo beyond the first window in feed and memory", () => {
+  const lines = conversation(
+    echoStatus([...longSplitFinals(0), laterQuestion(0)], [micEcho(7600)]),
+  );
+  expect({
+    feed: lines.some((line) => line.source === "mic"),
+    memory: recentTurns(lines, "system:1:3", 0, 0).some((turn) => turn.source === "mic"),
+  }).toEqual({ feed: false, memory: false });
+});
+
+test("long second final keeps microphones beyond its window or first final older than its duration", () => {
+  const system = longSplitFinals(0);
+  const late = conversation(
+    echoStatus(
+      [{ ...system[0], captured_at: 7000 }, system[1], laterQuestion(0)],
+      [micEcho(9601)],
+    ),
+  );
+  const oldFirst = conversation(
+    echoStatus(
+      [{ ...system[0], captured_at: 2199 }, system[1], laterQuestion(0)],
+      [micEcho(7600)],
+    ),
+  );
+  expect(late.some((line) => line.source === "mic")).toBe(true);
+  expect(oldFirst.some((line) => line.source === "mic")).toBe(true);
+});
+
 test("one system final hides its microphone echo before and after arrival in both views", () => {
   const single = { ...splitFinals(0)[0], duration_ms: 3400, captured_at: 5700, text: echoSentence };
   const results = [5600, 5800].map((micTime) => {

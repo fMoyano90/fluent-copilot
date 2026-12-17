@@ -6,7 +6,8 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Filter a microphone echo from the conversation and reply history when the same playback is split across two adjacent system finals.
+- Filter a microphone echo from the conversation and reply history when playback is split across two adjacent system finals, including long second segments.
+- Show the current memory count even when an older question is selected or memory has been reset.
 
 - Compact icon controls for automatic suggestions, conversation memory and microphone inclusion, with separate information buttons to review what each option sends.
 - Conversation memory for manual and automatic replies (FC-043; supersedes FC-042's automatic-only scope and limits): **Responder** on a transcript line replaces the current question and sends a single reply immediately, while an off-by-default, per-session **Memoria conversacional** checkbox shares up to 20 prior finalized turns and 6,000 Unicode code points with manual and automatic replies, excluding partials, translations, assistant replies and speech after a targeted line. A separate **Incluir mis intervenciones** opt-in adds only future finalized microphone turns; **Limpiar respuesta** preserves memory and the session note, **Reiniciar memoria** advances the cutoff without stopping capture, and **Nueva sesión** or reconnect clears the relevant memory and consent. Profile, session note, 350 ms debounce and idea/draft isolation remain unchanged; more input can increase input tokens and cost, with no measured quality gain.

@@ -2030,6 +2030,57 @@ test("memory anchored to an older Responder question excludes it and later turns
   });
 });
 
+test("memory counter advances and resets independently of an anchored Responder question", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const count = () => document.querySelector(".memory-count")?.textContent?.trim();
+  const before = finalTurn(1, "Before question.", 10_000, 0);
+  const older = finalTurn(2, "Older question?", 11_000, 1);
+  const after = finalTurn(3, "After older question.", 12_000, 0);
+  await act(async () =>
+    emit([listeningStatus(2), listeningStatus(2, [before, older, after])]),
+  );
+  const olderAction = Array.from(
+    document.querySelectorAll<HTMLElement>(".history-list article"),
+  )
+    .find((article) => article.querySelector(".speech")?.textContent === "Older question?")
+    ?.querySelector<HTMLButtonElement>(".context-action");
+  if (!olderAction) throw new Error("Missing older question Responder");
+  await act(async () => olderAction.click());
+  expect(count()).toBe("3/20");
+  expect(requestCalls()).toHaveLength(1);
+
+  const later = finalTurn(4, "Later statement.", 13_000, 1);
+  await act(async () =>
+    emit([listeningStatus(3), listeningStatus(3, [before, older, after, later])]),
+  );
+  expect(count()).toBe("4/20");
+
+  await click("Reiniciar memoria");
+  expect(count()).toBe("0/20");
+  const newAfterReset = finalTurn(5, "New after reset.", 14_000, 0);
+  await act(async () =>
+    emit([
+      listeningStatus(4),
+      listeningStatus(4, [before, older, after, later, newAfterReset]),
+    ]),
+  );
+  expect(count()).toBe("1/20");
+
+  await click("Sugerir respuesta");
+  expect(requestCalls()).toHaveLength(2);
+  expect(requestCalls()[1][1]).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Older question?",
+  });
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe(
+    "Older question?",
+  );
+});
+
 test("conversation memory keeps chronological order and corrected speakers", async () => {
   vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
   await act(async () => root.render(<Screen />));
