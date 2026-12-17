@@ -50,13 +50,16 @@ export const assistanceErrors = {
 } as const;
 
 export const assistanceDisclosure =
-  "Añadir una intervención envía el contexto completo a OpenAI y genera una sugerencia. Las sugerencias incluyen tu perfil si lo activaste y el contexto de sesión si lo escribiste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
+  "Pulsar «Responder» o «Sugerir respuesta» envía la pregunta actual a OpenAI y genera una sugerencia. Si activas «Memoria conversacional», también envía las intervenciones previas consentidas. Las sugerencias incluyen tu perfil si lo activaste y el contexto de sesión si lo escribiste. Al traducir o redactar solo se envía tu idea. Aplican cargos y condiciones de retención.";
 
 export const autoSuggestDisclosure =
-  "Envía a OpenAI cada pregunta nueva del audio del sistema que termine en «?» (solo texto finalizado), junto con hasta 10 intervenciones anteriores y un máximo de 3000 caracteres, tu perfil si está activo y el contexto de sesión si lo escribiste. Aplican cargos y condiciones de retención de OpenAI.";
+  "Envía a OpenAI cada pregunta nueva del audio del sistema que termine en «?» (solo texto finalizado), tu perfil si está activo y el contexto de sesión si lo escribiste. No envía historial salvo que actives «Memoria conversacional». Aplican cargos y condiciones de retención de OpenAI.";
+
+export const memoryDisclosure =
+  "Envía a OpenAI hasta 20 turnos anteriores y un máximo de 6000 caracteres como contexto de las respuestas manuales y automáticas. Solo incluye transcripciones finalizadas nuevas recibidas desde que activas la memoria: no recupera intervenciones anteriores ni incluye borradores, traducciones o respuestas. Se conserva solo en memoria temporal de esta sesión y se descarta al detener, reiniciar o reconectar el audio del sistema, al desactivar OpenAI o al iniciar una nueva sesión. Si marcas «Incluir mis intervenciones», también incluye tus transcripciones finalizadas del micrófono. Aplican cargos y condiciones de retención de OpenAI.";
 
 export const includeMicDisclosure =
-  "Envía a OpenAI solo las transcripciones finalizadas de tu micrófono a partir de que marques esta opción; no hay envío continuo y solo viajan cuando se genera una sugerencia automática. Al desmarcarla, detener o reiniciar el micrófono se descarta el consentimiento. Aplican cargos y condiciones de retención de OpenAI.";
+  "Incluye en las respuestas manuales y automáticas solo las transcripciones finalizadas de tu micrófono recibidas desde que marcas esta opción, dentro de la memoria conversacional; no hay envío continuo. Al desmarcarla, detener, reiniciar o reconectar el micrófono se descarta el consentimiento. Aplican cargos y condiciones de retención de OpenAI.";
 
 const knownAssistanceErrors = new Set([
   "No se pudo leer profile.md. Revisa Mi perfil en Configuración.",
@@ -270,17 +273,6 @@ export function cancelAssistanceRequest(tracker: AssistanceTracker): boolean {
   tracker.generation += 1;
   tracker.active = null;
   return hadActive;
-}
-
-export function contextFromSegments(
-  manual: string,
-  selected: readonly { text: string; speaker?: number; source?: "mic" | "system" }[],
-): string {
-  const turns = selected.map(({ text, speaker, source }) => {
-    if (source === "mic") return `You: ${text}`;
-    return speaker === undefined ? text : `Participant ${speaker + 1}: ${text}`;
-  });
-  return [manual, ...turns].filter(Boolean).join("\n");
 }
 
 export interface AssistanceOutcome {

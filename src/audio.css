@@ -546,37 +546,100 @@ meter {
 .session-context-meta .session-context-over {
   color: #ffc1cb;
 }
-.auto-suggestions {
+.suggestion-options {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   margin-top: 12px;
-  padding-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
-.auto-suggestions-heading {
-  position: relative;
+.option-group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.option-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 4px;
+  color: var(--sub);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.option-toggle:hover {
+  color: white;
+  background: #b6bfff20;
+}
+.option-toggle:has(input:checked) {
+  color: #d5c2ff;
+  background: #935aff26;
+}
+.option-toggle:has(input:disabled) {
+  color: var(--sub);
+  background: transparent;
+  opacity: 0.5;
+  cursor: default;
+}
+.option-toggle:has(input:focus-visible) {
+  outline: 2px solid #c6b4ff;
+  outline-offset: 1px;
+}
+.option-toggle input {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+input:disabled {
+  cursor: default;
+}
+.option-toggle svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.memory-meta {
+  display: inline-flex;
+  align-items: center;
   gap: 2px;
+  margin-left: auto;
 }
-.auto-suggestions label {
-  gap: 8px;
-  color: #e2e4f8;
-  font-size: 13px;
-  font-weight: 500;
+.memory-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--sub);
 }
-.auto-suggestions input {
-  vertical-align: middle;
+.memory-reset {
+  color: var(--accent);
 }
-.auto-suggestions small {
-  display: block;
-  margin-top: 6px;
-  max-width: 62ch;
-  line-height: 1.45;
+.memory-reset svg {
+  width: 16px;
+  height: 16px;
 }
 .auto-indicator {
+  display: block;
+  margin-top: 4px;
   color: #64efba;
-}
-.auto-mic {
-  position: relative;
-  gap: 2px;
-  margin-top: 8px;
+  line-height: 1.35;
 }
 .prompt p {
   font-size: 12px;

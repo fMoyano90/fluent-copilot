@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
-import { conversation } from "./session";
+import { conversation, recentTurns } from "./session";
 import {
   aggregateTokenUsage,
   applyCaptureChange,
@@ -14,6 +14,7 @@ import {
   createRequestTracker,
   displayedConsent,
   displayedTranslateConsent,
+  type FinalSegment,
   finishSourceRequest,
   initialConsent,
   initialPending,
@@ -676,6 +677,124 @@ test("speaker IDs are validated and a single mic echo cannot collapse separate r
   vi.mocked(invoke).mockResolvedValueOnce(events(meter, meter, transcript,
     { ...system, finals: [{ ...first, speaker: -1 }] }));
   await expect(audioStatus()).rejects.toThrow();
+});
+
+const echoSentence = "We can run the scheduled job on 100 servers today.";
+const splitFinals = (speaker?: number): FinalSegment[] => [
+  {
+    id: 1, connection: 4, ...(speaker === undefined ? {} : { speaker }),
+    start_ms: 0, duration_ms: 1600, captured_at: 5000,
+    text: "We can run the scheduled job",
+  },
+  {
+    id: 2, connection: 4, ...(speaker === undefined ? {} : { speaker }),
+    start_ms: 1600, duration_ms: 1800, captured_at: 5700,
+    text: "on 100 servers today",
+  },
+];
+const laterQuestion = (speaker?: number): FinalSegment => ({
+  id: 3, connection: 4, ...(speaker === undefined ? {} : { speaker }),
+  start_ms: 5000, duration_ms: 1000, captured_at: 8000,
+  text: "Can you explain that again?",
+});
+const micEcho = (captured_at: number, text = echoSentence, id = 1): FinalSegment => ({
+  id, start_ms: 0, duration_ms: 3400, captured_at, text,
+});
+function echoStatus(systemFinals: FinalSegment[], micFinals: FinalSegment[]): Sources {
+  return [
+    { meter, transcription: { ...transcript, finals: micFinals }, translation },
+    { meter, transcription: { ...transcript, finals: systemFinals }, translation },
+  ];
+}
+function expectSplitEchoSuppressed(
+  speaker: number | undefined,
+  micFinals: FinalSegment[],
+  systemFinals = [...splitFinals(speaker), laterQuestion(speaker)],
+) {
+  const lines = conversation(echoStatus(systemFinals, micFinals));
+  const turns = recentTurns(lines, "system:1:3", 0, 0);
+  const originals = lines.filter((line) => ["system:1:1", "system:1:2"].includes(line.key));
+  expect(lines[0]).toMatchObject({ source: "system", text: laterQuestion(speaker).text });
+  expect(originals.map((line) => line.key).sort()).toEqual(["system:1:1", "system:1:2"]);
+  expect(originals.map((line) => line.text).sort()).toEqual(
+    splitFinals(speaker).map((final) => final.text).sort(),
+  );
+  expect(originals.every((line) => line.speaker === speaker)).toBe(true);
+  expect(lines.some((line) => line.source === "mic")).toBe(false);
+  expect(turns).toEqual(
+    splitFinals(speaker).map((final) => ({
+      source: "system",
+      text: final.text,
+      ...(speaker === undefined ? {} : { speaker }),
+    })),
+  );
+}
+
+test.each([
+  ["with speaker", 0],
+  ["without speaker", undefined],
+] as const)("split contiguous playback hides the microphone echo %s before and after", (_label, speaker) => {
+  for (const micTime of [5600, 5800]) {
+    expectSplitEchoSuppressed(speaker, [micEcho(micTime)]);
+  }
+});
+
+test("one system final hides its microphone echo before and after arrival in both views", () => {
+  const single = { ...splitFinals(0)[0], duration_ms: 3400, captured_at: 5700, text: echoSentence };
+  const results = [5600, 5800].map((micTime) => {
+    const lines = conversation(echoStatus([single, laterQuestion()], [micEcho(micTime)]));
+    return { lines, turns: recentTurns(lines, "system:1:3", 0, 0) };
+  });
+  expect(results.every(({ lines }) => lines.every((line) => line.source === "system"))).toBe(true);
+  expect(
+    results.every(
+      ({ turns }) =>
+        turns.length > 0 && turns.every((turn) => turn.source === "system"),
+    ),
+  ).toBe(true);
+});
+
+test("split playback preserves extra user speech, changed numbers and negations", () => {
+  const variants = [
+    micEcho(5800, `${echoSentence} Yes exactly`),
+    micEcho(5800, echoSentence.replace("100", "1000"), 2),
+    micEcho(5800, echoSentence.replace("can", "cannot"), 3),
+  ];
+  const lines = conversation(
+    echoStatus([...splitFinals(0), laterQuestion(0)], variants),
+  );
+  const turns = recentTurns(lines, "system:1:3", 0, 0);
+  const expected = variants.map((variant) => variant.text).sort();
+  expect(lines.filter((line) => line.source === "mic").map((line) => line.text).sort()).toEqual(expected);
+  expect(turns.filter((turn) => turn.source === "mic").map((turn) => turn.text).sort()).toEqual(expected);
+});
+
+test("split playback hides a copy within 150 ms provider tolerance but keeps temporal separation", () => {
+  expectSplitEchoSuppressed(0, [micEcho(5800)], [
+    splitFinals(0)[0],
+    { ...splitFinals(0)[1], start_ms: 1750, duration_ms: 1650 },
+    laterQuestion(0),
+  ]);
+  const gapped = [
+    splitFinals(0)[0],
+    { ...splitFinals(0)[1], start_ms: 1751, duration_ms: 1649 },
+    laterQuestion(0),
+  ];
+  const late = conversation(echoStatus([...splitFinals(0), { ...laterQuestion(0), captured_at: 11000 }], [
+    micEcho(7800),
+  ]));
+  expect(conversation(echoStatus(gapped, [micEcho(5800)])).some(
+    (line) => line.source === "mic" && line.text === echoSentence,
+  )).toBe(true);
+  expect(late.some((line) => line.source === "mic" && line.text === echoSentence)).toBe(true);
+});
+
+test("contiguous system finals from different connections do not hide a microphone copy", () => {
+  const reconnected = [splitFinals(0)[0], { ...splitFinals(0)[1], connection: 5 }];
+  const lines = conversation(
+    echoStatus([...reconnected, laterQuestion(0)], [micEcho(5800)]),
+  );
+  expect(lines.some((line) => line.source === "mic" && line.text === echoSentence)).toBe(true);
 });
 
 test("Spanish transcription is explicit and conversation pairs colliding ids by source", async () => {

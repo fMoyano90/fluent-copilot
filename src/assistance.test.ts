@@ -8,7 +8,6 @@ import {
   assistanceRequestIsCurrent,
   beginAssistanceRequest,
   cancelAssistance,
-  contextFromSegments,
   createAssistanceTracker,
   emptyAssistanceTimings,
   finishAssistanceRequest,
@@ -90,18 +89,14 @@ function recordingObserver() {
   };
 }
 
-test("disclosure explains the immediate request and context assembly alone never sends", () => {
+test("disclosure explains manual reply sending to OpenAI with profile and session context", () => {
   vi.mocked(invoke).mockReset();
-  for (const phrase of [
-    "Añadir una intervención envía el contexto completo a OpenAI",
-    "solo se envía tu idea",
-    "cargos y condiciones de retención",
-  ]) {
-    expect(assistanceDisclosure).toContain(phrase);
-  }
-  expect(contextFromSegments("", [{ text: "First" }])).toBe("First");
-  expect(contextFromSegments("Question", [{ text: "First" }, { text: "Second" }]))
-    .toBe("Question\nFirst\nSecond");
+  const disclosure = assistanceDisclosure;
+  expect(disclosure).toMatch(/responder/i);
+  expect(disclosure).toMatch(/openai/i);
+  expect(disclosure).toMatch(/perfil/i);
+  expect(disclosure).toMatch(/contexto de sesión/i);
+  expect(disclosure).toMatch(/env[ií]a|env[ií]o/i);
   const tracker = createAssistanceTracker();
   expect(assistanceRequestIsCurrent(tracker, tracker.generation)).toBe(false);
   expect(invoke).not.toHaveBeenCalled();
@@ -186,6 +181,54 @@ test("profile consent only accompanies reply requests, never an idea translation
   expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
     requestId: 12, action: "idea", text: "Idea",
   });
+});
+
+test("recent conversation accompanies replies with note and profile but never idea or draft", async () => {
+  vi.mocked(invoke).mockReset();
+  const tracker = createAssistanceTracker();
+  const recentConversation = {
+    includeMicrophone: true,
+    turns: [{ source: "mic" as const, text: "Synthetic prior turn." }],
+  };
+  vi.mocked(invoke).mockResolvedValueOnce({
+    kind: "reply",
+    english: "Synthetic.",
+    spanish: "Sintético.",
+  });
+  await requestAssistance(
+    tracker,
+    "reply",
+    "Synthetic question?",
+    controlledEntropy([9001]),
+    true,
+    "Synthetic note.",
+    recentConversation,
+  );
+  expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+    requestId: 9001,
+    action: "reply",
+    text: "Synthetic question?",
+    includeProfile: true,
+    sessionContext: "Synthetic note.",
+    recentConversation,
+  });
+  for (const [index, action] of (["idea", "draft"] as const).entries()) {
+    vi.mocked(invoke).mockResolvedValueOnce({ kind: "idea", english: "Synthetic." });
+    await requestAssistance(
+      tracker,
+      action,
+      "Idea sintética.",
+      controlledEntropy([9002 + index]),
+      true,
+      "Synthetic note.",
+      recentConversation,
+    );
+    expect(invoke).toHaveBeenLastCalledWith("request_assistance", {
+      requestId: 9002 + index,
+      action,
+      text: "Idea sintética.",
+    });
+  }
 });
 
 test("both flows send only explicit request id, action and text and validate minimal response fields", async () => {

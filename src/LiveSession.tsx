@@ -1,15 +1,16 @@
 import {
+  ArrowUp,
   Bookmark,
+  Brain,
   Check,
   ChevronDown,
   Copy,
   Info,
   Layers,
   MessageSquareText,
-  ArrowUp,
+  Mic,
   PanelRight,
   RotateCcw,
-  Plus,
   Send,
   Sparkles,
   Square,
@@ -17,7 +18,14 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   type AssistanceAction,
   type AssistanceResult,
@@ -26,12 +34,11 @@ import {
   autoSuggestDebounceMs,
   autoSuggestDisclosure,
   cancelAssistance,
-  contextFromSegments,
   createAssistanceTracker,
   emptyAssistanceTimings,
   includeMicDisclosure,
-  maxAssistanceInput,
   maxSessionContext,
+  memoryDisclosure,
   recordAssistanceAttempt,
   recordAssistanceSuccess,
   requestAssistance,
@@ -44,6 +51,8 @@ import { isRemoteTranscription } from "./audio";
 import {
   conversation,
   type Line,
+  maxRecentCharacters,
+  maxRecentTurns,
   type RecentConversation,
   recentTurns,
   target,
@@ -141,6 +150,12 @@ function correctLine(aliases: Record<string, number>, line: Line): Line {
   return { ...line, speaker: aliases[`${line.speakerScope}:${line.speaker}`] ?? line.speaker };
 }
 
+interface ConversationConsent {
+  session: number | undefined;
+  reconnects: number | undefined;
+  after: number;
+}
+
 type LiveProps = SessionProps & { settings: boolean };
 
 export function LiveSession(props: LiveProps) {
@@ -149,7 +164,7 @@ export function LiveSession(props: LiveProps) {
 
 function Conversation({ settings, ...props }: LiveProps) {
   const { audio, prefs } = props;
-  const lines = conversation(audio.status);
+  const lines = useMemo(() => conversation(audio.status), [audio.status]);
   const [current, ...history] = lines;
   const [marks, mark] = useState<string[]>([]);
   const [markedOnly, filter] = useState(false);
@@ -208,7 +223,6 @@ function Conversation({ settings, ...props }: LiveProps) {
       saved.item.getBoundingClientRect().top - pane.getBoundingClientRect().top - saved.top;
     if (Math.abs(shift) >= 1) pane.scrollTop += shift;
   });
-  const [selected, select] = useState<Line[]>([]);
   const [aliases, setAliases] = useState<Record<string, number>>({});
   const [editing, setEditing] = useState<Line>();
   const resetDialog = useRef<HTMLDialogElement>(null);
@@ -217,6 +231,11 @@ function Conversation({ settings, ...props }: LiveProps) {
   function corrected(line: Line) {
     return correctLine(aliases, line);
   }
+  // One corrected, echo-filtered history feeds both manual and automatic replies.
+  const correctedLines = useMemo(
+    () => lines.map((line) => correctLine(aliases, line)),
+    [lines, aliases],
+  );
   const speakers = Array.from(
     new Set(
       lines
@@ -224,8 +243,8 @@ function Conversation({ settings, ...props }: LiveProps) {
         .flatMap((line) => (line.speaker === undefined ? [] : [line.speaker])),
     ),
   ).sort((a, b) => a - b);
-  const [manual, edit] = useState("");
-  const context = contextFromSegments(manual, selected.map(corrected));
+  const [question, setQuestion] = useState("");
+  const [questionKey, setQuestionKey] = useState<string | undefined>(undefined);
   const [sessionContext, setSessionContext] = useState("");
   const sessionLength = [...sessionContext].length;
   const overSessionContext = sessionLength > maxSessionContext;
@@ -258,6 +277,7 @@ function Conversation({ settings, ...props }: LiveProps) {
   // transcription session id and the latest final id of that session.
   const systemTranscript = audio.status?.[1]?.transcription;
   const systemSession = systemTranscript?.session;
+  const systemReconnects = systemTranscript?.reconnects;
   const systemFinals = systemTranscript?.finals;
   const lastSystemFinal = systemFinals?.[systemFinals.length - 1];
   const lastFinalId = lastSystemFinal?.id;
@@ -267,20 +287,40 @@ function Conversation({ settings, ...props }: LiveProps) {
   const autoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoSession = useRef<number | null>(null);
   const autoMaxId = useRef<number>(-1);
-  // FC-042: baselines captured when each consent starts, never backfilled.
-  const autoBaseline = useRef<number>(-1);
+  // FC-043 temporary conversation memory: consent and baseline expire together per source.
+  const [memoryConsent, setMemoryConsent] = useState<ConversationConsent>();
+  const [micConsent, setMicConsent] = useState<ConversationConsent>();
   const micTranscript = audio.status?.[0]?.transcription;
   const micSession = micTranscript?.session;
   const micReconnects = micTranscript?.reconnects;
   const micFinals = micTranscript?.finals;
   const lastMicFinal = micFinals?.[micFinals.length - 1];
   const micListening = micTranscript?.phase === "listening" && !audio.info("mic").stopping;
-  const [includeMic, setIncludeMic] = useState(false);
-  const micBaseline = useRef<number | undefined>(undefined);
-  // Consent is connection-scoped: a reconnect can keep phase listening, so track it too.
-  const micScope = useRef<{ session: number | undefined; reconnects: number | undefined } | undefined>(
-    undefined,
-  );
+  const systemListening = systemTranscript?.phase === "listening";
+  const systemStopping = audio.info("system").stopping;
+  const memoryAllowed =
+    systemListening &&
+    prefs.openai &&
+    !audio.unavailable &&
+    !systemStopping &&
+    !audio.resetting;
+  const activeMemory =
+    memoryConsent &&
+    memoryAllowed &&
+    memoryConsent.session === systemSession &&
+    memoryConsent.reconnects === systemReconnects
+      ? memoryConsent
+      : undefined;
+  const activeMicConsent =
+    activeMemory &&
+    micConsent &&
+    micListening &&
+    micConsent.session === micSession &&
+    micConsent.reconnects === micReconnects
+      ? micConsent
+      : undefined;
+  const memory = activeMemory !== undefined;
+  const includeMic = activeMicConsent !== undefined;
   const requestKind = useRef<"manual" | "auto" | null>(null);
   const fireState = useRef({
     openai: prefs.openai,
@@ -298,7 +338,7 @@ function Conversation({ settings, ...props }: LiveProps) {
     autoRef.current = next;
     setAuto(next);
   }, []);
-  // Privacy change: work captured under the previous scope must not reach OpenAI.
+  // A newer system final supersedes only pending automatic work.
   const clearPendingAuto = useCallback(() => {
     if (autoTimer.current) {
       clearTimeout(autoTimer.current);
@@ -310,47 +350,91 @@ function Conversation({ settings, ...props }: LiveProps) {
     }
     if (autoRef.current.on) updateAuto({ on: true, phase: "armed", latencyMs: null });
   }, [tracker, updateAuto]);
+  // Privacy change: drop manual and automatic pending replies (timer or in-flight) without replay.
+  const stopPendingReplyWork = useCallback(() => {
+    const activeAction = tracker.active?.action;
+    const replyPending =
+      autoTimer.current !== null ||
+      requestKind.current === "auto" ||
+      (requestKind.current === "manual" && activeAction === "reply");
+    if (!replyPending) return;
+    if (autoTimer.current) {
+      clearTimeout(autoTimer.current);
+      autoTimer.current = null;
+    }
+    requestKind.current = null;
+    void cancelAssistance(tracker);
+    wait(undefined);
+    if (autoRef.current.on) updateAuto({ on: true, phase: "armed", latencyMs: null });
+  }, [tracker, updateAuto]);
   const turnOffAuto = useCallback(() => {
     updateAuto(AUTO_OFF);
-    micBaseline.current = undefined;
-    micScope.current = undefined;
-    setIncludeMic(false);
     clearPendingAuto();
   }, [updateAuto, clearPendingAuto]);
+  const clearMicConsent = useCallback(() => {
+    setMicConsent(undefined);
+    stopPendingReplyWork();
+  }, [stopPendingReplyWork]);
+  const clearMemoryConsent = useCallback(() => {
+    setMemoryConsent(undefined);
+    setMicConsent(undefined);
+    stopPendingReplyWork();
+  }, [stopPendingReplyWork]);
   function enableAuto() {
     // Never backfill: only finals after the current system final are observed.
     autoSession.current = systemSession ?? null;
     autoMaxId.current = lastFinalId ?? -1;
-    autoBaseline.current = lastFinalId ?? -1;
-    micBaseline.current = undefined;
-    micScope.current = undefined;
-    setIncludeMic(false);
     updateAuto({ on: true, phase: "armed", latencyMs: null });
   }
-  function toggleIncludeMic(checked: boolean) {
-    clearPendingAuto();
-    micScope.current = checked ? { session: micSession, reconnects: micReconnects } : undefined;
-    micBaseline.current = checked ? (lastMicFinal?.id ?? -1) : undefined;
-    setIncludeMic(checked);
-  }
-  // Microphone consent is connection-scoped: restart, reconnect, stop or disconnect discards it.
-  useLayoutEffect(() => {
-    if (!includeMic) return;
-    const scope = micScope.current;
-    if (
-      auto.on &&
-      micListening &&
-      scope?.session === micSession &&
-      scope?.reconnects === micReconnects
-    )
+  function toggleMemory(checked: boolean) {
+    if (!checked) {
+      clearMemoryConsent();
       return;
-    clearPendingAuto();
-    micBaseline.current = undefined;
-    micScope.current = undefined;
-    setIncludeMic(false);
-  }, [includeMic, auto.on, micListening, micSession, micReconnects, clearPendingAuto]);
+    }
+    if (!memoryAllowed) return;
+    stopPendingReplyWork();
+    setMemoryConsent({
+      session: systemSession,
+      reconnects: systemReconnects,
+      after: lastFinalId ?? -1,
+    });
+    setMicConsent(undefined);
+  }
+  function toggleIncludeMic(checked: boolean) {
+    if (checked && (!memory || !micListening)) return;
+    stopPendingReplyWork();
+    setMicConsent(
+      checked
+        ? { session: micSession, reconnects: micReconnects, after: lastMicFinal?.id ?? -1 }
+        : undefined,
+    );
+  }
+  function resetMemory() {
+    if (!activeMemory) return;
+    stopPendingReplyWork();
+    setMemoryConsent({ ...activeMemory, after: lastFinalId ?? -1 });
+    setMicConsent(
+      activeMicConsent ? { ...activeMicConsent, after: lastMicFinal?.id ?? -1 } : undefined,
+    );
+  }
+  const buildRecent = useCallback(
+    (anchor: string | undefined): RecentConversation | undefined => {
+      if (!activeMemory) return undefined;
+      const turns = recentTurns(
+        correctedLines,
+        anchor,
+        activeMemory.after,
+        activeMicConsent?.after,
+      );
+      return turns.length
+        ? { includeMicrophone: activeMicConsent !== undefined, turns }
+        : undefined;
+    },
+    [activeMemory, activeMicConsent, correctedLines],
+  );
+  const memoryCount = buildRecent(questionKey)?.turns.length ?? 0;
   const fireAuto = useCallback(
-    (question: string, at: number, recent: RecentConversation) => {
+    (question: string, at: number, recent: RecentConversation | undefined) => {
       if (!autoRef.current.on || !fireState.current.openai) return;
       if (requestKind.current === "manual") return;
       requestKind.current = "auto";
@@ -388,7 +472,7 @@ function Conversation({ settings, ...props }: LiveProps) {
     [tracker, updateAuto, turnOffAuto, observeAssistance],
   );
   const scheduleAutoTimer = useCallback(
-    (question: string, at: number, recent: RecentConversation) => {
+    (question: string, at: number, recent: RecentConversation | undefined) => {
       if (autoTimer.current) clearTimeout(autoTimer.current);
       autoTimer.current = setTimeout(() => {
         autoTimer.current = null;
@@ -397,8 +481,6 @@ function Conversation({ settings, ...props }: LiveProps) {
     },
     [fireAuto],
   );
-  const systemListening = systemTranscript?.phase === "listening";
-  const systemStopping = audio.info("system").stopping;
   const autoAllowed =
     systemListening &&
     prefs.openai &&
@@ -409,8 +491,15 @@ function Conversation({ settings, ...props }: LiveProps) {
     !audio.resetting &&
     !pending &&
     !overSessionContext;
-  // Invalidate synchronously (before paint and before any queued timer fires)
-  // when the opt-in conditions drop or the system transcription session changes.
+  // Expire stale consents after render; history already failed closed during render.
+  useLayoutEffect(() => {
+    if (memoryConsent !== undefined && activeMemory === undefined) clearMemoryConsent();
+  }, [memoryConsent, activeMemory, clearMemoryConsent]);
+  // Microphone consent expires independently without discarding system memory.
+  useLayoutEffect(() => {
+    if (micConsent !== undefined && activeMicConsent === undefined) clearMicConsent();
+  }, [micConsent, activeMicConsent, clearMicConsent]);
+  // Invalidate synchronously when the opt-in conditions drop or the system session changes.
   useLayoutEffect(() => {
     if (!autoRef.current.on) return;
     if (!autoAllowed) turnOffAuto();
@@ -430,22 +519,18 @@ function Conversation({ settings, ...props }: LiveProps) {
     }
     const at = performance.now();
     updateAuto({ on: true, phase: "waiting", latencyMs: null });
+    fail("");
+    show(undefined);
+    const key = `system:${systemSession}:${lastFinalId}`;
+    setQuestion(lastFinalQuestion);
+    setQuestionKey(key);
     // Snapshot history and consent now, not after the debounce.
-    const micConsent = includeMic && micBaseline.current !== undefined;
-    const turns = recentTurns(
-      lines.map((line) => correctLine(aliases, line)),
-      `system:${systemSession}:${lastFinalId}`,
-      autoBaseline.current,
-      micConsent ? micBaseline.current : undefined,
-    );
-    scheduleAutoTimer(lastFinalQuestion, at, { includeMicrophone: micConsent, turns });
+    scheduleAutoTimer(lastFinalQuestion, at, buildRecent(key));
   }, [
     lastFinalId,
     lastFinalQuestion,
     systemSession,
-    lines,
-    aliases,
-    includeMic,
+    buildRecent,
     updateAuto,
     scheduleAutoTimer,
     clearPendingAuto,
@@ -460,11 +545,12 @@ function Conversation({ settings, ...props }: LiveProps) {
   useEffect(() => {
     if (!prefs.openai) {
       turnOffAuto();
+      clearMemoryConsent();
       requestKind.current = null;
       void cancelAssistance(tracker);
       wait(undefined);
     }
-  }, [prefs.openai, tracker, turnOffAuto]);
+  }, [prefs.openai, tracker, turnOffAuto, clearMemoryConsent]);
   function cancel() {
     turnOffAuto();
     requestKind.current = null;
@@ -472,12 +558,19 @@ function Conversation({ settings, ...props }: LiveProps) {
     wait(undefined);
     fail("");
   }
+  function clearResponse() {
+    stopPendingReplyWork();
+    setQuestion("");
+    setQuestionKey(undefined);
+    show(undefined);
+    fail("");
+  }
   function invalidate(action: AssistanceResult["kind"]) {
     if (pending && actionUsesField(pending, action === "reply" ? "context" : "idea")) cancel();
     if (result?.kind === action) show(undefined);
     fail("");
   }
-  async function send(action: AssistanceAction, text: string) {
+  async function send(action: AssistanceAction, text: string, anchor = questionKey) {
     if (!prefs.openai) return;
     turnOffAuto();
     if (action === "reply" && overSessionContext) {
@@ -486,6 +579,7 @@ function Conversation({ settings, ...props }: LiveProps) {
       );
       return;
     }
+    const recent = action === "reply" ? buildRecent(anchor) : undefined;
     requestKind.current = "manual";
     if (tracker.active) void cancelAssistance(tracker);
     wait(action);
@@ -498,7 +592,7 @@ function Conversation({ settings, ...props }: LiveProps) {
       undefined,
       prefs.useProfile,
       sessionContext,
-      undefined,
+      recent,
       observeAssistance(action === "reply" ? "manualReply" : "ideaDraft"),
     );
     if (!outcome.current) return;
@@ -508,7 +602,6 @@ function Conversation({ settings, ...props }: LiveProps) {
     show(outcome.result);
   }
   function renderLine(line: Line, latest = false) {
-    const included = selected.some((item) => item.key === line.key);
     const marked = marks.includes(line.key);
     return (
       <article key={line.key} className={latest ? "current panel" : "past"}>
@@ -533,32 +626,19 @@ function Conversation({ settings, ...props }: LiveProps) {
           <button
             type="button"
             className="context-action"
-            title={
-              included
-                ? "Quitar del contexto"
-                : prefs.openai
-                  ? "Añadir al contexto y pedir sugerencia a OpenAI"
-                  : "Añadir al contexto"
-            }
-            aria-pressed={included}
+            title="Responder"
+            aria-label="Responder"
             onClick={() => {
               turnOffAuto();
-              const next = included
-                ? selected.filter((item) => item.key !== line.key)
-                : [...selected, line];
-              const nextContext = contextFromSegments(manual, next.map(corrected));
-              if (!included) setSuggestionsOpen(true);
-              if (!included && [...nextContext].length > maxAssistanceInput) {
-                fail("El contexto supera los 4096 caracteres. Quita alguna intervención.");
-                return;
-              }
-              select(next);
-              if (included || !prefs.openai) invalidate("reply");
-              else void send("reply", nextContext);
+              setQuestion(line.text);
+              setQuestionKey(line.key);
+              setSuggestionsOpen(true);
+              if (prefs.openai) void send("reply", line.text, line.key);
+              else invalidate("reply");
             }}
           >
-            {included ? <Check /> : <Plus />}
-            {latest && (included ? "En contexto" : "Añadir al contexto")}
+            <MessageSquareText />
+            {latest && "Responder"}
           </button>
           <button
             type="button"
@@ -650,8 +730,8 @@ function Conversation({ settings, ...props }: LiveProps) {
         <h2 id="reset-title">¿Empezar una nueva sesión?</h2>
         <p>
           Se borrarán el historial, los marcadores, las correcciones de participantes, la pregunta,
-          las intervenciones seleccionadas, el contexto de sesión y las respuestas. Las capturas
-          activas seguirán funcionando.
+          la memoria conversacional, el contexto de sesión y las respuestas. Las capturas activas
+          seguirán funcionando.
         </p>
         {resetError && <p role="alert">No se pudo limpiar la sesión. Vuelve a intentarlo.</p>}
         <button
@@ -667,6 +747,7 @@ function Conversation({ settings, ...props }: LiveProps) {
           disabled={audio.resetting}
           onClick={async () => {
             cancel();
+            clearMemoryConsent();
             try {
               await audio.reset();
             } catch {
@@ -777,9 +858,9 @@ function Conversation({ settings, ...props }: LiveProps) {
             )}
           </div>
           {prefs.openai && prefs.useProfile && <small>Perfil activo</small>}
-          <section className="auto-suggestions" aria-label="Sugerencias automáticas">
-            <div className="row auto-suggestions-heading">
-              <label className="row">
+          <section className="suggestion-options" aria-label="Opciones de sugerencias">
+            <div className="option-group">
+              <label className="option-toggle" title="Sugerencias automáticas">
                 <input
                   type="checkbox"
                   aria-describedby="auto-suggestions-disclosure"
@@ -790,28 +871,36 @@ function Conversation({ settings, ...props }: LiveProps) {
                     else turnOffAuto();
                   }}
                 />
-                <span>Sugerencias automáticas</span>
+                <Sparkles aria-hidden="true" />
+                <span className="sr-only">Sugerencias automáticas</span>
               </label>
               <AssistanceInfo
                 id="auto-suggestions-disclosure"
                 label="Qué envía Sugerencias automáticas"
-                text={autoSuggestDisclosure}
+                text={`Sugerencias automáticas: ${autoSuggestDisclosure}`}
               />
             </div>
-            {auto.on && (
-              <small className="auto-indicator" role="status">
-                {auto.phase === "generating"
-                  ? "Generando sugerencia automática…"
-                  : auto.phase === "waiting"
-                    ? "Pregunta detectada · preparando sugerencia…"
-                    : auto.latencyMs !== null
-                      ? `Sugerencia automática · ${auto.latencyMs} ms`
-                      : "Escuchando preguntas del audio del sistema…"}
-              </small>
-            )}
-            {auto.on && (
-              <div className="row auto-mic">
-                <label className="row">
+            <div className="option-group">
+              <label className="option-toggle" title="Memoria conversacional">
+                <input
+                  type="checkbox"
+                  aria-describedby="memory-disclosure"
+                  checked={memory}
+                  disabled={!memoryAllowed}
+                  onChange={(event) => toggleMemory(event.currentTarget.checked)}
+                />
+                <Brain aria-hidden="true" />
+                <span className="sr-only">Memoria conversacional</span>
+              </label>
+              <AssistanceInfo
+                id="memory-disclosure"
+                label="Qué envía Memoria conversacional"
+                text={`Memoria conversacional: ${memoryDisclosure}`}
+              />
+            </div>
+            {memory && (
+              <div className="option-group">
+                <label className="option-toggle" title="Incluir mis intervenciones">
                   <input
                     type="checkbox"
                     aria-describedby="auto-mic-disclosure"
@@ -819,16 +908,49 @@ function Conversation({ settings, ...props }: LiveProps) {
                     disabled={!micListening}
                     onChange={(event) => toggleIncludeMic(event.currentTarget.checked)}
                   />
-                  <span>Incluir mis intervenciones</span>
+                  <Mic aria-hidden="true" />
+                  <span className="sr-only">Incluir mis intervenciones</span>
                 </label>
                 <AssistanceInfo
                   id="auto-mic-disclosure"
                   label="Qué envía Incluir mis intervenciones"
-                  text={includeMicDisclosure}
+                  text={`Incluir mis intervenciones: ${includeMicDisclosure}`}
                 />
               </div>
             )}
+            {memory && (
+              <div className="memory-meta">
+                <small
+                  className="memory-count"
+                  role="status"
+                  title={`Hasta ${maxRecentTurns} turnos y ${maxRecentCharacters} caracteres.`}
+                  aria-label={`Memoria conversacional: ${memoryCount} de ${maxRecentTurns} turnos`}
+                >
+                  {memoryCount}/{maxRecentTurns}
+                </small>
+                <button
+                  type="button"
+                  className="memory-reset"
+                  title="Reiniciar memoria"
+                  aria-label="Reiniciar memoria"
+                  onClick={resetMemory}
+                >
+                  <RotateCcw aria-hidden="true" />
+                </button>
+              </div>
+            )}
           </section>
+          {auto.on && (
+            <small className="auto-indicator" role="status">
+              {auto.phase === "generating"
+                ? "Generando sugerencia automática…"
+                : auto.phase === "waiting"
+                  ? "Pregunta detectada · preparando sugerencia…"
+                  : auto.latencyMs !== null
+                    ? `Sugerencia automática · ${auto.latencyMs} ms`
+                    : "Escuchando preguntas del audio del sistema…"}
+            </small>
+          )}
           {result && !settings && (
             <>
               <p className="speech" lang="en">
@@ -840,41 +962,35 @@ function Conversation({ settings, ...props }: LiveProps) {
           {error && <p role="alert">{error}</p>}
           <div className="counter row">
             <label className="row grow" htmlFor="reply-context">
-              <Layers /> Contexto: {selected.length + Number(!!manual.trim())}
+              <Layers /> Pregunta actual
             </label>
             <button
               type="button"
-              title="Borra el contexto, la idea y la respuesta. Conserva tu perfil, el contexto de sesión y la conversación."
+              title="Borra la pregunta, la respuesta y el error. Conserva la memoria, el contexto de sesión, la idea y la conversación."
               disabled={
-                !context &&
-                !idea &&
+                !question &&
                 !result &&
-                !pending &&
+                pending !== "reply" &&
                 !error &&
                 !(auto.on && auto.phase !== "armed")
               }
-              onClick={() => {
-                cancel();
-                select([]);
-                edit("");
-                type("");
-                show(undefined);
-              }}
+              onClick={clearResponse}
             >
-              Limpiar contexto
+              Limpiar respuesta
             </button>
           </div>
           <textarea
             id="reply-context"
             rows={3}
-            aria-label="Contexto o pregunta"
-            placeholder="Escribe una pregunta o selecciona intervenciones…"
-            value={context}
+            aria-label="Pregunta actual"
+            placeholder="Escribe una pregunta o pulsa Responder en una intervención…"
+            value={question}
             onChange={(event) => {
               turnOffAuto();
               invalidate("reply");
-              select([]);
-              edit(event.currentTarget.value);
+              const value = event.currentTarget.value;
+              setQuestion(value);
+              if (!value.trim()) setQuestionKey(undefined);
             }}
           />
           <div className="row prompt">
@@ -886,8 +1002,8 @@ function Conversation({ settings, ...props }: LiveProps) {
               <button
                 type="button"
                 className="primary"
-                disabled={!prefs.openai || !context.trim() || overSessionContext}
-                onClick={() => void send("reply", context)}
+                disabled={!prefs.openai || !question.trim() || overSessionContext}
+                onClick={() => void send("reply", question)}
               >
                 <Sparkles />
                 Sugerir respuesta
