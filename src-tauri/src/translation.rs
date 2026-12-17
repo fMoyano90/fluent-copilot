@@ -944,13 +944,14 @@ async fn run_previews(
         }
         // changed() may already have consumed the notification for the newest extension.
         if rx.borrow().as_ref().is_some_and(|(id, text)| {
-            should_request_preview(
-                *id,
-                text,
-                last_sent
-                    .as_ref()
-                    .map(|(prior_id, prior)| (*prior_id, prior.as_str())),
-            )
+            (*id != epoch || *text != input)
+                && should_request_preview(
+                    *id,
+                    text,
+                    last_sent
+                        .as_ref()
+                        .map(|(prior_id, prior)| (*prior_id, prior.as_str())),
+                )
         }) {
             rx.mark_changed();
         }
@@ -2864,5 +2865,57 @@ mod tests {
 
         cancel.cancel();
         task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_previews_do_not_retry_unchanged_partial_after_transient_error_or_timeout() {
+        for first_reply in [
+            FakeReply::Immediate(Err(TranslationFailure::Network)),
+            FakeReply::Pending,
+        ] {
+            let state = active_state(1);
+            let notifier = Notifier::default();
+            let cancel = Cancel::default();
+            let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+            let (tx, rx) = watch::channel(None);
+            sink.previews = Some(tx);
+            let provider = FakeProvider::new(vec![
+                first_reply,
+                FakeReply::Immediate(Ok("Podemos desplegar hoy".into())),
+            ]);
+            let requests = Arc::clone(&provider.requests);
+            let task = tokio::spawn(run_worker(
+                provider,
+                "synthetic".into(),
+                queue,
+                Some(rx),
+                state.clone(),
+                notifier,
+                1,
+                cancel.clone(),
+                Duration::from_secs(5),
+            ));
+
+            sink.partial(Some("We can deploy"));
+            wait_until(|| requests.lock().unwrap().len() == 1).await;
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(state.lock().unwrap().metrics.preview_requests, 1);
+            assert!(state.lock().unwrap().preview.is_none());
+
+            sink.partial(Some("We can deploy today"));
+            tokio::time::advance(PREVIEW_INTERVAL).await;
+            wait_until(|| requests.lock().unwrap().len() == 2).await;
+            wait_until(|| {
+                state.lock().unwrap().preview.as_deref() == Some("Podemos desplegar hoy")
+            })
+            .await;
+
+            cancel.cancel();
+            task.await.unwrap();
+        }
     }
 }
