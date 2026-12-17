@@ -102,12 +102,69 @@ function Screen({ settings = false, background = false, prefs = defaults }) {
   );
 }
 
-async function click(label: string) {
-  const button = Array.from(document.querySelectorAll("button")).find(
-    (item) => (item.getAttribute("aria-label") ?? item.textContent?.trim()) === label,
+function accessibleName(element: Element) {
+  return (
+    element.getAttribute("aria-label")?.trim() ||
+    element.textContent?.trim() ||
+    element.getAttribute("title")?.trim() ||
+    ""
   );
+}
+
+function findButton(name: string, root: ParentNode = document) {
+  return (
+    Array.from(root.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => accessibleName(button) === name,
+    ) ?? null
+  );
+}
+
+async function click(label: string, root: ParentNode = document) {
+  const button = findButton(label, root);
   if (!button) throw new Error(`Missing button: ${label}`);
   await act(async () => button.click());
+}
+
+type SessionMode = "Responder" | "Redactar" | "Traducir";
+
+function composerElement() {
+  const composer = document.querySelector<HTMLElement>(".composer");
+  if (!composer) throw new Error("Missing .composer");
+  return composer;
+}
+
+function replyField() {
+  const field = composerElement().querySelector<HTMLTextAreaElement>("#reply-context");
+  if (!field) throw new Error("Missing #reply-context in .composer");
+  return field;
+}
+
+function submitComposer() {
+  const submit = composerElement().querySelector<HTMLButtonElement>('[type="submit"]');
+  if (!submit) throw new Error("Missing composer submit button");
+  return submit;
+}
+
+function modeButton(mode: SessionMode) {
+  const button = Array.from(composerElement().querySelectorAll<HTMLButtonElement>("button")).find(
+    (item) => item.textContent?.trim() === mode,
+  );
+  if (!button) throw new Error(`Missing composer mode: ${mode}`);
+  return button;
+}
+
+function expectMode(mode: SessionMode) {
+  for (const candidate of ["Responder", "Redactar", "Traducir"] as const) {
+    expect(modeButton(candidate).getAttribute("aria-pressed")).toBe(String(candidate === mode));
+  }
+}
+
+async function clickMode(mode: SessionMode) {
+  await act(async () => modeButton(mode).click());
+}
+
+async function clickSubmit() {
+  await act(async () => submitComposer().click());
 }
 
 test("resetting devices and services keeps the active profile and session language", async () => {
@@ -260,8 +317,8 @@ test("new session clears the conversation without interrupting either capture", 
   expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "set_capture")).toBe(false);
   await act(async () => emit([running, old]));
   expect(document.body.textContent).not.toContain("Previous");
-  expect(document.querySelector(".counter")?.textContent).toContain("Pregunta actual");
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expectMode("Responder");
+  expect(replyField().value).toBe("");
   expect(document.querySelectorAll(".signal")).toHaveLength(2);
   expect(document.querySelector(".session-feed .signal")).toBeNull();
   expect(document.querySelectorAll(".signals meter")).toHaveLength(2);
@@ -435,8 +492,8 @@ test("Responder on any turn replaces the question with its raw text and opens su
   const list = document.querySelector(".transcript .history-list");
   await act(async () => list?.querySelector<HTMLButtonElement>(".context-action")?.click());
   expect(panel?.hidden).toBe(false);
-  expect(panel?.querySelector("textarea")?.value).toBe("Question 1");
-  expect(panel?.querySelector("textarea")?.getAttribute("aria-label")).toBe("Pregunta actual");
+  expect(replyField().value).toBe("Question 1");
+  expectMode("Responder");
   expect(invoke).toHaveBeenCalledWith(
     "request_assistance",
     expect.objectContaining({ action: "reply", text: "Question 1" }),
@@ -446,22 +503,222 @@ test("Responder on any turn replaces the question with its raw text and opens su
   vi.stubGlobal("navigator", { clipboard: { writeText } });
   await click("Copiar");
   expect(writeText).toHaveBeenCalledWith("A reply");
-  expect(panel?.querySelector(".composer input")).toBeTruthy();
+  expect(replyField()).toBeTruthy();
   expect(document.querySelector(".transcript .current")?.textContent).toContain("Question 2");
   expect(document.querySelector(".history-list")).toBe(list);
   expect(list?.textContent).not.toContain("Question 2");
   const currentAction = document.querySelector<HTMLButtonElement>(".current .context-action");
   await act(async () => currentAction?.click());
-  expect(panel?.querySelector("textarea")?.value).toBe("Question 2");
+  expect(replyField().value).toBe("Question 2");
   await act(async () => currentAction?.click());
-  expect(panel?.querySelector("textarea")?.value).toBe("Question 2");
+  expect(replyField().value).toBe("Question 2");
   expect(requestCalls().at(-1)?.[1]).toEqual(expect.objectContaining({ text: "Question 2" }));
   expect(requestCalls()).toHaveLength(3);
   await click("Limpiar respuesta");
-  expect(panel?.querySelector("textarea")?.value).toBe("");
+  expect(replyField().value).toBe("");
   expect(panel?.querySelector(".speech")).toBeNull();
   expect(list?.textContent).toContain("Question 1");
   expect(vi.mocked(invoke).mock.calls.some(([name]) => name.endsWith("_profile"))).toBe(false);
+});
+
+test("composer exposes three modes with independent info, icon submit and one question textarea", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  expect(document.querySelectorAll("#reply-context")).toHaveLength(1);
+  expect(document.querySelectorAll(".composer #reply-context")).toHaveLength(1);
+  expect(composerElement().querySelectorAll("textarea")).toHaveLength(1);
+  expectMode("Responder");
+  const submitLabels = {
+    Responder: "Sugerir respuesta",
+    Redactar: "Redactar en inglés con OpenAI",
+    Traducir: "Traducir al inglés con OpenAI",
+  } as const;
+  const explanations: string[] = [];
+  let currentMode: SessionMode = "Responder";
+  for (const mode of ["Responder", "Redactar", "Traducir"] as const) {
+    const info = findButton(`Información de ${mode}`);
+    if (!info) throw new Error(`Missing ${mode} info button`);
+    expect(modeButton(mode).contains(info)).toBe(false);
+    const tooltip = info.querySelector<HTMLElement>('[role="tooltip"]');
+    if (!tooltip) throw new Error(`Missing ${mode} info tooltip`);
+    expect(tooltip.hidden).toBe(true);
+    await act(async () => info.click());
+    expect(tooltip.hidden).toBe(false);
+    expect(tooltip.textContent).toContain("OpenAI");
+    expect((tooltip.textContent ?? "").length).toBeGreaterThan(30);
+    explanations.push(tooltip.textContent ?? "");
+    expectMode(currentMode);
+    expect(requestCalls()).toHaveLength(0);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(tooltip.hidden).toBe(true);
+    await clickMode(mode);
+    expectMode(mode);
+    currentMode = mode;
+    expect(modeButton(mode).textContent?.trim()).toBe(mode);
+    expect(submitComposer().getAttribute("aria-label")).toBe(submitLabels[mode]);
+    expect(submitComposer().textContent?.trim()).toBe("");
+  }
+  expect(new Set(explanations).size).toBe(3);
+});
+
+test("composer Enter sends once while Shift+Enter and IME composition do not", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => typeInto(replyField(), "Keyboard question"));
+  const pressEnter = async (init: KeyboardEventInit = {}) => {
+    await act(async () => {
+      replyField().dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init }),
+      );
+    });
+  };
+  await pressEnter({ shiftKey: true });
+  expect(requestCalls()).toHaveLength(0);
+  await act(async () => {
+    const field = replyField();
+    field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const ime = new KeyboardEvent("keydown", {
+      key: "Enter",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(ime, "keyCode", { value: 229 });
+    field.dispatchEvent(ime);
+    field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+  });
+  expect(requestCalls()).toHaveLength(0);
+  await pressEnter();
+  expect(requestCalls()).toHaveLength(1);
+  expect(requestCalls()[0][1]).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Keyboard question",
+  });
+});
+
+test("switching modes restores question anchor and shared idea while line Responder changes mode and sends", async () => {
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name !== "request_assistance") return null;
+    const { action, text } = args as { action: string; text: string };
+    return action === "reply"
+      ? { kind: "reply", english: "Reply", spanish: "Respuesta" }
+      : { kind: "idea", english: `English ${text}` };
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const before = finalTurn(1, "Before question.", 10_000);
+  const older = finalTurn(2, "Older question?", 11_000);
+  const after = finalTurn(3, "After question.", 12_000);
+  await act(async () =>
+    emit([listeningStatus(2), listeningStatus(2, [before, older, after])]),
+  );
+
+  expectMode("Responder");
+  await clickMode("Redactar");
+  expectMode("Redactar");
+  await act(async () => typeInto(replyField(), "Mi idea"));
+  await click("Redactar en inglés con OpenAI");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "draft",
+    text: "Mi idea",
+  });
+  await clickMode("Traducir");
+  expectMode("Traducir");
+  expect(replyField().value).toBe("Mi idea");
+  await click("Traducir al inglés con OpenAI");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "idea",
+    text: "Mi idea",
+  });
+
+  const olderAction = Array.from(
+    document.querySelectorAll<HTMLElement>(".history-list article"),
+  )
+    .find((article) => article.querySelector(".speech")?.textContent === "Older question?")
+    ?.querySelector<HTMLButtonElement>(".context-action");
+  if (!olderAction) throw new Error("Missing older question Responder");
+  await act(async () => olderAction.click());
+  expectMode("Responder");
+  expect(replyField().value).toBe("Older question?");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Older question?",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [{ source: "system", text: "Before question." }],
+    },
+  });
+
+  const latest = finalTurn(4, "Even later.", 13_000);
+  await act(async () =>
+    emit([listeningStatus(3), listeningStatus(3, [before, older, after, latest])]),
+  );
+  await clickMode("Redactar");
+  expect(replyField().value).toBe("Mi idea");
+  await clickMode("Responder");
+  expect(replyField().value).toBe("Older question?");
+  await click("Sugerir respuesta");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Older question?",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [{ source: "system", text: "Before question." }],
+    },
+  });
+  expect(requestCalls()).toHaveLength(4);
+});
+
+test("auto question fills an empty Responder draft and anchors history while preserving the Redactar idea", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => memoryBox().click());
+    await clickMode("Redactar");
+    await act(async () => typeInto(replyField(), "Idea guardada"));
+    await clickMode("Responder");
+    expectMode("Responder");
+    expect(replyField().value).toBe("");
+    await act(async () => autoSuggestions().click());
+    expect(autoSuggestions().checked).toBe(true);
+    const prior = finalTurn(1, "Prior context.", 1000);
+    const question = finalTurn(2, "What's next?", 2000);
+    await act(async () => emit([idle, listeningStatus(2, [prior, question])]));
+    expect(replyField().value).toBe("What's next?");
+    expect(replyField().getAttribute("aria-label")).toBe("Pregunta actual");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(349);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(lastReplyPayload()).toEqual({
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "What's next?",
+      recentConversation: {
+        includeMicrophone: false,
+        turns: [{ source: "system", text: "Prior context." }],
+      },
+    });
+    await clickMode("Redactar");
+    expectMode("Redactar");
+    expect(replyField().value).toBe("Idea guardada");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("remote speaker labels follow turns into history and the current question", async () => {
@@ -492,7 +749,7 @@ test("remote speaker labels follow turns into history and the current question",
   await click("Participante 3");
   await act(async () => document.querySelector<HTMLButtonElement>("dialog[open] button")?.click());
   expect(document.querySelector(".current strong")?.textContent).toBe("Participante 1");
-  expect(document.querySelector("#reply-context")?.value).toBe("Turn 2");
+  expect(replyField().value).toBe("Turn 2");
   const next = { ...finals[2], id: 4, text: "New turn", captured_at: 2000 };
   await act(async () =>
     emit([
@@ -536,24 +793,22 @@ test("switching from translation to drafting keeps the idea and ignores a late t
       : { kind: "idea", english: "I can't work tomorrow." };
   });
   await act(async () => root.render(<Screen />));
-  const input = document.querySelector<HTMLInputElement>(".composer input");
-  if (!input) throw new Error("Missing idea input");
+  await clickMode("Traducir");
+  expectMode("Traducir");
+  expect(submitComposer().getAttribute("aria-label")).toBe("Traducir al inglés con OpenAI");
   const text = "Quiero decirle que mañana no puedo trabajar";
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, text);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  const submit = document.querySelector<HTMLButtonElement>(".composer [type=submit]");
-  if (!submit) throw new Error("Missing submit button");
-  await act(async () => submit.click());
+  await act(async () => typeInto(replyField(), text));
+  await click("Traducir al inglés con OpenAI");
   expect(invoke).toHaveBeenCalledWith(
     "request_assistance",
     expect.objectContaining({ action: "idea", text }),
   );
-  await click("Redactar");
-  expect(input.value).toBe(text);
+  await clickMode("Redactar");
+  expectMode("Redactar");
+  expect(replyField().value).toBe(text);
+  expect(submitComposer().getAttribute("aria-label")).toBe("Redactar en inglés con OpenAI");
   expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
-  await act(async () => submit.click());
+  await click("Redactar en inglés con OpenAI");
   expect(invoke).toHaveBeenCalledWith("request_assistance", {
     requestId: expect.any(Number),
     action: "draft",
@@ -673,51 +928,76 @@ function sessionField() {
   return document.querySelector<HTMLTextAreaElement>("#session-context");
 }
 
+function detailsShowsActive(details: HTMLElement) {
+  return (
+    (details.textContent ?? "").includes("Activo") ||
+    !!details.querySelector('[aria-label="Activo"], [title="Activo"]')
+  );
+}
+
 test("session context is a separate bounded field with an active indicator and its own clear", async () => {
-  vi.mocked(invoke).mockResolvedValue(null);
+  vi.mocked(invoke).mockImplementation(async (name) =>
+    name === "request_assistance"
+      ? { kind: "reply", english: "Answer", spanish: "Respuesta" }
+      : null,
+  );
   await act(async () => root.render(<Screen />));
+  const details = document.querySelector<HTMLDetailsElement>("details.session-context");
+  if (!details) throw new Error("Missing collapsible session context");
+  const summary = details.querySelector("summary");
+  if (!summary) throw new Error("Missing session context summary");
   const session = sessionField();
   if (!session) throw new Error("Missing session context");
-  expect(document.querySelector(".session-context-meta")?.textContent).toContain("0 / 2048");
-  expect(document.querySelector(".session-context-badge")).toBeNull();
+  expect(details.open).toBe(false);
+  expect(summary.textContent).toContain("Contexto de sesión");
+  expect(summary.textContent).not.toContain("2048");
+  expect(details.contains(session)).toBe(true);
 
+  await act(async () => summary.click());
+  expect(details.open).toBe(true);
   await act(async () => typeInto(session, "Planning sprint"));
-  expect(document.querySelector(".session-context-meta")?.textContent).toContain("15 / 2048");
-  expect(document.querySelector(".session-context-badge")?.textContent).toBe("Activo");
+  expect(details.textContent).toContain("15 / 2048");
+  expect(detailsShowsActive(details)).toBe(true);
   expect(session.getAttribute("aria-invalid")).toBeNull();
   expect(session.getAttribute("aria-describedby")).toBe("session-context-limit");
 
+  await act(async () => typeInto(replyField(), "Question"));
+  await act(async () => summary.click());
+  expect(details.open).toBe(false);
+  await click("Sugerir respuesta");
+  expect(lastReplyPayload()).toEqual(
+    expect.objectContaining({ action: "reply", text: "Question", sessionContext: "Planning sprint" }),
+  );
+  expect(details.open).toBe(false);
+  expect(summary.textContent).not.toContain("2048");
+
   // Separate from the manual question: clearing the reply keeps the session context.
-  const reply = document.querySelector<HTMLTextAreaElement>("#reply-context");
-  expect(reply?.getAttribute("aria-label")).toBe("Pregunta actual");
-  await act(async () => typeInto(reply, "Question"));
   await click("Limpiar respuesta");
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(replyField().value).toBe("");
+  expect(sessionField()?.value).toBe("Planning sprint");
+  await act(async () => summary.click());
+  expect(details.open).toBe(true);
   expect(sessionField()?.value).toBe("Planning sprint");
 
   await click("Borrar contexto de sesión");
   expect(sessionField()?.value).toBe("");
-  expect(document.querySelector(".session-context-badge")).toBeNull();
+  expect(detailsShowsActive(details)).toBe(false);
 });
 
 test("oversized session context shows the limit and blocks replies without truncating", async () => {
   vi.mocked(invoke).mockResolvedValue(null);
   await act(async () => root.render(<Screen />));
   await act(async () => typeInto(sessionField(), "x".repeat(2049)));
-  expect(document.querySelector(".session-context-meta")?.textContent).toContain("2049 / 2048");
-  expect(document.querySelector(".session-context-badge.over")?.textContent).toContain(
-    "Supera los 2048 caracteres",
-  );
-  expect(
-    Array.from(document.querySelectorAll(".session-context-badge")).map((badge) => badge.textContent),
-  ).not.toContain("Activo");
+  const details = document.querySelector<HTMLDetailsElement>("details.session-context");
+  if (!details) throw new Error("Missing collapsible session context");
+  expect(details.textContent).toContain("2049 / 2048");
+  expect(details.textContent).toContain("Supera los 2048 caracteres");
+  expect(detailsShowsActive(details)).toBe(false);
   expect(sessionField()?.getAttribute("aria-invalid")).toBe("true");
   expect(sessionField()?.getAttribute("aria-describedby")).toContain("session-context-error");
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
-  const suggest = Array.from(document.querySelectorAll("button")).find(
-    (button) => button.textContent?.trim() === "Sugerir respuesta",
-  );
-  expect((suggest as HTMLButtonElement)?.disabled).toBe(true);
+  await act(async () => typeInto(replyField(), "Question"));
+  expect(submitComposer().getAttribute("aria-label")).toBe("Sugerir respuesta");
+  expect(submitComposer().disabled).toBe(true);
   expect(invoke).not.toHaveBeenCalledWith("request_assistance", expect.anything());
 });
 
@@ -728,10 +1008,15 @@ test("new session discards the session context", async () => {
   await act(async () => root.render(<Screen />));
   await act(async () => typeInto(sessionField(), "Goal"));
   expect(sessionField()?.value).toBe("Goal");
+  const details = document.querySelector<HTMLDetailsElement>("details.session-context");
+  if (!details) throw new Error("Missing collapsible session context");
+  expect(detailsShowsActive(details)).toBe(true);
   await click("Nueva sesión");
   await click("Limpiar y continuar");
   expect(sessionField()?.value).toBe("");
-  expect(document.querySelector(".session-context-badge")).toBeNull();
+  const nextDetails = document.querySelector<HTMLDetailsElement>("details.session-context");
+  expect(nextDetails?.open).toBe(false);
+  if (nextDetails) expect(detailsShowsActive(nextDetails)).toBe(false);
 });
 
 test("session context and profile ride with replies plus memory and are omitted from idea and draft", async () => {
@@ -749,7 +1034,7 @@ test("session context and profile ride with replies plus memory and are omitted 
     emit([listeningStatus(2), listeningStatus(2, [finalTurn(1, "Prior context.", 1000, 1)])]),
   );
   await act(async () => typeInto(sessionField(), "Goal"));
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+  await act(async () => typeInto(replyField(), "Question"));
   await click("Sugerir respuesta");
   const replyCall = vi
     .mocked(invoke)
@@ -769,9 +1054,11 @@ test("session context and profile ride with replies plus memory and are omitted 
     },
   });
 
-  await act(async () => typeInto(document.querySelector(".composer input"), "Idea"));
-  const submit = document.querySelector<HTMLButtonElement>(".composer [type=submit]");
-  await act(async () => submit?.click());
+  await clickMode("Traducir");
+  expectMode("Traducir");
+  expect(replyField().value).toBe("");
+  await act(async () => typeInto(replyField(), "Idea"));
+  await click("Traducir al inglés con OpenAI");
   const ideaCall = vi
     .mocked(invoke)
     .mock.calls.find(
@@ -780,9 +1067,11 @@ test("session context and profile ride with replies plus memory and are omitted 
     );
   expect(ideaCall?.[1]).toEqual({ requestId: expect.any(Number), action: "idea", text: "Idea" });
 
-  await click("Redactar");
-  await act(async () => typeInto(document.querySelector(".composer input"), "Draft me"));
-  await act(async () => submit?.click());
+  await clickMode("Redactar");
+  expectMode("Redactar");
+  expect(replyField().value).toBe("Idea");
+  await act(async () => typeInto(replyField(), "Draft me"));
+  await click("Redactar en inglés con OpenAI");
   const draftCall = vi
     .mocked(invoke)
     .mock.calls.find(
@@ -859,7 +1148,7 @@ test("overlong session context blocks Responder replies without a toggle state",
   await act(async () => action?.click());
   expect(invoke).not.toHaveBeenCalledWith("request_assistance", expect.anything());
   await click("Limpiar respuesta");
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(replyField().value).toBe("");
 });
 
 test("editing session context cancels a pending reply and ignores its late result", async () => {
@@ -875,7 +1164,7 @@ test("editing session context cancels a pending reply and ignores its late resul
       : { kind: "idea", english: "Synthetic." };
   });
   await act(async () => root.render(<Screen />));
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+  await act(async () => typeInto(replyField(), "Question"));
   await click("Sugerir respuesta");
   expect(invoke).toHaveBeenCalledWith(
     "request_assistance",
@@ -1100,6 +1389,17 @@ test("enabling auto suggestions never replays pre-existing finals", async () => 
       await vi.advanceTimersByTimeAsync(2000);
     });
     expect(requestCalls()).toHaveLength(0);
+
+    await act(async () => typeInto(replyField(), "My written question"));
+    expect(autoSuggestions().checked).toBe(false);
+    expect(replyField().value).toBe("My written question");
+    await act(async () => autoSuggestions().click());
+    expect(autoSuggestions().checked).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    expect(replyField().value).toBe("My written question");
   } finally {
     vi.useRealTimers();
   }
@@ -1280,7 +1580,7 @@ test("editing manual context turns auto off, cancels the debounce and keeps manu
     await act(async () =>
       emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
     );
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+    await act(async () => typeInto(replyField(), "Manual question"));
     expect(autoSuggestions().checked).toBe(false);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
@@ -1321,7 +1621,7 @@ test("an in-flight auto reply is cancelled on manual edit and its late result is
       "request_assistance",
       expect.objectContaining({ text: "Auto question?" }),
     );
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Manual"));
+    await act(async () => typeInto(replyField(), "Manual"));
     expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
     expect(autoSuggestions().checked).toBe(false);
     await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
@@ -1701,7 +2001,7 @@ test("manual replies carry conversation memory and retain memory and microphone 
   await act(async () =>
     emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion, statement])]),
   );
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+  await act(async () => typeInto(replyField(), "Manual question"));
   expect(autoSuggestions().checked).toBe(false);
   expect(memoryBox().checked).toBe(true);
   expect(micBox().checked).toBe(true);
@@ -1730,7 +2030,7 @@ test("turning auto suggestions off keeps conversation memory and microphone cons
   expect(autoSuggestions().checked).toBe(false);
   expect(memoryBox().checked).toBe(true);
   expect(micBox().checked).toBe(true);
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Manual after auto off"));
+  await act(async () => typeInto(replyField(), "Manual after auto off"));
   await click("Sugerir respuesta");
   expect(invoke).toHaveBeenCalledWith("request_assistance", {
     requestId: expect.any(Number),
@@ -1796,7 +2096,7 @@ test("enabling conversation memory never backfills earlier system or microphone 
   );
   await act(async () => memoryBox().click());
   await act(async () => micBox().click());
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question"));
+  await act(async () => typeInto(replyField(), "Typed question"));
   await click("Sugerir respuesta");
   expect(invoke).toHaveBeenCalledWith("request_assistance", {
     requestId: expect.any(Number),
@@ -1813,8 +2113,11 @@ test("Limpiar respuesta clears question, result and pending reply while preservi
   vi.mocked(invoke).mockImplementation((name, args) => {
     if (name === "cancel_assistance") return Promise.resolve(null);
     if (name !== "request_assistance") return Promise.resolve(null);
-    const text = (args as { text: string }).text;
+    const { action, text } = args as { action: string; text: string };
     if (text === "Pending question") return late;
+    if (action !== "reply") {
+      return Promise.resolve({ kind: "idea", english: `English ${text}` });
+    }
     return Promise.resolve(
       text === "Final question"
         ? { kind: "reply", english: "Final answer", spanish: "Final" }
@@ -1829,34 +2132,54 @@ test("Limpiar respuesta clears question, result and pending reply while preservi
   const priorMic = finalTurn(2, "Earlier mic.", 2000);
   await act(async () => emit([listeningStatus(2, [priorMic]), listeningStatus(2, [priorSystem])]));
   await act(async () => typeInto(sessionField(), "Meeting note"));
-  await act(async () => typeInto(document.querySelector(".composer input"), "Typed idea"));
-  await act(async () => typeInto(document.querySelector("#reply-context"), "First question"));
+  await act(async () => typeInto(replyField(), "First question"));
   await click("Sugerir respuesta");
   expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Answer");
   expect(document.body.textContent).toContain("Perfil activo");
 
+  await clickMode("Traducir");
+  expectMode("Traducir");
+  expect(replyField().value).toBe("");
+  await act(async () => typeInto(replyField(), "Typed idea"));
+  await clickMode("Redactar");
+  expect(replyField().value).toBe("Typed idea");
+  await click("Limpiar idea");
+  expect(replyField().value).toBe("");
+  await clickMode("Responder");
+  expect(replyField().value).toBe("First question");
+  await clickMode("Traducir");
+  await act(async () => typeInto(replyField(), "Typed idea"));
+  await clickMode("Responder");
+  expect(replyField().value).toBe("First question");
+
   await click("Limpiar respuesta");
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(replyField().value).toBe("");
   expect(document.querySelector(".suggestion .speech")).toBeNull();
   expect(memoryBox().checked).toBe(true);
   expect(micBox().checked).toBe(true);
   expect(sessionField()?.value).toBe("Meeting note");
-  expect(document.querySelector<HTMLInputElement>(".composer input")?.value).toBe("Typed idea");
   expect(document.body.textContent).toContain("Perfil activo");
+  await clickMode("Traducir");
+  expect(replyField().value).toBe("Typed idea");
+  await clickMode("Responder");
 
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Pending question"));
+  await act(async () => typeInto(replyField(), "Pending question"));
   await click("Sugerir respuesta");
   expect(document.body.textContent).toContain("Generando…");
+  expect(findButton("Generando… Cancelar")).toBeTruthy();
   await click("Limpiar respuesta");
   expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(replyField().value).toBe("");
   expect(document.body.textContent).not.toContain("Generando…");
   await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
   expect(document.querySelector(".suggestion .speech")).toBeNull();
   expect(memoryBox().checked).toBe(true);
   expect(micBox().checked).toBe(true);
+  await clickMode("Traducir");
+  expect(replyField().value).toBe("Typed idea");
+  await clickMode("Responder");
 
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Final question"));
+  await act(async () => typeInto(replyField(), "Final question"));
   await click("Sugerir respuesta");
   expect(lastReplyPayload()).toEqual({
     requestId: expect.any(Number),
@@ -1901,7 +2224,7 @@ test("Reiniciar memoria rebaselines system and microphone turns without stopping
   expect(count()?.textContent?.trim()).toBe("2/20");
   expect(count()?.getAttribute("role")).toBe("status");
   await act(async () =>
-    typeInto(document.querySelector("#reply-context"), "Pending before reset"),
+    typeInto(replyField(), "Pending before reset"),
   );
   await click("Sugerir respuesta");
   expect(requestCalls()).toHaveLength(1);
@@ -1930,7 +2253,7 @@ test("Reiniciar memoria rebaselines system and microphone turns without stopping
       listeningStatus(3, [earlierSystem, laterSystem]),
     ]),
   );
-  await act(async () => typeInto(document.querySelector("#reply-context"), "After reset"));
+  await act(async () => typeInto(replyField(), "After reset"));
   await click("Sugerir respuesta");
   expect(lastReplyPayload()).toEqual({
     requestId: expect.any(Number),
@@ -1975,7 +2298,7 @@ test("memory anchored to an older Responder question excludes it and later turns
     ?.querySelector<HTMLButtonElement>(".context-action");
   if (!olderAction) throw new Error("Missing older question Responder");
   await act(async () => olderAction.click());
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe(
+  expect(replyField().value).toBe(
     "Older question?",
   );
   expect(requestCalls()).toHaveLength(1);
@@ -1995,7 +2318,7 @@ test("memory anchored to an older Responder question excludes it and later turns
     emit([listeningStatus(3), listeningStatus(3, [before, older, after, later])]),
   );
   await act(async () =>
-    typeInto(document.querySelector("#reply-context"), "Older question? edited"),
+    typeInto(replyField(), "Older question? edited"),
   );
   await click("Sugerir respuesta");
   expect(requestCalls()).toHaveLength(2);
@@ -2011,7 +2334,7 @@ test("memory anchored to an older Responder question excludes it and later turns
   expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Retried");
 
   await click("Limpiar respuesta");
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question?"));
+  await act(async () => typeInto(replyField(), "Typed question?"));
   await click("Sugerir respuesta");
   expect(requestCalls()).toHaveLength(3);
   expect(lastReplyPayload()).toEqual({
@@ -2076,9 +2399,146 @@ test("memory counter advances and resets independently of an anchored Responder 
     action: "reply",
     text: "Older question?",
   });
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe(
+  expect(replyField().value).toBe(
     "Older question?",
   );
+});
+
+test("auto suggestions keep firing with mixed microphone memory at 20/20 and a shifted window", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let replies = 0;
+    vi.mocked(invoke).mockImplementation(async (name) => {
+      if (name === "request_assistance") {
+        replies += 1;
+        return { kind: "reply", english: `Answer ${replies}`, spanish: `Respuesta ${replies}` };
+      }
+      return null;
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () => memoryBox().click());
+    await act(async () => micBox().click());
+    expect(autoSuggestions().checked).toBe(true);
+    expect(memoryBox().checked).toBe(true);
+    expect(micBox().checked).toBe(true);
+
+    const systemFinals: audio.FinalSegment[] = [];
+    const micFinals: audio.FinalSegment[] = [];
+    const emitted: { source: "mic" | "system"; text: string }[] = [];
+    const questions = new Set([5, 12, 20, 21, 23, 25, 28]);
+    let previousAnswer = "";
+    for (let turn = 1; turn <= 28; turn++) {
+      const isQuestion = questions.has(turn);
+      const source = !isQuestion && turn % 2 === 1 ? "mic" : "system";
+      const text = isQuestion
+        ? `System question ${turn}?`
+        : source === "mic"
+          ? `Mic ${turn}`
+          : `System statement ${turn}.`;
+      const final = finalTurn(
+        source === "mic" ? micFinals.length + 1 : systemFinals.length + 1,
+        text,
+        turn * 1000,
+      );
+      if (source === "mic") micFinals.push(final);
+      else systemFinals.push(final);
+      const prior = emitted.map((item) => ({ ...item }));
+      emitted.push({ source, text });
+      await act(async () =>
+        emit([
+          listeningStatus(turn + 1, [...micFinals]),
+          listeningStatus(turn + 1, [...systemFinals]),
+        ]),
+      );
+      if (!isQuestion) continue;
+      if (turn >= 20) {
+        expect(document.querySelector(".memory-count")?.textContent?.trim()).toBe("20/20");
+      }
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(requestCalls()).toHaveLength(replies);
+      expect(lastReplyPayload()).toEqual({
+        requestId: expect.any(Number),
+        action: "reply",
+        text,
+        recentConversation: {
+          includeMicrophone: true,
+          turns: prior.slice(-20),
+        },
+      });
+      const answer = document.querySelector("#suggestions .suggestion .speech")?.textContent ?? "";
+      expect(answer).toBe(`Answer ${replies}`);
+      expect(answer).not.toBe(previousAnswer);
+      previousAnswer = answer;
+      expect(autoSuggestions().checked).toBe(true);
+      expect(memoryBox().checked).toBe(true);
+      expect(micBox().checked).toBe(true);
+    }
+    expect(requestCalls()).toHaveLength(questions.size);
+    expect(requestCalls().at(-1)?.[1]).toMatchObject({ text: "System question 28?" });
+    expect(invoke).not.toHaveBeenCalledWith("reset_session");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("auto suggestions keep rotating the 20-turn window after 100 system finals rotate", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let replies = 0;
+    vi.mocked(invoke).mockImplementation(async (name) => {
+      if (name === "request_assistance") {
+        replies += 1;
+        return { kind: "reply", english: `Rotated ${replies}`, spanish: `Rotada ${replies}` };
+      }
+      return null;
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () => memoryBox().click());
+    let systemFinals = Array.from({ length: 100 }, (_, index) =>
+      finalTurn(index + 1, `Statement ${index + 1}.`, (index + 1) * 1000),
+    );
+    await act(async () => emit([listeningStatus(2), listeningStatus(2, systemFinals)]));
+    const ask = async (id: number, sequence: number) => {
+      const prior = systemFinals.slice(-20).map((final) => ({
+        source: "system" as const,
+        text: final.text,
+      }));
+      const question = finalTurn(id, `Rotating question ${id}?`, id * 1000);
+      systemFinals = [...systemFinals, question].slice(-100);
+      await act(async () => emit([listeningStatus(sequence), listeningStatus(sequence, systemFinals)]));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(lastReplyPayload()).toEqual({
+        requestId: expect.any(Number),
+        action: "reply",
+        text: question.text,
+        recentConversation: { includeMicrophone: false, turns: prior },
+      });
+      expect(document.querySelector("#suggestions .suggestion .speech")?.textContent).toBe(
+        `Rotated ${replies}`,
+      );
+      expect(autoSuggestions().checked).toBe(true);
+    };
+    await ask(101, 3);
+    systemFinals = [
+      ...systemFinals,
+      finalTurn(102, "Statement 102.", 102_000),
+    ].slice(-100);
+    await act(async () => emit([listeningStatus(4), listeningStatus(4, systemFinals)]));
+    await ask(103, 5);
+    expect(requestCalls()).toHaveLength(2);
+    expect(replies).toBe(2);
+    expect(invoke).not.toHaveBeenCalledWith("reset_session");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("conversation memory keeps chronological order and corrected speakers", async () => {
@@ -2100,7 +2560,7 @@ test("conversation memory keeps chronological order and corrected speakers", asy
     choice.click();
   });
   expect(memoryBox().checked).toBe(true);
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+  await act(async () => typeInto(replyField(), "Manual question"));
   await click("Sugerir respuesta");
   expect(lastReplyPayload()).toEqual({
     requestId: expect.any(Number),
@@ -2125,7 +2585,7 @@ test("conversation memory keeps the latest 20 turns", async () => {
     finalTurn(index + 1, `Turn ${index + 1}`, (index + 1) * 1000),
   );
   await act(async () => emit([listeningStatus(2), listeningStatus(2, turns)]));
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question"));
+  await act(async () => typeInto(replyField(), "Typed question"));
   await click("Sugerir respuesta");
   const recent = lastReplyPayload().recentConversation;
   expect(recent?.includeMicrophone).toBe(false);
@@ -2144,7 +2604,7 @@ test("conversation memory keeps the latest 6000 raw code points", async () => {
     finalTurn(index + 1, chunk(index + 1), (index + 1) * 1000),
   );
   await act(async () => emit([listeningStatus(2), listeningStatus(2, turns)]));
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question"));
+  await act(async () => typeInto(replyField(), "Typed question"));
   await click("Sugerir respuesta");
   const recent = lastReplyPayload().recentConversation;
   expect(recent?.turns.map((turn) => turn.text[0])).toEqual(["2", "3", "4", "5", "6", "7"]);
@@ -2181,7 +2641,7 @@ test.each([
       emit([listeningStatus(2, [oldMic]), listeningStatus(2, [oldSystem])]),
     );
     await act(async () =>
-      typeInto(document.querySelector("#reply-context"), "Pending before system change"),
+      typeInto(replyField(), "Pending before system change"),
     );
     await click("Sugerir respuesta");
     expect(requestCalls()).toHaveLength(1);
@@ -2224,7 +2684,7 @@ test.each([
         },
       ]),
     );
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Fresh question"));
+    await act(async () => typeInto(replyField(), "Fresh question"));
     await click("Sugerir respuesta");
     const payload = lastReplyPayload();
     expect(payload.text).toBe("Fresh question");
@@ -2267,7 +2727,7 @@ test.each([
         listeningStatus(2, [baselineQuestion, statement]),
       ]),
     );
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Pending manual"));
+    await act(async () => typeInto(replyField(), "Pending manual"));
     await click("Sugerir respuesta");
     expect(requestCalls()).toHaveLength(1);
     expect(document.body.textContent).toContain("Generando…");
@@ -2290,7 +2750,7 @@ test.each([
     await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
     expect(document.querySelector(".suggestion .speech")).toBeNull();
 
-    await act(async () => typeInto(document.querySelector("#reply-context"), "After expiry"));
+    await act(async () => typeInto(replyField(), "After expiry"));
     await click("Sugerir respuesta");
     expect(lastReplyPayload()).toEqual({
       requestId: expect.any(Number),
@@ -2376,7 +2836,7 @@ test("new session resets conversation memory, automatic suggestions and micropho
       listeningStatus(2, [finalTurn(11, "Earlier statement.", 10_500, 1)]),
     ]),
   );
-  await act(async () => typeInto(document.querySelector("#reply-context"), "Old question"));
+  await act(async () => typeInto(replyField(), "Old question"));
   await click("Sugerir respuesta");
   expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Fresh answer");
   await act(async () => autoSuggestions().click());
@@ -2391,12 +2851,12 @@ test("new session resets conversation memory, automatic suggestions and micropho
   expect(memoryBox().checked).toBe(false);
   expect(autoSuggestions().checked).toBe(false);
   expect(micConsentAvailable()).toBe(false);
-  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(replyField().value).toBe("");
   expect(document.querySelector(".suggestion .speech")).toBeNull();
 
   await act(async () => memoryBox().click());
   expect(micBox().checked).toBe(false);
-  await act(async () => typeInto(document.querySelector("#reply-context"), "New question"));
+  await act(async () => typeInto(replyField(), "New question"));
   await click("Sugerir respuesta");
   expect(lastReplyPayload().recentConversation).toBeUndefined();
 });
@@ -2665,7 +3125,7 @@ test("session performance separates manual, automatic and idea/draft timings", a
     await act(async () => root.render(<Screen />));
     await openPerformance();
 
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+    await act(async () => typeInto(replyField(), "Question"));
     await click("Sugerir respuesta");
     expect(requests.map(({ action }) => action)).toEqual(["reply"]);
     await act(async () => {
@@ -2678,20 +3138,18 @@ test("session performance separates manual, automatic and idea/draft timings", a
     expect(timing("Respuesta automática")).toEqual({ attempts: 0, average: "–", successes: 0 });
     expect(timing("Traducir/Redactar")).toEqual({ attempts: 0, average: "–", successes: 0 });
 
-    await act(async () => typeInto(document.querySelector(".composer input"), "Hola"));
-    await act(async () =>
-      document.querySelector<HTMLButtonElement>(".composer [type=submit]")?.click(),
-    );
+    await clickMode("Traducir");
+    await act(async () => typeInto(replyField(), "Hola"));
+    await clickSubmit();
     expect(requests[1]?.action).toBe("idea");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100);
     });
     await act(async () => requests[1].resolve({ kind: "idea", english: "Hello" }));
-    await click("Redactar");
-    await act(async () => typeInto(document.querySelector(".composer input"), "Saludo"));
-    await act(async () =>
-      document.querySelector<HTMLButtonElement>(".composer [type=submit]")?.click(),
-    );
+    await clickMode("Redactar");
+    expect(replyField().value).toBe("Hola");
+    await act(async () => typeInto(replyField(), "Saludo"));
+    await clickSubmit();
     expect(requests[2]?.action).toBe("draft");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(300);
@@ -2700,7 +3158,8 @@ test("session performance separates manual, automatic and idea/draft timings", a
     expect(timing("Traducir/Redactar")).toEqual({ attempts: 2, average: "200 ms", successes: 2 });
     expect(timing("Respuesta manual")).toEqual({ attempts: 1, average: "250 ms", successes: 1 });
 
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Retry question"));
+    await clickMode("Responder");
+    await act(async () => typeInto(replyField(), "Retry question"));
     await click("Sugerir respuesta");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(400);
@@ -2708,9 +3167,9 @@ test("session performance separates manual, automatic and idea/draft timings", a
     await act(async () => requests[3].reject("OpenAI rate limit reached. Retry later."));
     expect(timing("Respuesta manual")).toEqual({ attempts: 2, average: "250 ms", successes: 1 });
 
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Canceled question"));
+    await act(async () => typeInto(replyField(), "Canceled question"));
     await click("Sugerir respuesta");
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Edited question"));
+    await act(async () => typeInto(replyField(), "Edited question"));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
@@ -2815,7 +3274,7 @@ test("new session resets assistance and translation usage aggregates through the
         idle,
       ]),
     );
-    await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+    await act(async () => typeInto(replyField(), "Question"));
     await click("Sugerir respuesta");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(420);

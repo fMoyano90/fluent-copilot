@@ -254,6 +254,11 @@ main {
   min-height: 0;
   min-width: 0;
 }
+#suggestions:not([hidden]) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
 .transcript.panel {
   display: grid;
   grid-template-rows: min(48%, 164px) minmax(0, 1fr);
@@ -266,6 +271,7 @@ main {
 .signal,
 .partial,
 .composer,
+.session-context,
 .panel,
 .setting-card,
 .settings-footer,
@@ -316,7 +322,6 @@ main {
 .context-action {
   margin-left: auto;
 }
-.counter,
 .context-action {
   color: var(--accent);
 }
@@ -428,8 +433,7 @@ meter {
 }
 :where(.current h2) + p,
 .speech,
-.meaning,
-.prompt {
+.meaning {
   margin-top: 9px;
 }
 .speech,
@@ -454,13 +458,6 @@ meter {
 }
 .suggestion > * {
   flex-shrink: 0;
-}
-.suggestion .counter {
-  margin-top: 16px;
-  font-size: 13px;
-}
-.prompt > :where(button) {
-  width: 100%;
 }
 .reply-heading {
   position: relative;
@@ -492,36 +489,87 @@ meter {
   color: #f7f7ff;
   box-shadow: 0 5px 16px #05071966;
 }
-.suggestion textarea {
-  flex-grow: 1;
-  margin-top: 10px;
-  background: #101027b8;
-  padding: 11px;
+:where(.composer) .assistance-disclosure {
+  top: auto;
+  bottom: calc(100% + 8px);
+  left: 0;
+  right: 0;
+  width: auto;
+  max-width: none;
+  font-weight: 400;
+  white-space: normal;
+  z-index: 3;
+}
+:where(.composer) .assistance-info {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+}
+:where(.composer) .assistance-info svg {
+  width: 15px;
+  height: 15px;
+}
+.composer textarea,
+.session-context textarea {
   width: 100%;
+  background: #101027b8;
+  padding: 9px 11px;
   resize: vertical;
   border: 1px solid var(--line);
   border-radius: 9px;
 }
+.composer textarea {
+  min-height: 58px;
+  max-height: 30dvh;
+}
 .session-context {
-  margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+  flex: none;
+  padding: 0;
 }
-.session-context-heading {
-  gap: 6px;
+.session-context-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-height: 34px;
+  padding: 7px 12px;
   color: #dfceff;
-}
-.session-context-heading > svg {
-  color: var(--accent);
-}
-.session-context-heading label {
   font-size: 13px;
   font-weight: 500;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.session-context-summary::-webkit-details-marker {
+  display: none;
+}
+.session-context-chevron {
+  margin-left: auto;
+  width: 16px;
+  height: 16px;
+  color: var(--sub);
+  transition: transform 0.14s;
+}
+.session-context[open] .session-context-chevron {
+  transform: rotate(180deg);
+}
+.session-context-body {
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--line);
 }
 .session-context textarea {
-  flex-grow: 0;
   margin-top: 8px;
   min-height: 42px;
+  max-height: 30dvh;
+}
+.session-context-clear {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px;
+}
+.session-context-clear svg {
+  width: 15px;
+  height: 15px;
 }
 .session-context-badge {
   font-size: 11px;
@@ -530,6 +578,15 @@ meter {
   background: #14402f;
   padding: 1px 8px;
   border-radius: 10px;
+}
+.session-context-badge.dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  padding: 0;
+  border-radius: 50%;
+  background: #64efba;
+  box-shadow: 0 0 8px #64efbaa0;
 }
 .session-context-badge.over {
   color: #ffc1cb;
@@ -641,26 +698,52 @@ input:disabled {
   color: #64efba;
   line-height: 1.35;
 }
-.prompt p {
+.composer-note {
   font-size: 12px;
   max-width: 60ch;
   color: #d3cbe9;
-  margin-right: auto;
 }
 .composer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   flex: none;
-  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
   background: #10142aeb;
 }
-.composer fieldset {
-  margin: 0 0 5px;
+.composer-modes {
+  margin: 0;
   padding: 0;
   border: 0;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  justify-content: space-between;
 }
-.composer input {
-  padding-left: 6px;
-  flex: 1;
+.mode-option {
+  display: inline-flex;
+  align-items: center;
   min-width: 0;
+}
+.composer-mode {
+  padding: 4px 7px;
+  min-height: 26px;
+  font-size: 12px;
+}
+.composer-actions {
+  gap: 8px;
+}
+.composer-clear {
+  margin-right: auto;
+  padding: 5px 6px;
+  min-height: 28px;
+  font-size: 12px;
+}
+.composer-actions :where(.outline, .primary) {
+  padding: 7px 12px;
 }
 ::placeholder {
   color: #acb2cb;
@@ -982,13 +1065,11 @@ button:enabled:hover {
 }
 :focus-visible,
 .field:focus-within,
-.direction:focus-within,
-.composer:focus-within {
+.direction:focus-within {
   outline: 2px solid #c6b4ff;
   outline-offset: 2px;
 }
-.field :focus,
-.composer input:focus {
+.field :focus {
   outline: none;
 }
 @media (max-width: 900px) {
@@ -1075,7 +1156,7 @@ button:enabled:hover {
     gap: 4px;
   }
   .toolbar h1,
-  .prompt p {
+  .composer-note {
     width: 100%;
   }
   .panel {

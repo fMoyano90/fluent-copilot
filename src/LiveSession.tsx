@@ -6,7 +6,6 @@ import {
   ChevronDown,
   Copy,
   Info,
-  Layers,
   MessageSquareText,
   Mic,
   PanelRight,
@@ -14,7 +13,6 @@ import {
   Send,
   Sparkles,
   Square,
-  Target,
   Volume2,
   X,
 } from "lucide-react";
@@ -35,14 +33,17 @@ import {
   autoSuggestDisclosure,
   cancelAssistance,
   createAssistanceTracker,
+  draftModeDisclosure,
   emptyAssistanceTimings,
   includeMicDisclosure,
   maxSessionContext,
   memoryDisclosure,
   recordAssistanceAttempt,
   recordAssistanceSuccess,
+  replyModeDisclosure,
   requestAssistance,
   finalizedQuestion,
+  translateModeDisclosure,
   type AssistanceTimingKey,
   type AssistanceTimings,
   type AssistanceUsage,
@@ -68,6 +69,8 @@ const clock = new Intl.DateTimeFormat("es-CL", {
 
 function AssistanceInfo({ id, label, text }: { id: string; label: string; text: string }) {
   const [open, setOpen] = useState<"preview" | "pinned">();
+  const anchor = useRef<HTMLButtonElement>(null);
+  const tooltip = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!open) return;
     function dismiss(event: KeyboardEvent) {
@@ -76,8 +79,39 @@ function AssistanceInfo({ id, label, text }: { id: string; label: string; text: 
     document.addEventListener("keydown", dismiss);
     return () => document.removeEventListener("keydown", dismiss);
   }, [open]);
+  // Fixed positioning keeps mode disclosures above the scrollable suggestions panel.
+  useLayoutEffect(() => {
+    if (!open) return;
+    const button = anchor.current;
+    const tip = tooltip.current;
+    const composer = button?.closest<HTMLElement>(".composer");
+    if (!button || !tip || !composer) return;
+    const place = () => {
+      const rect = composer.getBoundingClientRect();
+      tip.style.position = "fixed";
+      tip.style.left = `${rect.left}px`;
+      tip.style.right = "auto";
+      tip.style.width = `${rect.width}px`;
+      tip.style.top = "auto";
+      tip.style.bottom = `${window.innerHeight - rect.top + 8}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    document.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      document.removeEventListener("scroll", place, true);
+      tip.style.position = "";
+      tip.style.left = "";
+      tip.style.right = "";
+      tip.style.width = "";
+      tip.style.top = "";
+      tip.style.bottom = "";
+    };
+  }, [open]);
   return (
     <button
+      ref={anchor}
       className="assistance-info"
       type="button"
       aria-label={label}
@@ -85,9 +119,7 @@ function AssistanceInfo({ id, label, text }: { id: string; label: string; text: 
       aria-expanded={!!open}
       onMouseEnter={() => setOpen((state) => state ?? "preview")}
       onMouseLeave={() => setOpen((state) => (state === "preview" ? undefined : state))}
-      onFocus={(event) => {
-        if (event.currentTarget.matches(":focus-visible")) setOpen("preview");
-      }}
+      onFocus={() => setOpen((state) => state ?? "preview")}
       onBlur={() => setOpen(undefined)}
       onClick={(event) => {
         event.currentTarget.focus();
@@ -95,7 +127,7 @@ function AssistanceInfo({ id, label, text }: { id: string; label: string; text: 
       }}
     >
       <Info />
-      <span id={id} className="assistance-disclosure" role="tooltip" hidden={!open}>
+      <span ref={tooltip} id={id} className="assistance-disclosure" role="tooltip" hidden={!open}>
         {text}
       </span>
     </button>
@@ -143,6 +175,48 @@ interface AutoState {
   latencyMs: number | null;
 }
 const AUTO_OFF: AutoState = { on: false, phase: "armed", latencyMs: null };
+
+const composerOrder: AssistanceAction[] = ["reply", "draft", "idea"];
+const composerModes: Record<
+  AssistanceAction,
+  {
+    label: string;
+    infoLabel: string;
+    disclosureId: string;
+    disclosure: string;
+    fieldLabel: string;
+    placeholder: string;
+    submitLabel: string;
+  }
+> = {
+  reply: {
+    label: "Responder",
+    infoLabel: "Información de Responder",
+    disclosureId: "reply-mode-disclosure",
+    disclosure: replyModeDisclosure,
+    fieldLabel: "Pregunta actual",
+    placeholder: "Escribe una pregunta o pulsa Responder en una intervención…",
+    submitLabel: "Sugerir respuesta",
+  },
+  draft: {
+    label: "Redactar",
+    infoLabel: "Información de Redactar",
+    disclosureId: "draft-mode-disclosure",
+    disclosure: draftModeDisclosure,
+    fieldLabel: "Qué quieres comunicar",
+    placeholder: "Describe qué quieres decir…",
+    submitLabel: "Redactar en inglés con OpenAI",
+  },
+  idea: {
+    label: "Traducir",
+    infoLabel: "Información de Traducir",
+    disclosureId: "translate-mode-disclosure",
+    disclosure: translateModeDisclosure,
+    fieldLabel: "Frase en español",
+    placeholder: "Escribe la frase en español…",
+    submitLabel: "Traducir al inglés con OpenAI",
+  },
+};
 
 // Connection-scoped participant aliases are applied to the same lines shown in the UI.
 function correctLine(aliases: Record<string, number>, line: Line): Line {
@@ -245,12 +319,13 @@ function Conversation({ settings, ...props }: LiveProps) {
   ).sort((a, b) => a - b);
   const [question, setQuestion] = useState("");
   const [questionKey, setQuestionKey] = useState<string | undefined>(undefined);
+  const questionAuto = useRef(false);
   const [sessionContext, setSessionContext] = useState("");
   const sessionLength = [...sessionContext].length;
   const overSessionContext = sessionLength > maxSessionContext;
   const sessionActive = sessionContext.trim() !== "";
-  const [idea, type] = useState("");
-  const [mode, setMode] = useState<"idea" | "draft">("idea");
+  const [idea, setIdea] = useState("");
+  const [mode, setMode] = useState<AssistanceAction>("reply");
   const [pending, wait] = useState<AssistanceAction>();
   const [result, show] = useState<AssistanceResult>();
   const [error, fail] = useState("");
@@ -522,14 +597,21 @@ function Conversation({ settings, ...props }: LiveProps) {
     fail("");
     show(undefined);
     const key = `system:${systemSession}:${lastFinalId}`;
-    setQuestion(lastFinalQuestion);
-    setQuestionKey(key);
+    const hasDraft =
+      mode !== "reply" || (!questionAuto.current && question.trim() !== "");
+    if (!hasDraft) {
+      questionAuto.current = true;
+      setQuestion(lastFinalQuestion);
+      setQuestionKey(key);
+    }
     // Snapshot history and consent now, not after the debounce.
     scheduleAutoTimer(lastFinalQuestion, at, buildRecent(key));
   }, [
     lastFinalId,
     lastFinalQuestion,
     systemSession,
+    mode,
+    question,
     buildRecent,
     updateAuto,
     scheduleAutoTimer,
@@ -560,15 +642,34 @@ function Conversation({ settings, ...props }: LiveProps) {
   }
   function clearResponse() {
     stopPendingReplyWork();
+    questionAuto.current = false;
     setQuestion("");
     setQuestionKey(undefined);
     show(undefined);
+    fail("");
+  }
+  function clearIdea() {
+    if (pending && actionUsesField(pending, "idea")) cancel();
+    setIdea("");
+    if (result?.kind === "idea") show(undefined);
     fail("");
   }
   function invalidate(action: AssistanceResult["kind"]) {
     if (pending && actionUsesField(pending, action === "reply" ? "context" : "idea")) cancel();
     if (result?.kind === action) show(undefined);
     fail("");
+  }
+  function changeMode(next: AssistanceAction) {
+    if (next === mode) return;
+    turnOffAuto();
+    invalidate(mode === "reply" ? "reply" : "idea");
+    setMode(next);
+  }
+  function submitComposer() {
+    if (!prefs.openai || pending || requestKind.current === "manual") return;
+    const text = mode === "reply" ? question : idea;
+    if (!text.trim() || (mode === "reply" && overSessionContext)) return;
+    void send(mode, text);
   }
   async function send(action: AssistanceAction, text: string, anchor = questionKey) {
     if (!prefs.openai) return;
@@ -630,6 +731,9 @@ function Conversation({ settings, ...props }: LiveProps) {
             aria-label="Responder"
             onClick={() => {
               turnOffAuto();
+              invalidate(mode === "reply" ? "reply" : "idea");
+              setMode("reply");
+              questionAuto.current = false;
               setQuestion(line.text);
               setQuestionKey(line.key);
               setSuggestionsOpen(true);
@@ -675,6 +779,25 @@ function Conversation({ settings, ...props }: LiveProps) {
   const transcribing = audio.status?.some(({ transcription }) =>
     isRemoteTranscription(transcription),
   );
+  const activeComposer = composerModes[mode];
+  const composerText = mode === "reply" ? question : idea;
+  const clearLabel = mode === "reply" ? "Limpiar respuesta" : "Limpiar idea";
+  const clearTitle =
+    mode === "reply"
+      ? "Borra la pregunta, la respuesta y el error. Conserva la memoria, el contexto de sesión, la idea y la conversación."
+      : "Borra la idea, la respuesta y el error. Conserva la pregunta, la memoria, el contexto de sesión y la conversación.";
+  const clearDisabled =
+    mode === "reply"
+      ? !question &&
+        !result &&
+        pending !== "reply" &&
+        !error &&
+        !(auto.on && auto.phase !== "armed")
+      : !idea &&
+        result?.kind !== "idea" &&
+        pending !== "idea" &&
+        pending !== "draft" &&
+        !error;
   return (
     <section className={suggestionsOpen ? "live split" : "live"}>
       <div className="toolbar row">
@@ -960,80 +1083,29 @@ function Conversation({ settings, ...props }: LiveProps) {
             </>
           )}
           {error && <p role="alert">{error}</p>}
-          <div className="counter row">
-            <label className="row grow" htmlFor="reply-context">
-              <Layers /> Pregunta actual
-            </label>
-            <button
-              type="button"
-              title="Borra la pregunta, la respuesta y el error. Conserva la memoria, el contexto de sesión, la idea y la conversación."
-              disabled={
-                !question &&
-                !result &&
-                pending !== "reply" &&
-                !error &&
-                !(auto.on && auto.phase !== "armed")
-              }
-              onClick={clearResponse}
-            >
-              Limpiar respuesta
-            </button>
-          </div>
-          <textarea
-            id="reply-context"
-            rows={3}
-            aria-label="Pregunta actual"
-            placeholder="Escribe una pregunta o pulsa Responder en una intervención…"
-            value={question}
-            onChange={(event) => {
-              turnOffAuto();
-              invalidate("reply");
-              const value = event.currentTarget.value;
-              setQuestion(value);
-              if (!value.trim()) setQuestionKey(undefined);
-            }}
-          />
-          <div className="row prompt">
-            {pending ? (
-              <button type="button" className="outline" onClick={cancel}>
-                Generando… Cancelar
-              </button>
+        </section>
+        <details className="session-context">
+          <summary className="session-context-summary">
+            <span className="grow">Contexto de sesión</span>
+            {overSessionContext ? (
+              <span className="session-context-badge over">
+                Supera los {maxSessionContext} caracteres
+              </span>
             ) : (
-              <button
-                type="button"
-                className="primary"
-                disabled={!prefs.openai || !question.trim() || overSessionContext}
-                onClick={() => void send("reply", question)}
-              >
-                <Sparkles />
-                Sugerir respuesta
-              </button>
+              sessionActive && (
+                <span
+                  className="session-context-badge dot"
+                  role="img"
+                  aria-label="Activo"
+                  title="Activo"
+                >
+                  <span className="sr-only">Activo</span>
+                </span>
+              )
             )}
-            {!prefs.openai && <p>Activa OpenAI en Configuración para recibir sugerencias.</p>}
-          </div>
-          <section className="session-context" aria-label="Contexto de sesión">
-            <div className="row session-context-heading">
-              <Target />
-              <label className="grow row" htmlFor="session-context">
-                Contexto de sesión
-                {sessionActive && !overSessionContext && (
-                  <span className="session-context-badge">Activo</span>
-                )}
-              </label>
-              <button
-                type="button"
-                title="Borra solo el contexto de sesión"
-                aria-label="Borrar contexto de sesión"
-                disabled={!sessionContext}
-                onClick={() => {
-                  turnOffAuto();
-                  setSessionContext("");
-                  invalidate("reply");
-                }}
-              >
-                <X />
-              </button>
-            </div>
+            <ChevronDown className="session-context-chevron" aria-hidden="true" />
+          </summary>
+          <div className="session-context-body">
             <textarea
               id="session-context"
               rows={2}
@@ -1056,7 +1128,7 @@ function Conversation({ settings, ...props }: LiveProps) {
               {overSessionContext && (
                 <small
                   id="session-context-error"
-                  className="session-context-badge over"
+                  className="session-context-badge over sr-only"
                   role="alert"
                 >
                   Supera los {maxSessionContext} caracteres
@@ -1068,56 +1140,117 @@ function Conversation({ settings, ...props }: LiveProps) {
               >
                 {sessionLength} / {maxSessionContext}
               </small>
+              <button
+                type="button"
+                className="session-context-clear"
+                title="Borra solo el contexto de sesión"
+                aria-label="Borrar contexto de sesión"
+                disabled={!sessionContext}
+                onClick={() => {
+                  turnOffAuto();
+                  setSessionContext("");
+                  invalidate("reply");
+                }}
+              >
+                <X />
+              </button>
             </div>
-          </section>
-        </section>
+          </div>
+        </details>
         <form
           className="composer"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!pending) void send(mode, idea);
+            submitComposer();
           }}
         >
-          <fieldset className="row" aria-label="Cómo expresar tu idea">
-            {(["idea", "draft"] as const).map((choice) => (
-              <button
-                key={choice}
-                type="button"
-                aria-pressed={mode === choice}
-                onClick={() => {
-                  if (choice === mode) return;
-                  turnOffAuto();
-                  invalidate("idea");
-                  setMode(choice);
-                }}
-              >
-                {choice === "idea" ? "Traducir" : "Redactar"}
-              </button>
+          <fieldset className="composer-modes row" aria-label="Modo de asistencia">
+            {composerOrder.map((choice) => (
+              <span className="mode-option" key={choice}>
+                <button
+                  type="button"
+                  className="composer-mode"
+                  aria-pressed={mode === choice}
+                  onClick={() => changeMode(choice)}
+                >
+                  {composerModes[choice].label}
+                </button>
+                <AssistanceInfo
+                  id={composerModes[choice].disclosureId}
+                  label={composerModes[choice].infoLabel}
+                  text={composerModes[choice].disclosure}
+                />
+              </span>
             ))}
           </fieldset>
-          <div className="row">
-            <input
-              aria-label={mode === "idea" ? "Frase en español" : "Qué quieres comunicar"}
-              placeholder={
-                mode === "idea" ? "Escribe la frase en español…" : "Describe qué quieres decir…"
-              }
-              value={idea}
-              onChange={(event) => {
-                turnOffAuto();
+          <textarea
+            id="reply-context"
+            rows={2}
+            aria-label={activeComposer.fieldLabel}
+            placeholder={activeComposer.placeholder}
+            value={composerText}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              turnOffAuto();
+              if (mode === "reply") {
+                invalidate("reply");
+                questionAuto.current = false;
+                setQuestion(value);
+                if (!value.trim()) setQuestionKey(undefined);
+              } else {
                 invalidate("idea");
-                type(event.currentTarget.value);
-              }}
-            />
-            <button
-              className="primary"
-              type="submit"
-              title={
-                mode === "idea" ? "Traducir al inglés con OpenAI" : "Redactar en inglés con OpenAI"
+                setIdea(value);
               }
-              disabled={!!pending || !idea.trim() || !prefs.openai}
+            }}
+            onKeyDown={(event) => {
+              if (
+                event.key !== "Enter" ||
+                event.shiftKey ||
+                event.nativeEvent.isComposing ||
+                event.keyCode === 229
+              ) {
+                return;
+              }
+              event.preventDefault();
+              submitComposer();
+            }}
+          />
+          {!prefs.openai && (
+            <p className="composer-note">Activa OpenAI en Configuración para recibir sugerencias.</p>
+          )}
+          <div className="row composer-actions">
+            <button
+              type="button"
+              className="composer-clear"
+              aria-label={clearLabel}
+              title={clearTitle}
+              disabled={clearDisabled}
+              onClick={() => {
+                if (mode === "reply") clearResponse();
+                else clearIdea();
+              }}
             >
-              <Send />
+              {clearLabel}
             </button>
+            {pending ? (
+              <button type="button" className="outline" onClick={cancel}>
+                Generando… Cancelar
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className="primary"
+                aria-label={activeComposer.submitLabel}
+                title={activeComposer.submitLabel}
+                disabled={
+                  !prefs.openai ||
+                  !composerText.trim() ||
+                  (mode === "reply" && overSessionContext)
+                }
+              >
+                <Send />
+              </button>
+            )}
           </div>
         </form>
       </aside>
