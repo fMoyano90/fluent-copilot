@@ -4,7 +4,7 @@ Status: implemented in FC-040 first MVP, awaiting maintainer review and manual v
 
 ## Context and decision
 
-Live Session extension: `idea` keeps the existing translation behavior. `draft` interprets a Spanish description as a communication goal and produces the direct utterance instead of translating the framing. Both return `Idea { english }` and exclude selected context and profile. Switching modes preserves typed text, invalidates pending wording and does not send a request.
+Live Session extension: `idea` translates the supplied wording. `draft` treats notes as a communication goal: it can organize a work story or explain a concept, while keeping simple questions brief. It may add transitions and general explanations, but personal actions and outcomes must come from the user's notes. Both return spoken English and exclude selected context and profile. Switching modes preserves typed text, invalidates pending wording and does not send a request.
 
 FC-040 adds two explicit manual actions without changing audio capture, live transcription, live translation or credential handling. The first action turns user-provided editable context or a question into a short, natural, pronounceable English reply plus its Spanish meaning. The second turns a user's typed Spanish idea into natural spoken-style English preserving intent. There is no text-to-speech, no sending and no speaking. FC-040 itself has no automatic request; FC-041 adds an optional automatic request (frontend only) for newly finalized system questions under its own off-by-default opt-in.
 

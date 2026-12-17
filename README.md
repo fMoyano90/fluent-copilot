@@ -16,7 +16,7 @@ Our goal is to help people express their own ideas in the moment and practice af
 
 **Listen locally:** Use **Configuración → Voz en inglés → Probar voz**. If needed, **Abrir voces de macOS** opens Accessibility settings, where you can download an English system voice. Retry after the download. When the WebView cannot find an English voice, the desktop app uses macOS `say` locally. Playback does not call OpenAI.
 
-**Express an idea:** In **Sugerencias**, choose **Traducir** to translate your Spanish phrase or **Redactar** to describe what you want to communicate. For example, “Quiero decirle que mañana no puedo trabajar” can become “I won't be able to work tomorrow.” Both send only your typed idea to OpenAI when submitted, without the profile or conversation.
+**Express an idea:** In **Sugerencias**, choose **Traducir** when you know what you want to say in Spanish. Choose **Redactar** when you have notes or a goal and want a spoken English answer. For a work story, describe the situation, what you did and any outcome you want to mention. For a concept, describe what you want to explain and to whom. Both send only your typed idea to OpenAI when submitted, without the profile or conversation.
 
 **Follow the conversation:** The newest turn stays highlighted above scrollable history. Adding a turn to context opens **Sugerencias** with the reply and idea input. In narrow windows, choose **Conversación** to return to the transcript.
 

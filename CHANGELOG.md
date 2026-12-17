@@ -14,7 +14,7 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Give the current turn up to 164px for multiline translations and float **Volver a lo último** over scrolled history.
 - Move microphone and system audio status and levels into navigation to free up conversation space.
 - Replace the trash icon next to profile status with **Limpiar contexto** beside the context count.
-- Choose **Traducir** for the exact thought or **Redactar** to turn a described intention into ready-to-say English. Switching modes keeps the input and cancels unfinished wording.
+- Choose **Traducir** for a faithful translation or **Redactar** to develop notes into a spoken English explanation or short work story grounded in the facts you provide. Switching modes keeps the input and cancels unfinished wording.
 - Live Session keeps the latest turn in a compact purple row above scrollable history, with matching text sizes. Suggestions, context and idea input share a collapsible side panel.
 - **Nueva sesión** clears conversation data and assistance without stopping active sources, echo cancellation, transcription or translation.
 - Correct a participant number from any remote turn. Corrections apply to that voice's history, future turns and selected context within its connection.

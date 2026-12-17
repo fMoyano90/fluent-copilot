@@ -1,5 +1,11 @@
 # Project status
 
+## Drafting from notes
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed after the prompt update (129 frontend and 138 Rust tests, lint, type checks, formatting, Clippy and builds). Tests check routing and instructions, not live response quality.
+
+Manual acceptance pending: compare **Traducir** and **Redactar** using the same synthetic notes. A draft should start with the message itself, connect the supplied facts into a short spoken answer and avoid invented responsibilities or outcomes. Also check a technical explanation and a short question. Only the typed brief is sent.
+
 ## Compact automatic suggestions disclosure
 
 The information button beside **Sugerencias automáticas** opens the existing disclosure on hover, focus or click without toggling consent. All 43 session tests, frontend lint and the TypeScript/Vite build passed. Manual layout verification is pending; the current DMG predates this UI change.
