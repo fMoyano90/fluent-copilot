@@ -1084,79 +1084,6 @@ function Conversation({ settings, ...props }: LiveProps) {
           )}
           {error && <p role="alert">{error}</p>}
         </section>
-        <details className="session-context">
-          <summary className="session-context-summary">
-            <span className="grow">Contexto de sesión</span>
-            {overSessionContext ? (
-              <span className="session-context-badge over">
-                Supera los {maxSessionContext} caracteres
-              </span>
-            ) : (
-              sessionActive && (
-                <span
-                  className="session-context-badge dot"
-                  role="img"
-                  aria-label="Activo"
-                  title="Activo"
-                >
-                  <span className="sr-only">Activo</span>
-                </span>
-              )
-            )}
-            <ChevronDown className="session-context-chevron" aria-hidden="true" />
-          </summary>
-          <div className="session-context-body">
-            <textarea
-              id="session-context"
-              rows={2}
-              aria-label="Contexto de sesión"
-              aria-invalid={overSessionContext || undefined}
-              aria-describedby={
-                overSessionContext
-                  ? "session-context-limit session-context-error"
-                  : "session-context-limit"
-              }
-              placeholder="Objetivo o antecedentes temporales de esta reunión…"
-              value={sessionContext}
-              onChange={(event) => {
-                turnOffAuto();
-                invalidate("reply");
-                setSessionContext(event.currentTarget.value);
-              }}
-            />
-            <div className="row session-context-meta">
-              {overSessionContext && (
-                <small
-                  id="session-context-error"
-                  className="session-context-badge over sr-only"
-                  role="alert"
-                >
-                  Supera los {maxSessionContext} caracteres
-                </small>
-              )}
-              <small
-                id="session-context-limit"
-                className={overSessionContext ? "session-context-over" : undefined}
-              >
-                {sessionLength} / {maxSessionContext}
-              </small>
-              <button
-                type="button"
-                className="session-context-clear"
-                title="Borra solo el contexto de sesión"
-                aria-label="Borrar contexto de sesión"
-                disabled={!sessionContext}
-                onClick={() => {
-                  turnOffAuto();
-                  setSessionContext("");
-                  invalidate("reply");
-                }}
-              >
-                <X />
-              </button>
-            </div>
-          </div>
-        </details>
         <form
           className="composer"
           onSubmit={(event) => {
@@ -1253,6 +1180,79 @@ function Conversation({ settings, ...props }: LiveProps) {
             )}
           </div>
         </form>
+        <details className="session-context">
+          <summary className="session-context-summary">
+            <span className="grow">Contexto de sesión</span>
+            {overSessionContext ? (
+              <span className="session-context-badge over">
+                Supera los {maxSessionContext} caracteres
+              </span>
+            ) : (
+              sessionActive && (
+                <span
+                  className="session-context-badge dot"
+                  role="img"
+                  aria-label="Activo"
+                  title="Activo"
+                >
+                  <span className="sr-only">Activo</span>
+                </span>
+              )
+            )}
+            <ChevronDown className="session-context-chevron" aria-hidden="true" />
+          </summary>
+          <div className="session-context-body">
+            <textarea
+              id="session-context"
+              rows={2}
+              aria-label="Contexto de sesión"
+              aria-invalid={overSessionContext || undefined}
+              aria-describedby={
+                overSessionContext
+                  ? "session-context-limit session-context-error"
+                  : "session-context-limit"
+              }
+              placeholder="Objetivo o antecedentes temporales de esta reunión…"
+              value={sessionContext}
+              onChange={(event) => {
+                turnOffAuto();
+                invalidate("reply");
+                setSessionContext(event.currentTarget.value);
+              }}
+            />
+            <div className="row session-context-meta">
+              {overSessionContext && (
+                <small
+                  id="session-context-error"
+                  className="session-context-badge over sr-only"
+                  role="alert"
+                >
+                  Supera los {maxSessionContext} caracteres
+                </small>
+              )}
+              <small
+                id="session-context-limit"
+                className={overSessionContext ? "session-context-over" : undefined}
+              >
+                {sessionLength} / {maxSessionContext}
+              </small>
+              <button
+                type="button"
+                className="session-context-clear"
+                title="Borra solo el contexto de sesión"
+                aria-label="Borrar contexto de sesión"
+                disabled={!sessionContext}
+                onClick={() => {
+                  turnOffAuto();
+                  setSessionContext("");
+                  invalidate("reply");
+                }}
+              >
+                <X />
+              </button>
+            </div>
+          </div>
+        </details>
       </aside>
     </section>
   );

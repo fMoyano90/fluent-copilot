@@ -2,11 +2,9 @@
 
 ## FC-044 — unified assistance composer
 
-**Implemented locally; awaiting manual acceptance.** The footer has one text area and three modes with independent information buttons. **Responder** keeps the question and its transcript anchor separate from the idea shared by **Redactar** and **Traducir**. Enter submits, Shift+Enter inserts a newline. **Contexto de sesión** starts closed; folding it keeps the note available to replies.
+**Merged in PR #13 (`178385b`); maintainer confirmed FC-044 validation.** A follow-up PR (`fix/fc-044-context-below-composer`) moves collapsible **Contexto de sesión** directly below the footer composer and removes sticky positioning from `.composer` so the expanded section is not covered. The footer has one text area and three modes with independent information buttons. **Responder** keeps the question and its transcript anchor separate from the idea shared by **Redactar** and **Traducir**. Enter submits, Shift+Enter inserts a newline. **Contexto de sesión** starts closed; folding it keeps the note available to replies.
 
-`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed: 167 frontend and 139 Rust tests, lint, TypeScript/Vite, rustfmt, Clippy, Cargo check and native debug build. A mocked regression reproduced and verified the fix for a saved idea preventing an automatic question from appearing in an empty **Responder** field.
-
-Manual acceptance: check the mode controls and information bubbles at narrow widths, enter a session note before a practice meeting, collapse it and confirm that the active indicator stays visible. Check that switching modes restores the intended text. No live-provider or visual validation has been performed for FC-044.
+Verification: `pnpm test` (168 frontend tests, including DOM ordering and collapse/open coverage for session context below the composer), `pnpm lint` and `pnpm typecheck` passed on the follow-up. Prior full `RUSTUP_HOME="$PWD/.rustup-local" pnpm check` passed for FC-044 (139 Rust tests, rustfmt, Clippy, Cargo check and native debug build). No automated GUI or browser visual check was run by the agent for the repositioned layout. Next active milestone: Performance P2.
 
 ## FC-043 — conversation memory
 
