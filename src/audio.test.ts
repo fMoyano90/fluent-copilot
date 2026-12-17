@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { expect, test, vi } from "vitest";
 import { conversation } from "./session";
 import {
+  aggregateTokenUsage,
   applyCaptureChange,
   audioStatus,
   beginSourceRequest,
@@ -320,6 +321,220 @@ test("validates transcript payloads and rejects invalid meter or state data", as
   }
 });
 
+test("accepts optional metrics and rejects malformed metrics while keeping absent metrics compatible", async () => {
+  const transcriptMetrics = { audio_ms: 1200, final_count: 3, final_lag_ms_total: 840 };
+  const translationMetrics = {
+    final_requests: 4,
+    preview_requests: 2,
+    completed: 3,
+    latency_ms_total: 950,
+  };
+  const measuredTranscript = { ...transcript, metrics: transcriptMetrics };
+  const measuredTranslation = translationFor(1, { metrics: translationMetrics });
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValueOnce(
+    events(meter, meter, measuredTranscript, transcript, measuredTranslation, translation),
+  );
+  const [mic, system] = await audioStatus();
+  expect(mic.transcription).toEqual(measuredTranscript);
+  expect(mic.transcription.metrics).toEqual(transcriptMetrics);
+  expect(mic.translation).toEqual(measuredTranslation);
+  expect(mic.translation.metrics).toEqual(translationMetrics);
+  expect(system.transcription).toEqual(transcript);
+  expect(system.transcription.metrics).toBeUndefined();
+  expect(system.translation).toEqual(translation);
+  expect(system.translation.metrics).toBeUndefined();
+
+  for (const metrics of [
+    null,
+    [],
+    "invalid",
+    {},
+    { audio_ms: 1, final_count: 1 },
+    { audio_ms: -1, final_count: 1, final_lag_ms_total: 0 },
+    { audio_ms: 1, final_count: 1.5, final_lag_ms_total: 0 },
+    { audio_ms: 1, final_count: 1, final_lag_ms_total: Number.NaN },
+    { audio_ms: 1, final_count: 1, final_lag_ms_total: "0" },
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      events(meter, meter, { ...transcript, metrics }, transcript),
+    );
+    await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+  }
+  for (const metrics of [
+    null,
+    [],
+    "invalid",
+    {},
+    { final_requests: 1, preview_requests: 1, completed: 1 },
+    { final_requests: -1, preview_requests: 1, completed: 1, latency_ms_total: 0 },
+    { final_requests: 1, preview_requests: 1.5, completed: 1, latency_ms_total: 0 },
+    { final_requests: 1, preview_requests: 1, completed: 1, latency_ms_total: Number.NaN },
+    { final_requests: 1, preview_requests: 1, completed: "1", latency_ms_total: 0 },
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(
+      events(meter, meter, transcript, transcript, { ...translation, metrics }, translation),
+    );
+    await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+  }
+});
+
+test("validates optional translation token usage fields and rejects malformed usage", async () => {
+  const baseMetrics = {
+    final_requests: 1,
+    preview_requests: 2,
+    completed: 1,
+    latency_ms_total: 100,
+  };
+  const finalUsage = { input_tokens: 120, output_tokens: 30, reports: 1 };
+  const previewUsage = { input_tokens: 0, output_tokens: 0, reports: 0 };
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockResolvedValueOnce(
+    events(meter, meter, transcript, transcript, {
+      ...translation,
+      metrics: { ...baseMetrics, final_usage: finalUsage, preview_usage: previewUsage },
+    }),
+  );
+  const [mic, system] = await audioStatus();
+  expect(mic.translation.metrics?.final_usage).toEqual(finalUsage);
+  expect(mic.translation.metrics?.preview_usage).toEqual(previewUsage);
+  expect(system.translation.metrics).toBeUndefined();
+
+  const malformed = [
+    null,
+    [],
+    "invalid",
+    {},
+    { input_tokens: 1, output_tokens: 1 },
+    { input_tokens: -1, output_tokens: 0, reports: 1 },
+    { input_tokens: 0, output_tokens: 1.5, reports: 1 },
+    { input_tokens: 0, output_tokens: 0, reports: Number.NaN },
+    { input_tokens: 0, output_tokens: 0, reports: Number.POSITIVE_INFINITY },
+    { input_tokens: 0, output_tokens: 0, reports: Number.MAX_SAFE_INTEGER + 1 },
+    { input_tokens: "0", output_tokens: 0, reports: 1 },
+  ];
+  for (const field of ["final_usage", "preview_usage"] as const) {
+    for (const usage of malformed) {
+      vi.mocked(invoke).mockResolvedValueOnce(
+        events(meter, meter, transcript, transcript, {
+          ...translation,
+          metrics: { ...baseMetrics, [field]: usage },
+        }),
+      );
+      await expect(audioStatus()).rejects.toThrow("Invalid audio status");
+    }
+  }
+});
+
+test("aggregates reported token usage across groups while preserving no-data and true-zero cases", () => {
+  expect(aggregateTokenUsage([])).toBeUndefined();
+  expect(aggregateTokenUsage([undefined, undefined])).toBeUndefined();
+  expect(
+    aggregateTokenUsage([
+      { input_tokens: 120, output_tokens: 30, reports: 1 },
+      undefined,
+      { input_tokens: 80, output_tokens: 20, reports: 2 },
+    ]),
+  ).toEqual({ input_tokens: 200, output_tokens: 50, reports: 3 });
+  expect(aggregateTokenUsage([{ input_tokens: 0, output_tokens: 0, reports: 0 }])).toEqual({
+    input_tokens: 0,
+    output_tokens: 0,
+    reports: 0,
+  });
+  expect(aggregateTokenUsage([{ input_tokens: 0, output_tokens: 0, reports: 1 }])).toEqual({
+    input_tokens: 0,
+    output_tokens: 0,
+    reports: 1,
+  });
+  expect(
+    aggregateTokenUsage([
+      {
+        input_tokens: Number.MAX_SAFE_INTEGER,
+        output_tokens: 1,
+        reports: Number.MAX_SAFE_INTEGER,
+      },
+      { input_tokens: 1, output_tokens: 1, reports: 1 },
+    ]),
+  ).toEqual({
+    input_tokens: Number.MAX_SAFE_INTEGER,
+    output_tokens: 2,
+    reports: Number.MAX_SAFE_INTEGER,
+  });
+});
+
+test("same-sequence transcript audio metrics advance only when rounded visible seconds advance", () => {
+  const metrics = { audio_ms: 1200, final_count: 2, final_lag_ms_total: 300 };
+  const base: Transcript = {
+    ...transcript,
+    sequence: 4,
+    phase: "listening",
+    partial: "hello",
+    latency_ms: 120,
+    metrics,
+  };
+  const withAudio = (audio_ms: number): Transcript => ({
+    ...base,
+    metrics: { ...metrics, audio_ms },
+  });
+  const merge = (current: Transcript, next: Transcript) =>
+    latestSources(
+      [source(meter, current), source(meter)],
+      [source(meter, next), source(meter)],
+    )[0].transcription;
+  const advanced = merge(base, {
+    ...withAudio(1500),
+    partial: "changed",
+    latency_ms: 999,
+    metrics: { audio_ms: 1500, final_count: 9, final_lag_ms_total: 999 },
+  });
+  expect(advanced).toEqual(withAudio(1500));
+  expect(advanced).not.toBe(base);
+  expect(merge(base, withAudio(1499))).toBe(base);
+  expect(merge(base, withAudio(1200))).toBe(base);
+  const later = withAudio(2400);
+  expect(merge(later, withAudio(2000))).toBe(later);
+  expect(merge(later, withAudio(1500))).toBe(later);
+  expect(merge(later, withAudio(1499))).toBe(later);
+  expect(merge(later, withAudio(2500)).metrics?.audio_ms).toBe(2500);
+});
+
+test("transcript audio metrics reject stale lower sequences after reset and accept a new session", () => {
+  const current: Transcript = {
+    ...transcript,
+    sequence: 5,
+    phase: "listening",
+    metrics: { audio_ms: 500, final_count: 1, final_lag_ms_total: 100 },
+  };
+  const stale: Transcript = {
+    ...current,
+    sequence: 4,
+    metrics: { audio_ms: 9000, final_count: 1, final_lag_ms_total: 100 },
+  };
+  const kept = latestSources(
+    [source(meter, current), source(meter)],
+    [source(meter, stale), source(meter)],
+  );
+  expect(kept[0].transcription).toBe(current);
+
+  const restarted: Transcript = {
+    ...transcript,
+    session: 2,
+    sequence: 0,
+    phase: "listening",
+    metrics: { audio_ms: 0, final_count: 0, final_lag_ms_total: 0 },
+  };
+  const restartedMeter: Meter = { ...meter, session: 2, sequence: 0 };
+  const reset = latestSources(
+    [source(meter, current), source(meter)],
+    [
+      source(restartedMeter, restarted, translationFor(2)),
+      source(restartedMeter, { ...transcript, session: 2 }, translationFor(2)),
+    ],
+  );
+  expect(reset[0].transcription).toBe(restarted);
+  expect(reset[0].transcription.metrics?.audio_ms).toBe(0);
+});
+
 test("validates translation payloads and pairs Spanish by stable segment id", async () => {
   for (const invalid of [
     { phase: "unknown" },
@@ -562,12 +777,17 @@ test("translation opt-in is one-shot per start, requires transcription and refle
 });
 
 test("translation updates merge independently by session and sequence", () => {
-  const listening = translationFor(1, { sequence: 3, phase: "active" });
+  const listening = translationFor(1, {
+    sequence: 3,
+    phase: "active",
+    metrics: { final_requests: 1, preview_requests: 3, completed: 1, latency_ms_total: 400 },
+  });
   const updated = translationFor(1, {
     sequence: 4,
     phase: "active",
     segments: [{ segment_id: 7, text: "Siete" }],
     latency_ms: 50,
+    metrics: { final_requests: 2, preview_requests: 5, completed: 2, latency_ms_total: 900 },
   });
   const current = latestSources(
     [source(meter, transcript, listening), source(meter)],

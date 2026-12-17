@@ -1,6 +1,7 @@
 use crate::credentials;
 use crate::transcription::{Cancel, wait_cancelled};
 use crate::translation::{MODEL, OpenAi, TranslationFailure};
+use crate::usage::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -58,8 +59,17 @@ pub(crate) enum AssistanceAction {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum AssistanceResult {
-    Reply { english: String, spanish: String },
-    Idea { english: String },
+    Reply {
+        english: String,
+        spanish: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+    },
+    Idea {
+        english: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,9 +328,7 @@ fn request_json(
     serde_json::to_vec(&body).map_err(|_| AssistanceFailure::InvalidInput)
 }
 
-fn parse_completed_text(body: &[u8]) -> Result<String, AssistanceFailure> {
-    let value: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| AssistanceFailure::Malformed)?;
+fn parse_completed_text(value: &serde_json::Value) -> Result<String, AssistanceFailure> {
     match value.get("status").and_then(serde_json::Value::as_str) {
         Some("completed") => {}
         Some("failed") => return Err(AssistanceFailure::ProviderFailed),
@@ -367,19 +375,28 @@ fn parse_result(
     action: AssistanceAction,
     body: &[u8],
 ) -> Result<AssistanceResult, AssistanceFailure> {
-    let text = parse_completed_text(body)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| AssistanceFailure::Malformed)?;
+    let usage = TokenUsage::from_response(&value);
+    let text = parse_completed_text(&value)?;
     match action {
         AssistanceAction::Idea | AssistanceAction::Draft => {
             if text.chars().count() > MAX_OUTPUT_CHARS {
                 return Err(AssistanceFailure::TooLarge);
             }
-            Ok(AssistanceResult::Idea { english: text })
+            Ok(AssistanceResult::Idea {
+                english: text,
+                usage,
+            })
         }
-        AssistanceAction::Reply => parse_reply(&text),
+        AssistanceAction::Reply => parse_reply(&text, usage),
     }
 }
 
-fn parse_reply(text: &str) -> Result<AssistanceResult, AssistanceFailure> {
+fn parse_reply(
+    text: &str,
+    usage: Option<TokenUsage>,
+) -> Result<AssistanceResult, AssistanceFailure> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| AssistanceFailure::Malformed)?;
     let object = value.as_object().ok_or(AssistanceFailure::Malformed)?;
@@ -405,6 +422,7 @@ fn parse_reply(text: &str) -> Result<AssistanceResult, AssistanceFailure> {
     Ok(AssistanceResult::Reply {
         english: english.to_owned(),
         spanish: spanish.to_owned(),
+        usage,
     })
 }
 
@@ -684,6 +702,7 @@ mod tests {
                 .pop_front()
                 .unwrap_or(FakeReply::Immediate(Ok(AssistanceResult::Idea {
                     english: "Synthetic idea.".into(),
+                    usage: None,
                 })));
             Box::pin(async move {
                 match reply {
@@ -716,9 +735,11 @@ mod tests {
             FakeReply::Immediate(Ok(AssistanceResult::Reply {
                 english: "Synthetic reply.".into(),
                 spanish: "Respuesta sintética.".into(),
+                usage: None,
             })),
             FakeReply::Immediate(Ok(AssistanceResult::Idea {
                 english: "Synthetic spoken English.".into(),
+                usage: None,
             })),
         ]);
         assert!(provider.requests().is_empty());
@@ -737,6 +758,7 @@ mod tests {
             Ok(AssistanceResult::Reply {
                 english: "Synthetic reply.".into(),
                 spanish: "Respuesta sintética.".into(),
+                usage: None,
             })
         );
         assert_eq!(
@@ -761,6 +783,7 @@ mod tests {
             idea,
             Ok(AssistanceResult::Idea {
                 english: "Synthetic spoken English.".into(),
+                usage: None,
             })
         );
         assert_eq!(
@@ -924,9 +947,11 @@ mod tests {
         let provider = FakeProvider::new(vec![
             FakeReply::Immediate(Ok(AssistanceResult::Idea {
                 english: "Synthetic old accepted.".into(),
+                usage: None,
             })),
             FakeReply::Immediate(Ok(AssistanceResult::Idea {
                 english: "Synthetic fresh accepted.".into(),
+                usage: None,
             })),
         ]);
         let first = service
@@ -943,6 +968,7 @@ mod tests {
             first,
             Ok(AssistanceResult::Idea {
                 english: "Synthetic old accepted.".into(),
+                usage: None,
             })
         );
         assert!(!service.is_active());
@@ -962,6 +988,7 @@ mod tests {
             fresh,
             Ok(AssistanceResult::Idea {
                 english: "Synthetic fresh accepted.".into(),
+                usage: None,
             })
         );
         assert_eq!(provider.requests().len(), 2);
@@ -1049,6 +1076,7 @@ mod tests {
             FakeReply::Pending,
             FakeReply::Immediate(Ok(AssistanceResult::Idea {
                 english: "Synthetic newer result.".into(),
+                usage: None,
             })),
         ]));
         let first = {
@@ -1108,6 +1136,7 @@ mod tests {
             FakeReply::Pending,
             FakeReply::Immediate(Ok(AssistanceResult::Idea {
                 english: "Synthetic newer result.".into(),
+                usage: None,
             })),
         ]));
         let first = {
@@ -1141,6 +1170,7 @@ mod tests {
             second,
             Ok(AssistanceResult::Idea {
                 english: "Synthetic newer result.".into(),
+                usage: None,
             })
         );
         let stale = tokio::time::timeout(Duration::from_millis(200), first)
@@ -1945,6 +1975,7 @@ mod tests {
             Ok(AssistanceResult::Reply {
                 english: "Synthetic reply.".into(),
                 spanish: "Respuesta sintética.".into(),
+                usage: None,
             })
         );
         let idea_body = serde_json::json!({
@@ -1958,6 +1989,7 @@ mod tests {
             ),
             Ok(AssistanceResult::Idea {
                 english: "Synthetic spoken English.".into(),
+                usage: None,
             })
         );
         let refusal_body = br#"{"status":"completed","output":[{"content":[{"type":"refusal","refusal":"synthetic refusal text"}]}]}"#;
@@ -2084,5 +2116,114 @@ mod tests {
             assert!(!message.contains("synthetic"));
             assert!(!message.contains("synthetic-openai-key"));
         }
+    }
+
+    #[test]
+    fn parsed_usage_is_top_level_for_reply_and_idea_and_omitted_when_unavailable() {
+        let usage = serde_json::json!({
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "input_tokens_details": {"cached_tokens": 7}
+        });
+        let expected_usage = Some(TokenUsage {
+            input_tokens: 12,
+            output_tokens: 3,
+        });
+        let reply_body = serde_json::json!({
+            "status": "completed",
+            "usage": usage,
+            "output": [{"content": [{"type": "output_text", "text": "{\"english\":\"Hi\",\"spanish\":\"Hola\"}"}]}]
+        });
+        let reply = parse_result(
+            AssistanceAction::Reply,
+            &serde_json::to_vec(&reply_body).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reply,
+            AssistanceResult::Reply {
+                english: "Hi".into(),
+                spanish: "Hola".into(),
+                usage: expected_usage,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({
+                "kind": "reply",
+                "english": "Hi",
+                "spanish": "Hola",
+                "usage": {"input_tokens": 12, "output_tokens": 3}
+            })
+        );
+
+        for action in [AssistanceAction::Idea, AssistanceAction::Draft] {
+            let idea_body = serde_json::json!({
+                "status": "completed",
+                "usage": usage,
+                "output": [{"content": [{"type": "output_text", "text": "Synthetic idea."}]}]
+            });
+            let idea = parse_result(action, &serde_json::to_vec(&idea_body).unwrap()).unwrap();
+            assert_eq!(
+                idea,
+                AssistanceResult::Idea {
+                    english: "Synthetic idea.".into(),
+                    usage: expected_usage,
+                }
+            );
+            assert_eq!(
+                serde_json::to_value(&idea).unwrap(),
+                serde_json::json!({
+                    "kind": "idea",
+                    "english": "Synthetic idea.",
+                    "usage": {"input_tokens": 12, "output_tokens": 3}
+                })
+            );
+        }
+
+        for usage in [
+            None,
+            Some(serde_json::json!({"input_tokens": 12})),
+            Some(serde_json::json!({"input_tokens": -1, "output_tokens": 3})),
+            Some(serde_json::json!({
+                "input_tokens": 12,
+                "output_tokens": 9_007_199_254_740_991_u64 + 1
+            })),
+        ] {
+            let mut reply_body = serde_json::json!({
+                "status": "completed",
+                "output": [{"content": [{"type": "output_text", "text": "{\"english\":\"Hi\",\"spanish\":\"Hola\"}"}]}]
+            });
+            if let Some(usage) = usage {
+                reply_body["usage"] = usage;
+            }
+            let reply = parse_result(
+                AssistanceAction::Reply,
+                &serde_json::to_vec(&reply_body).unwrap(),
+            )
+            .unwrap();
+            let value = serde_json::to_value(&reply).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "kind": "reply",
+                    "english": "Hi",
+                    "spanish": "Hola"
+                })
+            );
+        }
+
+        let extra_field_body = serde_json::json!({
+            "status": "completed",
+            "usage": {"input_tokens": 12, "output_tokens": 3},
+            "output": [{"content": [{"type": "output_text", "text": "{\"english\":\"Hi\",\"spanish\":\"Hola\",\"extra\":\"no\"}"}]}]
+        });
+        assert_eq!(
+            parse_result(
+                AssistanceAction::Reply,
+                &serde_json::to_vec(&extra_field_body).unwrap()
+            ),
+            Err(AssistanceFailure::Malformed)
+        );
     }
 }

@@ -10,3 +10,4 @@
 2026-12-16 | FC-041 | Listening-to-listening system session changes could retain automatic consent; fixed by binding opt-in to the transcription session | src/LiveSession.tsx
 2026-12-16 | FC-042 | A microphone reconnect within the same capture session retained permission to include microphone turns in automatic replies | src/LiveSession.tsx
 2026-12-16 | PR #10 | A pre-opt-in system turn stopped the mixed history scan and dropped eligible microphone turns with earlier timestamps; filter each source independently | src/session.ts
+2026-12-16 | Performance | During silence, sent audio advanced without a new transcript sequence; merge only forward duration changes for the same session and sequence | src/audio.ts

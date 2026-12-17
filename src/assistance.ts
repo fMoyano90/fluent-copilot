@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { addTokenUsage, type TokenUsage } from "./audio";
 import type { RecentConversation } from "./session";
 
 export type AssistanceAction = "reply" | "idea" | "draft";
@@ -6,7 +7,7 @@ export type AssistanceField = "context" | "idea";
 
 // FC-041 optional auto suggestions: only a new, finalized system segment whose
 // trimmed text ends in "?" is a candidate question.
-export const autoSuggestDebounceMs = 800;
+export const autoSuggestDebounceMs = 350;
 
 export function finalizedQuestion(
   segment: { text: string } | undefined,
@@ -32,6 +33,8 @@ export interface AssistanceIdea {
 }
 
 export type AssistanceResult = AssistanceReply | AssistanceIdea;
+
+export type AssistanceUsage = Pick<TokenUsage, "input_tokens" | "output_tokens">;
 
 export const maxAssistanceInput = 4096;
 export const maxAssistanceOutput = 4096;
@@ -117,7 +120,42 @@ function isBoundedText(value: unknown): value is string {
   );
 }
 
-export function parseAssistanceReply(value: unknown): AssistanceReply {
+function parseAssistanceUsage(value: unknown): AssistanceUsage {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  const object = value as Record<string, unknown>;
+  if (
+    !hasExactKeys(object, ["input_tokens", "output_tokens"]) ||
+    typeof object.input_tokens !== "number" ||
+    !Number.isSafeInteger(object.input_tokens) ||
+    object.input_tokens < 0 ||
+    typeof object.output_tokens !== "number" ||
+    !Number.isSafeInteger(object.output_tokens) ||
+    object.output_tokens < 0
+  ) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  return {
+    input_tokens: object.input_tokens,
+    output_tokens: object.output_tokens,
+  };
+}
+
+function parseOptionalUsage(
+  object: Record<string, unknown>,
+  baseKeys: string[],
+): AssistanceUsage | undefined {
+  const hasUsage = Object.hasOwn(object, "usage");
+  if (!hasExactKeys(object, hasUsage ? [...baseKeys, "usage"] : baseKeys)) {
+    throw new Error(assistanceErrors.invalidResponse);
+  }
+  return hasUsage ? parseAssistanceUsage(object.usage) : undefined;
+}
+
+function parseReplyResponse(
+  value: unknown,
+): { result: AssistanceReply; usage?: AssistanceUsage } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(assistanceErrors.invalidResponse);
   }
@@ -126,29 +164,42 @@ export function parseAssistanceReply(value: unknown): AssistanceReply {
   const spanish = object.spanish;
   if (
     object.kind !== "reply" ||
-    !hasExactKeys(object, ["english", "kind", "spanish"]) ||
     !isBoundedText(english) ||
     !isBoundedText(spanish)
   ) {
     throw new Error(assistanceErrors.invalidResponse);
   }
-  return { kind: "reply", english: english.trim(), spanish: spanish.trim() };
+  const usage = parseOptionalUsage(object, ["english", "kind", "spanish"]);
+  return {
+    result: { kind: "reply", english: english.trim(), spanish: spanish.trim() },
+    ...(usage ? { usage } : {}),
+  };
 }
 
-export function parseAssistanceIdea(value: unknown): AssistanceIdea {
+function parseIdeaResponse(
+  value: unknown,
+): { result: AssistanceIdea; usage?: AssistanceUsage } {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(assistanceErrors.invalidResponse);
   }
   const object = value as Record<string, unknown>;
   const english = object.english;
-  if (
-    object.kind !== "idea" ||
-    !hasExactKeys(object, ["english", "kind"]) ||
-    !isBoundedText(english)
-  ) {
+  if (object.kind !== "idea" || !isBoundedText(english)) {
     throw new Error(assistanceErrors.invalidResponse);
   }
-  return { kind: "idea", english: english.trim() };
+  const usage = parseOptionalUsage(object, ["english", "kind"]);
+  return {
+    result: { kind: "idea", english: english.trim() },
+    ...(usage ? { usage } : {}),
+  };
+}
+
+export function parseAssistanceReply(value: unknown): AssistanceReply {
+  return parseReplyResponse(value).result;
+}
+
+export function parseAssistanceIdea(value: unknown): AssistanceIdea {
+  return parseIdeaResponse(value).result;
 }
 
 export type RequestIdEntropy = (words: Uint32Array) => void;
@@ -238,6 +289,73 @@ export interface AssistanceOutcome {
   error?: string;
 }
 
+export interface AssistanceTiming {
+  attempts: number;
+  successes: number;
+  latencyMsTotal: number;
+  usage: TokenUsage;
+}
+
+export interface AssistanceTimings {
+  manualReply: AssistanceTiming;
+  autoReply: AssistanceTiming;
+  ideaDraft: AssistanceTiming;
+}
+
+function emptyAssistanceTiming(): AssistanceTiming {
+  return {
+    attempts: 0,
+    successes: 0,
+    latencyMsTotal: 0,
+    usage: { input_tokens: 0, output_tokens: 0, reports: 0 },
+  };
+}
+
+export const emptyAssistanceTimings: AssistanceTimings = {
+  manualReply: emptyAssistanceTiming(),
+  autoReply: emptyAssistanceTiming(),
+  ideaDraft: emptyAssistanceTiming(),
+};
+
+export type AssistanceTimingKey = keyof AssistanceTimings;
+
+export function recordAssistanceAttempt(
+  timings: AssistanceTimings,
+  key: AssistanceTimingKey,
+): AssistanceTimings {
+  const current = timings[key];
+  return { ...timings, [key]: { ...current, attempts: current.attempts + 1 } };
+}
+
+export function recordAssistanceSuccess(
+  timings: AssistanceTimings,
+  key: AssistanceTimingKey,
+  elapsedMs: number,
+  usage?: AssistanceUsage,
+): AssistanceTimings {
+  const current = timings[key];
+  return {
+    ...timings,
+    [key]: {
+      ...current,
+      successes: current.successes + 1,
+      latencyMsTotal: current.latencyMsTotal + elapsedMs,
+      usage: usage
+        ? addTokenUsage(current.usage, {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            reports: 1,
+          })
+        : current.usage,
+    },
+  };
+}
+
+export interface AssistanceObserver {
+  onRequest(): void;
+  onSuccess(elapsedMs: number, usage?: AssistanceUsage): void;
+}
+
 export async function requestAssistance(
   tracker: AssistanceTracker,
   action: AssistanceAction,
@@ -246,12 +364,15 @@ export async function requestAssistance(
   includeProfile = false,
   sessionContext = "",
   recentConversation?: RecentConversation,
+  observer?: AssistanceObserver,
 ): Promise<AssistanceOutcome> {
   const invalid = validateAssistanceInput(action, text);
   if (invalid) return { current: true, error: invalid };
   const invalidSession = action === "reply" ? validateSessionContext(sessionContext) : undefined;
   if (invalidSession) return { current: true, error: invalidSession };
+  const startedAt = performance.now();
   const { generation, requestId } = beginAssistanceRequest(tracker, action, entropy);
+  observer?.onRequest();
   try {
     const data = await invoke<unknown>("request_assistance", {
       requestId,
@@ -262,9 +383,10 @@ export async function requestAssistance(
       ...(action === "reply" && recentConversation?.turns.length ? { recentConversation } : {}),
     });
     if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
-    const result = action === "reply" ? parseAssistanceReply(data) : parseAssistanceIdea(data);
+    const parsed = action === "reply" ? parseReplyResponse(data) : parseIdeaResponse(data);
     finishAssistanceRequest(tracker, generation);
-    return { current: true, result };
+    observer?.onSuccess(Math.max(0, performance.now() - startedAt), parsed.usage);
+    return { current: true, result: parsed.result };
   } catch (error) {
     if (!assistanceRequestIsCurrent(tracker, generation)) return { current: false };
     finishAssistanceRequest(tracker, generation);

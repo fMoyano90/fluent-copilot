@@ -14,6 +14,8 @@ mod speech;
 mod transcription;
 #[cfg(target_os = "macos")]
 mod translation;
+#[cfg(target_os = "macos")]
+mod usage;
 
 // Tauri embeds Info.plist in dev mode only; the standalone spike also needs usage strings.
 #[cfg(all(target_os = "macos", not(dev)))]

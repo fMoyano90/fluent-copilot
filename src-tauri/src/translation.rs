@@ -1,5 +1,6 @@
 use crate::audio::Notifier;
 use crate::transcription::{Cancel, Language, wait_cancelled};
+use crate::usage::{MAX_SAFE_TOKENS, TokenUsage};
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use std::{
@@ -42,6 +43,37 @@ pub(crate) struct TranslatedSegment {
     pub(crate) text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct UsageMetrics {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) reports: u64,
+}
+
+impl UsageMetrics {
+    fn add(&mut self, usage: TokenUsage) {
+        self.input_tokens = self
+            .input_tokens
+            .saturating_add(usage.input_tokens)
+            .min(MAX_SAFE_TOKENS);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(usage.output_tokens)
+            .min(MAX_SAFE_TOKENS);
+        self.reports = self.reports.saturating_add(1).min(MAX_SAFE_TOKENS);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct TranslationMetrics {
+    pub(crate) final_requests: u64,
+    pub(crate) preview_requests: u64,
+    pub(crate) completed: u64,
+    pub(crate) latency_ms_total: u64,
+    pub(crate) final_usage: UsageMetrics,
+    pub(crate) preview_usage: UsageMetrics,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct TranslationState {
     pub(crate) preview: Option<String>,
@@ -58,6 +90,7 @@ pub(crate) struct TranslationState {
     pub(crate) error: Option<&'static str>,
     pub(crate) dropped_segments: u64,
     pub(crate) latency_ms: Option<u64>,
+    pub(crate) metrics: TranslationMetrics,
     #[serde(skip)]
     closed: bool,
 }
@@ -107,9 +140,15 @@ impl TranslationFailure {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) struct ParsedResponse {
+    pub(crate) text: String,
+    pub(crate) usage: Option<TokenUsage>,
+}
+
 #[allow(async_fn_in_trait)]
 pub(crate) trait TranslationProvider {
-    async fn translate(&self, key: &str, text: &str) -> Result<String, TranslationFailure>;
+    async fn translate(&self, key: &str, text: &str) -> Result<ParsedResponse, TranslationFailure>;
 }
 
 pub(crate) struct OpenAi {
@@ -252,7 +291,7 @@ fn request_json(text: &str, language: Language) -> Result<Vec<u8>, TranslationFa
     serde_json::to_vec(&body).map_err(|_| TranslationFailure::InvalidInput)
 }
 
-fn parse_response(body: &[u8]) -> Result<String, TranslationFailure> {
+fn parse_response(body: &[u8]) -> Result<ParsedResponse, TranslationFailure> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| TranslationFailure::Malformed)?;
     match value.get("status").and_then(serde_json::Value::as_str) {
@@ -291,7 +330,10 @@ fn parse_response(body: &[u8]) -> Result<String, TranslationFailure> {
     if text.chars().count() > MAX_TRANSLATION_CHARS {
         return Err(TranslationFailure::TooLarge);
     }
-    Ok(text)
+    Ok(ParsedResponse {
+        text,
+        usage: TokenUsage::from_response(&value),
+    })
 }
 
 fn status_failure(status: u16) -> TranslationFailure {
@@ -315,7 +357,7 @@ fn request_failure(error: reqwest::Error) -> TranslationFailure {
 }
 
 impl TranslationProvider for OpenAi {
-    async fn translate(&self, key: &str, text: &str) -> Result<String, TranslationFailure> {
+    async fn translate(&self, key: &str, text: &str) -> Result<ParsedResponse, TranslationFailure> {
         let body = request_json(text, self.source_language)?;
         let bytes = self.post_responses(key, body).await?;
         parse_response(&bytes)
@@ -449,7 +491,7 @@ impl TranslationSink {
                 state.preview_source.clear();
                 if let Some(preview) = state.preview.take() {
                     if exact {
-                        state.apply_result(self.session, segment_id, preview, 0);
+                        state.apply_result(self.session, segment_id, preview, 0, None);
                         drop(state);
                         self.notifier.signal();
                         return;
@@ -652,6 +694,7 @@ impl TranslationState {
         self.preview_source.clear();
         self.segments.clear();
         self.latency_ms = None;
+        self.metrics = TranslationMetrics::default();
         self.touch();
     }
 
@@ -660,6 +703,7 @@ impl TranslationState {
     }
 
     pub(crate) fn start_session(&mut self, session: u64, enabled: bool) {
+        let metrics = self.metrics;
         *self = Self {
             session,
             phase: if enabled {
@@ -667,8 +711,27 @@ impl TranslationState {
             } else {
                 TranslationPhase::Off
             },
+            metrics,
             ..Self::default()
         };
+    }
+
+    fn begin_final_request(&mut self, session: u64, segment_id: u64) -> bool {
+        if !self.active(session) || self.stale(segment_id) {
+            return false;
+        }
+        self.metrics.final_requests = self.metrics.final_requests.saturating_add(1);
+        self.touch();
+        true
+    }
+
+    fn begin_preview_request(&mut self, session: u64, epoch: u64) -> bool {
+        if !self.active(session) || self.preview_epoch != epoch {
+            return false;
+        }
+        self.metrics.preview_requests = self.metrics.preview_requests.saturating_add(1);
+        self.touch();
+        true
     }
 
     pub(crate) fn stop(&mut self, session: u64) -> bool {
@@ -701,6 +764,7 @@ impl TranslationState {
         segment_id: u64,
         text: String,
         latency_ms: u64,
+        usage: Option<TokenUsage>,
     ) -> bool {
         if !self.active(session) || self.stale(segment_id) || text.trim().is_empty() {
             return false;
@@ -710,7 +774,32 @@ impl TranslationState {
         }
         self.segments.push(TranslatedSegment { segment_id, text });
         self.latency_ms = Some(latency_ms);
+        self.metrics.completed = self.metrics.completed.saturating_add(1);
+        self.metrics.latency_ms_total = self.metrics.latency_ms_total.saturating_add(latency_ms);
+        if let Some(usage) = usage {
+            self.metrics.final_usage.add(usage);
+        }
         self.error = None;
+        self.touch();
+        true
+    }
+
+    fn apply_preview_result(
+        &mut self,
+        session: u64,
+        epoch: u64,
+        input: &str,
+        text: String,
+        usage: Option<TokenUsage>,
+    ) -> bool {
+        if !self.active(session) || self.preview_epoch != epoch {
+            return false;
+        }
+        self.preview_source = input.to_owned();
+        self.preview = Some(text);
+        if let Some(usage) = usage {
+            self.metrics.preview_usage.add(usage);
+        }
         self.touch();
         true
     }
@@ -766,7 +855,16 @@ async fn run_previews(
         }
         next_start = tokio::time::Instant::now() + PREVIEW_INTERVAL;
         // Keep one request through extensions of the same phrase; cancel on correction or final.
-        let request = tokio::time::timeout(Duration::from_secs(3), provider.translate(key, &input));
+        let request = tokio::time::timeout(Duration::from_secs(3), async {
+            let admitted = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                state.begin_preview_request(session, epoch)
+            };
+            if !admitted {
+                return None;
+            }
+            Some(provider.translate(key, &input).await)
+        });
         tokio::pin!(request);
         let result = loop {
             tokio::select! {
@@ -777,34 +875,36 @@ async fn run_previews(
                         break None;
                     }
                 }
-                result = &mut request => break Some(result),
+                result = &mut request => break result.ok().flatten(),
             }
         };
         if matches!(
             result,
-            Some(Ok(Err(TranslationFailure::RateLimit
+            Some(Err(TranslationFailure::RateLimit
                 | TranslationFailure::Credits
-                | TranslationFailure::KeyRejected)))
+                | TranslationFailure::KeyRejected))
         ) {
             return;
         }
-        if let Some(Ok(Ok(text))) = result {
+        if let Some(Ok(response)) = result {
             mutate(
                 state,
                 session,
                 |state| {
-                    if !state.active(session)
-                        || state.preview_epoch != epoch
-                        || !rx.borrow().as_ref().is_some_and(|(id, latest)| {
-                            *id == epoch && extends_phrase(latest, &input)
-                        })
+                    if !rx
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|(id, latest)| *id == epoch && extends_phrase(latest, &input))
                     {
                         return false;
                     }
-                    state.preview_source = input.clone();
-                    state.preview = Some(text);
-                    state.touch();
-                    true
+                    state.apply_preview_result(
+                        session,
+                        epoch,
+                        &input,
+                        response.text,
+                        response.usage,
+                    )
                 },
                 notifier,
             );
@@ -818,6 +918,12 @@ async fn run_previews(
             rx.mark_changed();
         }
     }
+}
+
+enum DispatchedFinal {
+    Finished(TranslationJob, Result<ParsedResponse, TranslationFailure>),
+    Skipped,
+    Stop,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -836,28 +942,24 @@ async fn run_worker<P: TranslationProvider + Send>(
         queue.recv().await.map(|job| (job, queue))
     });
     let results = jobs
-        .filter(|job| {
-            std::future::ready(
-                !state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .stale(job.segment_id),
-            )
-        })
         .map(|job| async {
-            if !state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active(session)
-                || cancel.is_cancelled()
+            if cancel.is_cancelled() {
+                return DispatchedFinal::Stop;
+            }
             {
-                return None;
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.active(session) {
+                    return DispatchedFinal::Stop;
+                }
+                if !state.begin_final_request(session, job.segment_id) {
+                    return DispatchedFinal::Skipped;
+                }
             }
             let request = provider.translate(&key, &job.text);
             let result = tokio::time::timeout(request_timeout, request)
                 .await
                 .unwrap_or(Err(TranslationFailure::Timeout));
-            Some((job, result))
+            DispatchedFinal::Finished(job, result)
         })
         .buffer_unordered(MAX_IN_FLIGHT_FINALS);
     tokio::pin!(results);
@@ -876,9 +978,10 @@ async fn run_worker<P: TranslationProvider + Send>(
                 mutate(&state, session, |t| t.stop(session), &notifier);
                 return;
             }
-            result = results.next() => match result.flatten() {
-                Some(result) => result,
-                None => return,
+            result = results.next() => match result {
+                Some(DispatchedFinal::Finished(job, outcome)) => (job, outcome),
+                Some(DispatchedFinal::Skipped) => continue,
+                Some(DispatchedFinal::Stop) | None => return,
             },
             _ = &mut preview_worker, if !preview_done => {
                 preview_done = true;
@@ -890,13 +993,21 @@ async fn run_worker<P: TranslationProvider + Send>(
             return;
         }
         match outcome {
-            Ok(text) => {
+            Ok(response) => {
                 let latency_ms =
                     u64::try_from(job.enqueued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 mutate(
                     &state,
                     session,
-                    |t| t.apply_result(session, job.segment_id, text, latency_ms),
+                    |t| {
+                        t.apply_result(
+                            session,
+                            job.segment_id,
+                            response.text,
+                            latency_ms,
+                            response.usage,
+                        )
+                    },
                     &notifier,
                 );
             }
@@ -956,6 +1067,7 @@ mod tests {
 
     enum FakeReply {
         Immediate(Result<String, TranslationFailure>),
+        WithUsage(Result<String, TranslationFailure>, TokenUsage),
         Pending,
     }
 
@@ -966,24 +1078,36 @@ mod tests {
                 replies: Arc::new(Mutex::new(replies.into())),
             }
         }
-    }
 
-    impl TranslationProvider for FakeProvider {
-        async fn translate(&self, key: &str, text: &str) -> Result<String, TranslationFailure> {
+        fn record_and_pop(&self, key: &str, text: &str) -> FakeReply {
             self.requests
                 .lock()
                 .unwrap()
                 .push((key.to_owned(), text.to_owned()));
-            let reply = self
-                .replies
+            self.replies
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or(FakeReply::Immediate(Ok("traducción sintética".into())));
-            match reply {
-                FakeReply::Immediate(result) => result,
+                .unwrap_or(FakeReply::Immediate(Ok("traducción sintética".into())))
+        }
+    }
+
+    impl TranslationProvider for FakeProvider {
+        async fn translate(
+            &self,
+            key: &str,
+            text: &str,
+        ) -> Result<ParsedResponse, TranslationFailure> {
+            match self.record_and_pop(key, text) {
+                FakeReply::Immediate(result) => {
+                    result.map(|text| ParsedResponse { text, usage: None })
+                }
+                FakeReply::WithUsage(result, usage) => result.map(|text| ParsedResponse {
+                    text,
+                    usage: Some(usage),
+                }),
                 FakeReply::Pending => {
-                    std::future::pending::<Result<String, TranslationFailure>>().await
+                    std::future::pending::<Result<ParsedResponse, TranslationFailure>>().await
                 }
             }
         }
@@ -1025,6 +1149,7 @@ mod tests {
         )
         .await
         .expect("loopback request timed out")
+        .map(|response| response.text)
     }
 
     async fn assert_local_request(request_rx: tokio::sync::oneshot::Receiver<String>, text: &str) {
@@ -1254,10 +1379,12 @@ mod tests {
                 {"type":"message","content":[{"type":"output_text","text":"Luego revisa el PR."}]}
             ]
         }"#;
+        let parsed = parse_response(valid).unwrap();
         assert_eq!(
-            parse_response(valid),
-            Ok("Primero ejecuta\nel comando.\nLuego revisa el PR.".into())
+            parsed.text,
+            "Primero ejecuta\nel comando.\nLuego revisa el PR."
         );
+        assert_eq!(parsed.usage, None);
         for (body, expected) in [
             (
                 r#"{"status":"incomplete","output":[]}"#,
@@ -1669,22 +1796,628 @@ mod tests {
             sink.partial(Some("Another draft"));
             sink.enqueue(1, "Final text".into());
             wait_until(|| !state.lock().unwrap().segments.is_empty()).await;
-            assert_eq!(state.lock().unwrap().segments[0].text, "Texto final");
+            {
+                let inner = state.lock().unwrap();
+                assert_eq!(inner.segments[0].text, "Texto final");
+                assert_eq!(inner.metrics.preview_requests, 1);
+                assert_eq!(inner.metrics.final_requests, 1);
+                assert_eq!(inner.metrics.completed, 1);
+                assert_eq!(inner.metrics.latency_ms_total, inner.latency_ms.unwrap());
+            }
             assert_eq!(requests.lock().unwrap().len(), 2);
             cancel.cancel();
             task.await.unwrap();
         }
     }
 
+    #[tokio::test]
+    async fn translation_metrics_count_previews_without_final_successes() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+        let (tx, rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        let provider = FakeProvider::new(vec![FakeReply::Immediate(Ok("Borrador".into()))]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            Some(rx),
+            state.clone(),
+            notifier,
+            1,
+            cancel.clone(),
+            Duration::from_secs(5),
+        ));
+        sink.partial(Some("Initial draft"));
+        sink.partial(Some("Another draft"));
+        wait_until(|| state.lock().unwrap().preview.is_some()).await;
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.preview.as_deref(), Some("Borrador"));
+            assert_eq!(inner.metrics.preview_requests, 1);
+            assert_eq!(inner.metrics.final_requests, 0);
+            assert_eq!(inner.metrics.completed, 0);
+            assert_eq!(inner.metrics.latency_ms_total, 0);
+        }
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].1, "Another draft");
+        }
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn translation_metrics_aggregate_across_restart_and_reset_on_clear() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, queue) = test_sink(Arc::clone(&state), notifier.clone(), cancel.clone(), 1);
+        sink.enqueue(1, "Failing synthetic final".into());
+        drop(sink);
+        let provider =
+            FakeProvider::new(vec![FakeReply::Immediate(Err(TranslationFailure::Server))]);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic-openai-key".into(),
+            queue,
+            None,
+            Arc::clone(&state),
+            notifier.clone(),
+            1,
+            cancel.clone(),
+            Duration::from_secs(1),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("worker did not finish after provider error")
+            .unwrap();
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.phase, TranslationPhase::Failed);
+            assert_eq!(inner.metrics.final_requests, 1);
+            assert_eq!(inner.metrics.preview_requests, 0);
+            assert_eq!(inner.metrics.completed, 0);
+            assert_eq!(inner.metrics.latency_ms_total, 0);
+        }
+
+        {
+            let mut inner = state.lock().unwrap();
+            inner.start_session(2, true);
+            assert_eq!(inner.metrics.final_requests, 1);
+            assert_eq!(inner.metrics.completed, 0);
+        }
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, queue) = test_sink(Arc::clone(&state), notifier.clone(), cancel.clone(), 2);
+        sink.enqueue(10, "Successful synthetic final".into());
+        drop(sink);
+        let provider = FakeProvider::new(vec![FakeReply::Immediate(Ok("Éxito".into()))]);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic-openai-key".into(),
+            queue,
+            None,
+            Arc::clone(&state),
+            notifier,
+            2,
+            cancel.clone(),
+            Duration::from_secs(1),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("worker did not finish after result")
+            .unwrap();
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.segments[0].text, "Éxito");
+            assert_eq!(inner.metrics.final_requests, 2);
+            assert_eq!(inner.metrics.preview_requests, 0);
+            assert_eq!(inner.metrics.completed, 1);
+            assert_eq!(inner.metrics.latency_ms_total, inner.latency_ms.unwrap());
+        }
+
+        let mut inner = state.lock().unwrap();
+        assert!(inner.stop(2));
+        assert_eq!(inner.metrics.final_requests, 2);
+        assert_eq!(inner.metrics.completed, 1);
+        inner.start_session(3, true);
+        assert_eq!(inner.metrics.final_requests, 2);
+        assert_eq!(inner.metrics.completed, 1);
+        inner.clear_conversation(2);
+        assert_eq!(inner.metrics, TranslationMetrics::default());
+        assert_eq!(inner.phase, TranslationPhase::Active);
+        assert!(inner.segments.is_empty());
+        assert_eq!(inner.latency_ms, None);
+    }
+
+    #[tokio::test]
+    async fn translation_metrics_count_canceled_preview_once_started() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+        let (tx, rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        let provider = FakeProvider::new(vec![FakeReply::Pending]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            Some(rx),
+            state.clone(),
+            notifier,
+            1,
+            cancel.clone(),
+            Duration::from_secs(5),
+        ));
+        sink.partial(Some("Pending draft"));
+        wait_until(|| !requests.lock().unwrap().is_empty()).await;
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.metrics.preview_requests, 1);
+            assert_eq!(inner.metrics.completed, 0);
+        }
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancel waited for the preview provider")
+            .unwrap();
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.metrics.preview_requests, 1);
+            assert_eq!(inner.metrics.final_requests, 0);
+            assert_eq!(inner.metrics.completed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn translation_metrics_count_canceled_inflight_and_skip_stale_jobs() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, queue) = test_sink(Arc::clone(&state), notifier.clone(), cancel.clone(), 1);
+        sink.enqueue(1, "Stale synthetic final".into());
+        {
+            let mut inner = state.lock().unwrap();
+            inner.clear_conversation(1);
+        }
+        drop(sink);
+        let provider = FakeProvider::new(vec![]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            None,
+            Arc::clone(&state),
+            notifier,
+            1,
+            cancel,
+            Duration::from_secs(1),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("worker did not finish after stale queue")
+            .unwrap();
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(state.lock().unwrap().metrics, TranslationMetrics::default());
+
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (sink, queue) = test_sink(Arc::clone(&state), notifier.clone(), cancel.clone(), 1);
+        sink.enqueue(2, "In-flight synthetic final".into());
+        let provider = FakeProvider::new(vec![FakeReply::Pending]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            None,
+            Arc::clone(&state),
+            notifier,
+            1,
+            cancel.clone(),
+            Duration::from_secs(5),
+        ));
+        wait_until(|| !requests.lock().unwrap().is_empty()).await;
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.metrics.final_requests, 1);
+            assert_eq!(inner.metrics.completed, 0);
+            assert_eq!(inner.phase, TranslationPhase::Active);
+        }
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(200), task)
+            .await
+            .expect("cancel waited for the provider")
+            .unwrap();
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.metrics.final_requests, 1);
+            assert_eq!(inner.metrics.completed, 0);
+            assert_eq!(inner.metrics.latency_ms_total, 0);
+        }
+    }
+
+    #[test]
+    fn translation_metrics_serialize_guard_stale_and_saturate() {
+        let mut state = TranslationState::default();
+        let value = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            value["metrics"],
+            serde_json::json!({
+                "final_requests": 0,
+                "preview_requests": 0,
+                "completed": 0,
+                "latency_ms_total": 0,
+                "final_usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "reports": 0
+                },
+                "preview_usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "reports": 0
+                }
+            })
+        );
+        state.start_session(1, true);
+        let sequence = state.sequence;
+        assert!(state.begin_final_request(1, 1));
+        assert_eq!(state.metrics.final_requests, 1);
+        assert_eq!(state.sequence, sequence.wrapping_add(1));
+        let epoch = state.preview_epoch;
+        assert!(state.begin_preview_request(1, epoch));
+        assert_eq!(state.metrics.preview_requests, 1);
+        let sequence = state.sequence;
+        assert!(!state.begin_preview_request(1, epoch.wrapping_add(1)));
+        assert!(!state.begin_preview_request(2, epoch));
+        assert_eq!(state.sequence, sequence);
+        assert_eq!(state.metrics.preview_requests, 1);
+
+        assert!(state.apply_result(1, 1, "uno".into(), 120, None));
+        assert!(state.apply_result(1, 2, "dos".into(), 30, None));
+        assert_eq!(state.metrics.completed, 2);
+        assert_eq!(state.metrics.latency_ms_total, 150);
+        assert!(!state.apply_result(1, 3, "   ".into(), 999, None));
+        assert!(!state.apply_result(2, 3, "viejo".into(), 999, None));
+        assert_eq!(state.metrics.completed, 2);
+        assert_eq!(state.metrics.latency_ms_total, 150);
+
+        state.clear_conversation(2);
+        assert_eq!(state.metrics, TranslationMetrics::default());
+        assert_eq!(state.phase, TranslationPhase::Active);
+        assert!(!state.apply_result(1, 2, "tarde".into(), 5, None));
+        assert_eq!(state.metrics.completed, 0);
+        assert!(!state.begin_final_request(1, 2));
+        assert_eq!(state.metrics.final_requests, 0);
+
+        let mut state = TranslationState::default();
+        state.start_session(1, true);
+        state.metrics.final_requests = u64::MAX;
+        state.metrics.preview_requests = u64::MAX;
+        state.metrics.completed = u64::MAX;
+        state.metrics.latency_ms_total = u64::MAX - 4;
+        state.metrics.final_usage = UsageMetrics {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX - 1,
+            reports: u64::MAX,
+        };
+        state.metrics.preview_usage = UsageMetrics {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX - 1,
+            reports: u64::MAX,
+        };
+        assert!(state.begin_final_request(1, 1));
+        let epoch = state.preview_epoch;
+        assert!(state.begin_preview_request(1, epoch));
+        let usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+        };
+        assert!(state.apply_result(1, 1, "tope".into(), 10, Some(usage)));
+        assert!(state.apply_preview_result(1, epoch, "draft", "borrador".into(), Some(usage)));
+        assert_eq!(state.metrics.final_requests, u64::MAX);
+        assert_eq!(state.metrics.preview_requests, u64::MAX);
+        assert_eq!(state.metrics.completed, u64::MAX);
+        assert_eq!(state.metrics.latency_ms_total, u64::MAX);
+        assert_eq!(
+            state.metrics.final_usage,
+            UsageMetrics {
+                input_tokens: MAX_SAFE_TOKENS,
+                output_tokens: MAX_SAFE_TOKENS,
+                reports: MAX_SAFE_TOKENS,
+            }
+        );
+        assert_eq!(
+            state.metrics.preview_usage,
+            UsageMetrics {
+                input_tokens: MAX_SAFE_TOKENS,
+                output_tokens: MAX_SAFE_TOKENS,
+                reports: MAX_SAFE_TOKENS,
+            }
+        );
+        let metrics = state.metrics;
+        state.start_session(2, false);
+        assert_eq!(state.metrics, metrics);
+        assert_eq!(state.phase, TranslationPhase::Off);
+    }
+
+    #[test]
+    fn usage_metrics_saturate_at_js_safe_integer_limit() {
+        let mut metrics = UsageMetrics::default();
+        metrics.add(TokenUsage {
+            input_tokens: MAX_SAFE_TOKENS,
+            output_tokens: MAX_SAFE_TOKENS,
+        });
+        metrics.add(TokenUsage {
+            input_tokens: 1,
+            output_tokens: 1,
+        });
+        assert_eq!(
+            metrics,
+            UsageMetrics {
+                input_tokens: MAX_SAFE_TOKENS,
+                output_tokens: MAX_SAFE_TOKENS,
+                reports: 2,
+            }
+        );
+        metrics.reports = MAX_SAFE_TOKENS;
+        metrics.add(TokenUsage::default());
+        assert_eq!(metrics.reports, MAX_SAFE_TOKENS);
+        assert_eq!(
+            serde_json::to_value(metrics).unwrap(),
+            serde_json::json!({
+                "input_tokens": MAX_SAFE_TOKENS,
+                "output_tokens": MAX_SAFE_TOKENS,
+                "reports": MAX_SAFE_TOKENS
+            })
+        );
+    }
+
+    #[test]
+    fn completed_response_parses_optional_usage_without_affecting_text() {
+        let response = serde_json::json!({
+            "status": "completed",
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 5,
+                "total_tokens": 17
+            },
+            "output": [{"content": [{"type": "output_text", "text": "Hola."}]}]
+        });
+        let parsed = parse_response(response.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.text, "Hola.");
+        assert_eq!(
+            parsed.usage,
+            Some(TokenUsage {
+                input_tokens: 12,
+                output_tokens: 5,
+            })
+        );
+        let absent = serde_json::json!({
+            "status": "completed",
+            "output": [{"content": [{"type": "output_text", "text": "Hola."}]}]
+        });
+        let parsed = parse_response(absent.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.text, "Hola.");
+        assert_eq!(parsed.usage, None);
+    }
+
+    #[tokio::test]
+    async fn translation_usage_counts_final_and_live_preview_results_once() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+        let (tx, rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        let preview = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 3,
+        };
+        let final_usage = TokenUsage {
+            input_tokens: 17,
+            output_tokens: 8,
+        };
+        let provider = FakeProvider::new(vec![
+            FakeReply::WithUsage(Ok("Borrador".into()), preview),
+            FakeReply::Immediate(Ok("Final sin uso".into())),
+            FakeReply::WithUsage(Ok("Final con uso".into()), final_usage),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            Some(rx),
+            state.clone(),
+            notifier,
+            1,
+            cancel.clone(),
+            Duration::from_secs(5),
+        ));
+        sink.partial(Some("Initial draft"));
+        wait_until(|| state.lock().unwrap().preview.is_some()).await;
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.metrics.preview_usage.reports, 1);
+            assert_eq!(inner.metrics.preview_usage.input_tokens, 11);
+            assert_eq!(inner.metrics.preview_usage.output_tokens, 3);
+            assert_eq!(inner.metrics.final_usage, UsageMetrics::default());
+        }
+        sink.enqueue(1, "Final sin uso".into());
+        wait_until(|| state.lock().unwrap().segments.len() == 1).await;
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.segments[0].text, "Final sin uso");
+            assert_eq!(inner.metrics.final_requests, 1);
+            assert_eq!(inner.metrics.final_usage, UsageMetrics::default());
+        }
+        sink.enqueue(2, "Final con uso".into());
+        wait_until(|| state.lock().unwrap().segments.len() == 2).await;
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.segments[1].text, "Final con uso");
+            assert_eq!(
+                inner.metrics.final_usage,
+                UsageMetrics {
+                    input_tokens: 17,
+                    output_tokens: 8,
+                    reports: 1,
+                }
+            );
+            assert_eq!(
+                inner.metrics.preview_usage,
+                UsageMetrics {
+                    input_tokens: 11,
+                    output_tokens: 3,
+                    reports: 1,
+                }
+            );
+            assert_eq!(inner.metrics.final_requests, 2);
+            assert_eq!(inner.metrics.preview_requests, 1);
+            assert_eq!(inner.metrics.completed, 2);
+        }
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_preview_promotion_reuses_preview_usage_without_final_usage() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+        let (tx, rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        let usage = TokenUsage {
+            input_tokens: 21,
+            output_tokens: 6,
+        };
+        let provider = FakeProvider::new(vec![FakeReply::WithUsage(Ok("La rama".into()), usage)]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            Some(rx),
+            state.clone(),
+            notifier,
+            1,
+            cancel.clone(),
+            Duration::from_secs(5),
+        ));
+        sink.partial(Some("The branch"));
+        wait_until(|| state.lock().unwrap().preview.is_some()).await;
+        sink.enqueue(42, "The branch".into());
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.segments[0].text, "La rama");
+            assert_eq!(
+                inner.metrics.preview_usage,
+                UsageMetrics {
+                    input_tokens: 21,
+                    output_tokens: 6,
+                    reports: 1,
+                }
+            );
+            assert_eq!(inner.metrics.final_usage, UsageMetrics::default());
+            assert_eq!(inner.metrics.preview_requests, 1);
+            assert_eq!(inner.metrics.final_requests, 0);
+            assert_eq!(inner.metrics.completed, 1);
+        }
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn translation_usage_aggregates_across_stops_and_resets_on_clear_without_stale_counts() {
+        let mut state = TranslationState::default();
+        state.start_session(1, true);
+        let usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+        };
+        assert!(state.apply_result(1, 1, "uno".into(), 10, Some(usage)));
+        let epoch = state.preview_epoch;
+        assert!(state.apply_preview_result(1, epoch, "draft", "borrador".into(), Some(usage)));
+        assert_eq!(
+            state.metrics.final_usage,
+            UsageMetrics {
+                input_tokens: 10,
+                output_tokens: 4,
+                reports: 1,
+            }
+        );
+        assert_eq!(
+            state.metrics.preview_usage,
+            UsageMetrics {
+                input_tokens: 10,
+                output_tokens: 4,
+                reports: 1,
+            }
+        );
+        assert!(state.stop(1));
+        state.start_session(2, true);
+        let restarted = state.metrics;
+        assert_eq!(restarted.final_usage.reports, 1);
+        assert_eq!(restarted.preview_usage.reports, 1);
+        let more = TokenUsage {
+            input_tokens: 3,
+            output_tokens: 2,
+        };
+        assert!(!state.apply_result(1, 2, "viejo".into(), 10, Some(more)));
+        assert!(!state.apply_preview_result(
+            1,
+            state.preview_epoch,
+            "old draft",
+            "viejo".into(),
+            Some(more)
+        ));
+        assert_eq!(state.metrics, restarted);
+        assert!(state.apply_result(2, 3, "dos".into(), 20, Some(more)));
+        assert_eq!(
+            state.metrics.final_usage,
+            UsageMetrics {
+                input_tokens: 13,
+                output_tokens: 6,
+                reports: 2,
+            }
+        );
+        let stale_epoch = state.preview_epoch;
+        state.clear_conversation(3);
+        assert_eq!(state.metrics, TranslationMetrics::default());
+        assert_eq!(state.phase, TranslationPhase::Active);
+        assert!(!state.apply_result(2, 3, "tarde".into(), 10, Some(more)));
+        assert!(!state.apply_preview_result(
+            2,
+            stale_epoch,
+            "late draft",
+            "tarde".into(),
+            Some(more)
+        ));
+        assert_eq!(state.metrics, TranslationMetrics::default());
+    }
+
     #[test]
     fn clearing_keeps_translation_active_and_rejects_old_finals() {
         let mut state = TranslationState::default();
         state.start_session(1, true);
-        assert!(state.apply_result(1, 1, "Old".into(), 1));
+        assert!(state.apply_result(1, 1, "Old".into(), 1, None));
         state.clear_conversation(3);
         assert!(state.segments.is_empty());
-        assert!(!state.apply_result(1, 2, "Late".into(), 1));
-        assert!(state.apply_result(1, 4, "New".into(), 1));
+        assert!(!state.apply_result(1, 2, "Late".into(), 1, None));
+        assert!(state.apply_result(1, 4, "New".into(), 1, None));
         assert_eq!(state.segments.len(), 1);
     }
 
@@ -1719,7 +2452,14 @@ mod tests {
         }
         sink.enqueue(42, "The branch".into());
         sink.enqueue(42, "The branch".into());
-        assert_eq!(state.lock().unwrap().segments[0].text, "La rama");
+        {
+            let inner = state.lock().unwrap();
+            assert_eq!(inner.segments[0].text, "La rama");
+            assert_eq!(inner.metrics.completed, 1);
+            assert_eq!(inner.metrics.latency_ms_total, 0);
+            assert_eq!(inner.metrics.preview_requests, 0);
+            assert_eq!(inner.metrics.final_requests, 0);
+        }
         assert!(matches!(
             queue.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -1833,13 +2573,13 @@ mod tests {
         let mut inner = state.lock().unwrap();
         inner.start_session(2, true);
         assert_eq!(inner.phase, TranslationPhase::Active);
-        assert!(!inner.apply_result(1, 7, "stale".into(), 10));
+        assert!(!inner.apply_result(1, 7, "stale".into(), 10, None));
         assert!(!inner.fail_terminal(1, TranslationFailure::Malformed.message()));
         assert!(inner.segments.is_empty());
-        assert!(inner.apply_result(2, 8, "fresco".into(), 25));
+        assert!(inner.apply_result(2, 8, "fresco".into(), 25, None));
         assert_eq!(inner.latency_ms, Some(25));
         assert!(inner.stop(2));
-        assert!(!inner.apply_result(2, 9, "late".into(), 30));
+        assert!(!inner.apply_result(2, 9, "late".into(), 30, None));
         assert!(!inner.fail_terminal(2, TranslationFailure::Malformed.message()));
         assert_eq!(inner.segments.len(), 1);
         assert_eq!(inner.phase, TranslationPhase::Off);
@@ -1945,7 +2685,7 @@ mod tests {
         {
             let mut inner = state.lock().unwrap();
             for index in 0..(MAX_SEGMENTS as u64 + 3) {
-                assert!(inner.apply_result(1, index, format!("texto {index}"), index));
+                assert!(inner.apply_result(1, index, format!("texto {index}"), index, None));
             }
             assert_eq!(inner.segments.len(), MAX_SEGMENTS);
             assert_eq!(inner.segments[0].segment_id, 3);
@@ -1989,9 +2729,9 @@ mod tests {
         let state = active_state(1);
         let mut inner = state.lock().unwrap();
         assert_eq!(inner.latency_ms, None);
-        assert!(inner.apply_result(1, 1, "uno".into(), 120));
+        assert!(inner.apply_result(1, 1, "uno".into(), 120, None));
         assert_eq!(inner.latency_ms, Some(120));
-        assert!(!inner.apply_result(1, 2, "   ".into(), 999));
+        assert!(!inner.apply_result(1, 2, "   ".into(), 999, None));
         assert_eq!(inner.latency_ms, Some(120));
         assert_eq!(inner.dropped_segments, 0);
         assert!(inner.add_dropped(1));

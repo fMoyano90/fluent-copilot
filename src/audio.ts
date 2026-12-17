@@ -63,11 +63,22 @@ export interface Transcript {
   reconnects: number;
   dropped_frames: number;
   latency_ms: number | null;
+  metrics?: {
+    audio_ms: number;
+    final_count: number;
+    final_lag_ms_total: number;
+  };
 }
 
 export interface TranslatedSegment {
   segment_id: number;
   text: string;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  reports: number;
 }
 
 export interface Translation {
@@ -79,6 +90,14 @@ export interface Translation {
   error: string | null;
   dropped_segments: number;
   latency_ms: number | null;
+  metrics?: {
+    final_requests: number;
+    preview_requests: number;
+    completed: number;
+    latency_ms_total: number;
+    final_usage?: TokenUsage;
+    preview_usage?: TokenUsage;
+  };
 }
 
 export interface SourceStatus {
@@ -162,6 +181,31 @@ export async function microphoneInputs(): Promise<Inputs> {
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+function isUsage(value: unknown): value is TokenUsage {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const u = value as Record<string, unknown>;
+  return isCount(u.input_tokens) && isCount(u.output_tokens) && isCount(u.reports);
+}
+
+const addCount = (a: number, b: number) =>
+  b > Number.MAX_SAFE_INTEGER - a ? Number.MAX_SAFE_INTEGER : a + b;
+
+export function addTokenUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    input_tokens: addCount(a.input_tokens, b.input_tokens),
+    output_tokens: addCount(a.output_tokens, b.output_tokens),
+    reports: addCount(a.reports, b.reports),
+  };
+}
+
+export function aggregateTokenUsage(
+  usages: readonly (TokenUsage | undefined)[],
+): TokenUsage | undefined {
+  const present = usages.filter((usage): usage is TokenUsage => usage !== undefined);
+  if (present.length === 0) return undefined;
+  return present.reduce(addTokenUsage, { input_tokens: 0, output_tokens: 0, reports: 0 });
+}
+
 function isMeter(value: unknown): value is Meter {
   if (!value || typeof value !== "object") return false;
   const m = value as Record<string, unknown>;
@@ -193,6 +237,12 @@ function isSegment(value: unknown): value is FinalSegment {
   );
 }
 
+function isTranscriptMetrics(value: unknown): value is NonNullable<Transcript["metrics"]> {
+  if (!value || typeof value !== "object") return false;
+  const m = value as Record<string, unknown>;
+  return isCount(m.audio_ms) && isCount(m.final_count) && isCount(m.final_lag_ms_total);
+}
+
 function isTranscript(value: unknown): value is Transcript {
   if (!value || typeof value !== "object") return false;
   const t = value as Record<string, unknown>;
@@ -208,7 +258,8 @@ function isTranscript(value: unknown): value is Transcript {
     (t.error === null || typeof t.error === "string") &&
     isCount(t.reconnects) &&
     isCount(t.dropped_frames) &&
-    (t.latency_ms === null || isCount(t.latency_ms))
+    (t.latency_ms === null || isCount(t.latency_ms)) &&
+    (t.metrics === undefined || isTranscriptMetrics(t.metrics))
   );
 }
 
@@ -216,6 +267,19 @@ function isTranslatedSegment(value: unknown): value is TranslatedSegment {
   if (!value || typeof value !== "object") return false;
   const s = value as Record<string, unknown>;
   return isCount(s.segment_id) && typeof s.text === "string";
+}
+
+function isTranslationMetrics(value: unknown): value is NonNullable<Translation["metrics"]> {
+  if (!value || typeof value !== "object") return false;
+  const m = value as Record<string, unknown>;
+  return (
+    isCount(m.final_requests) &&
+    isCount(m.preview_requests) &&
+    isCount(m.completed) &&
+    isCount(m.latency_ms_total) &&
+    (m.final_usage === undefined || isUsage(m.final_usage)) &&
+    (m.preview_usage === undefined || isUsage(m.preview_usage))
+  );
 }
 
 function isTranslation(value: unknown): value is Translation {
@@ -231,7 +295,8 @@ function isTranslation(value: unknown): value is Translation {
     t.segments.every(isTranslatedSegment) &&
     (t.error === null || typeof t.error === "string") &&
     isCount(t.dropped_segments) &&
-    (t.latency_ms === null || isCount(t.latency_ms))
+    (t.latency_ms === null || isCount(t.latency_ms)) &&
+    (t.metrics === undefined || isTranslationMetrics(t.metrics))
   );
 }
 
@@ -322,16 +387,30 @@ export function watchAudio(onReading: (sources: Sources | null) => void): () => 
   };
 }
 
+function latestTranscription(current: Transcript, next: Transcript): Transcript {
+  if (next.sequence > current.sequence) return next;
+  if (
+    next.sequence < current.sequence ||
+    next.session !== current.session ||
+    !current.metrics ||
+    !next.metrics ||
+    Math.round(next.metrics.audio_ms / 1000) <= Math.round(current.metrics.audio_ms / 1000)
+  ) {
+    return current;
+  }
+  return {
+    ...current,
+    metrics: { ...current.metrics, audio_ms: next.metrics.audio_ms },
+  };
+}
+
 export function latestSources(previous: Sources | undefined, incoming: Sources): Sources {
   if (!previous) return incoming;
   function latest(current: SourceStatus, next: SourceStatus) {
     if (next.meter.session > current.meter.session) return next;
     if (next.meter.session < current.meter.session) return current;
     const meter = next.meter.sequence > current.meter.sequence ? next.meter : current.meter;
-    const transcription =
-      next.transcription.sequence > current.transcription.sequence
-        ? next.transcription
-        : current.transcription;
+    const transcription = latestTranscription(current.transcription, next.transcription);
     const translation =
       next.translation.sequence > current.translation.sequence
         ? next.translation

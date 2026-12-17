@@ -791,7 +791,7 @@ test("editing session context cancels a pending reply and ignores its late resul
 
 // FC-041 auto suggestions. The production renders an accessible checkbox named
 // "Sugerencias automáticas" (aria-label or wrapping label) in the suggestions
-// panel. It observes only NEW system finals, debounces 800 ms, and reports the
+// panel. It observes only NEW system finals, debounces 350 ms, and reports the
 // measured latency in milliseconds in the panel after a successful reply.
 function autoSuggestions(): HTMLInputElement {
   const box = Array.from(
@@ -1000,7 +1000,7 @@ test("only a new trimmed system question triggers after the debounce", async () 
       emit([idle, listeningStatus(4, [finalQuestion(3, "  What's next?  ")])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(799);
+      await vi.advanceTimersByTimeAsync(349);
     });
     expect(requestCalls()).toHaveLength(0);
     await act(async () => {
@@ -1027,13 +1027,13 @@ test("the latest question wins and repeats or late translations do not duplicate
       emit([idle, listeningStatus(2, [finalQuestion(1, "First question?")])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(500);
+      await vi.advanceTimersByTimeAsync(200);
     });
     await act(async () =>
       emit([idle, listeningStatus(3, [finalQuestion(2, "Second question?")])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(799);
+      await vi.advanceTimersByTimeAsync(349);
     });
     expect(requestCalls()).toHaveLength(0);
     await act(async () => {
@@ -1067,7 +1067,7 @@ test("a new mic line during the debounce neither cancels nor restarts it", async
     emit([idle, listeningStatus(2, [finalQuestion(1, "System question?")])]),
   );
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(400);
+    await vi.advanceTimersByTimeAsync(349);
   });
   await act(async () =>
     emit([
@@ -1076,7 +1076,7 @@ test("a new mic line during the debounce neither cancels nor restarts it", async
     ]),
   );
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(400);
+    await vi.advanceTimersByTimeAsync(1);
   });
   expect(requestCalls()).toHaveLength(1);
   expect(requestCalls()[0][1]).toEqual(
@@ -1096,7 +1096,7 @@ test("auto reply carries the session context and profile consent", async () => {
       emit([idle, listeningStatus(2, [finalQuestion(1, "What's next?")])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(invoke).toHaveBeenCalledWith("request_assistance", {
       requestId: expect.any(Number),
@@ -1155,7 +1155,7 @@ test("an in-flight auto reply is cancelled on manual edit and its late result is
       emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(invoke).toHaveBeenCalledWith(
       "request_assistance",
@@ -1186,7 +1186,7 @@ test("a failed auto suggestion turns itself off", async () => {
       emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(autoSuggestions().checked).toBe(false);
     expect(document.querySelector("#suggestions [role=alert]")?.textContent).toContain(
@@ -1197,7 +1197,7 @@ test("a failed auto suggestion turns itself off", async () => {
   }
 });
 
-test("a successful auto suggestion reports latency including the 800 ms debounce", async () => {
+test("a successful auto suggestion reports latency including the 350 ms debounce", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   let finish!: (value: unknown) => void;
   const pending = new Promise<unknown>((resolve) => {
@@ -1213,14 +1213,14 @@ test("a successful auto suggestion reports latency including the 800 ms debounce
     emit([idle, listeningStatus(2, [finalQuestion(1, "Auto question?")])]),
   );
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(800);
+    await vi.advanceTimersByTimeAsync(350);
   });
   expect(invoke).toHaveBeenCalledWith("request_assistance", expect.anything());
   await act(async () =>
     finish({ kind: "reply", english: "Auto answer", spanish: "Respuesta" }),
   );
   const indicator = document.querySelector("#suggestions .auto-indicator")?.textContent ?? "";
-  expect(Number(indicator.match(/\d+/)?.[0])).toBeGreaterThanOrEqual(800);
+  expect(Number(indicator.match(/\d+/)?.[0])).toBeGreaterThanOrEqual(350);
 });
 
 const loseStateScenarios = [
@@ -1276,7 +1276,7 @@ test.each(loseStateScenarios)(
 );
 
 // FC-042 automatic suggestions may carry prior conversation turns. Only the
-// existing automatic checkbox and its 800 ms debounce trigger requests; the
+// existing automatic checkbox and its 350 ms debounce trigger requests; the
 // microphone needs a separate opt-in and its turns are limited to what happened
 // after consent, oldest first, newest 10 turns within 3000 raw code points.
 const baselineQuestion = finalTurn(10, "Old baseline question?", 10_000);
@@ -1324,7 +1324,7 @@ test("enabling microphone consent never backfills earlier finals", async () => {
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(invoke).toHaveBeenCalledWith("request_assistance", {
       requestId: expect.any(Number),
@@ -1355,7 +1355,7 @@ test("microphone consent adds prior finals oldest first without the question or 
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(invoke).toHaveBeenCalledWith("request_assistance", {
       requestId: expect.any(Number),
@@ -1387,7 +1387,7 @@ test("without microphone consent the request carries system turns only", async (
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(invoke).toHaveBeenCalledWith("request_assistance", {
       requestId: expect.any(Number),
@@ -1413,7 +1413,7 @@ test("microphone speech after the question never enters the debounced request", 
       emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion, nextQuestion])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(300);
     });
     await act(async () =>
       emit([
@@ -1422,7 +1422,7 @@ test("microphone speech after the question never enters the debounced request", 
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(50);
     });
     expect(requestCalls()).toHaveLength(1);
     expect(requestCalls()[0][1]).toEqual(
@@ -1450,7 +1450,7 @@ test("revoking microphone consent cancels the scheduled automatic request", asyn
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(300);
     });
     await act(async () => micBox().click());
     expect(micBox().checked).toBe(false);
@@ -1475,7 +1475,7 @@ test("a microphone restart cancels automatic work that would carry microphone tu
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(300);
     });
     await act(async () =>
       emit([newSession(2, "listening"), listeningStatus(3, [baselineQuestion, nextQuestion])]),
@@ -1500,13 +1500,13 @@ test("a microphone restart without microphone consent keeps the system question"
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(300);
     });
     await act(async () =>
       emit([newSession(2, "listening"), listeningStatus(3, [baselineQuestion, nextQuestion])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(50);
     });
     expect(invoke).toHaveBeenCalledWith("request_assistance", {
       requestId: expect.any(Number),
@@ -1552,7 +1552,7 @@ test("turning auto suggestions off resets microphone consent and re-baselines hi
       emit([listeningStatus(3, [okay]), listeningStatus(3, [baselineQuestion, nextQuestion])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(invoke).toHaveBeenCalledWith("request_assistance", {
       requestId: expect.any(Number),
@@ -1574,7 +1574,7 @@ test("a microphone reconnect in the same session cancels pending work and drops 
       emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion, nextQuestion])]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(300);
     });
     const reconnected = listeningStatus(3, [okay]);
     await act(async () =>
@@ -1597,10 +1597,366 @@ test("a microphone reconnect in the same session cancels pending work and drops 
       ]),
     );
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(800);
+      await vi.advanceTimersByTimeAsync(350);
     });
     expect(requestCalls()).toHaveLength(1);
     expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+function sessionPerformance() {
+  const details = document.querySelector<HTMLDetailsElement>(
+    "dialog details.session-performance",
+  );
+  if (!details) throw new Error("Missing 'Rendimiento de la sesión' details");
+  return details;
+}
+
+async function openPerformance() {
+  if (!document.querySelector("dialog[open]")) {
+    const trigger = document.querySelector<HTMLButtonElement>(".session-state");
+    if (!trigger) throw new Error("Missing capture dialog trigger");
+    await act(async () => trigger.click());
+  }
+  return sessionPerformance();
+}
+
+function performanceText() {
+  return sessionPerformance().textContent ?? "";
+}
+
+function sourcePerformance(name: string) {
+  const section = Array.from(
+    sessionPerformance().querySelectorAll<HTMLElement>(".performance-source"),
+  ).find((item) => item.querySelector("h4")?.textContent === name);
+  if (!section) throw new Error(`Missing performance source: ${name}`);
+  return section;
+}
+
+function metric(label: string, source?: "Micrófono" | "Audio del sistema") {
+  const root = source ? sourcePerformance(source) : sessionPerformance();
+  const item = Array.from(root.querySelectorAll("li")).find((li) =>
+    li.textContent?.startsWith(label),
+  );
+  if (!item) throw new Error(`Missing performance metric: ${label}`);
+  return item.textContent ?? "";
+}
+
+function timing(label: string) {
+  const match = metric(label).match(/intentos: (\d+) · promedio: (.+?) · éxitos: (\d+)/);
+  if (!match) throw new Error(`Missing performance timing: ${label}`);
+  return { attempts: Number(match[1]), average: match[2], successes: Number(match[3]) };
+}
+
+function measured(
+  status: audio.SourceStatus,
+  transcription?: NonNullable<audio.Transcript["metrics"]>,
+  translation?: NonNullable<audio.Translation["metrics"]>,
+): audio.SourceStatus {
+  return {
+    ...status,
+    transcription: {
+      ...status.transcription,
+      ...(transcription ? { metrics: transcription } : {}),
+    },
+    translation: {
+      ...status.translation,
+      ...(translation ? { metrics: translation } : {}),
+    },
+  };
+}
+
+test("session performance mounts collapsed in the open dialog after sources and shows metrics", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  expect(document.querySelector("dialog details.session-performance")).toBeNull();
+  const details = await openPerformance();
+  expect(details.open).toBe(false);
+  expect(details.querySelector("summary")?.textContent).toBe("Rendimiento de la sesión");
+  const sourceSections = Array.from(document.querySelectorAll("dialog .source"));
+  expect(sourceSections).toHaveLength(2);
+  expect(
+    sourceSections.every(
+      (source) => source.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ),
+  ).toBe(true);
+  expect(performanceText()).toContain("no facturación");
+  expect(metric("Deepgram · audio enviado", "Micrófono")).toContain("–");
+  expect(timing("Respuesta manual")).toEqual({ attempts: 0, average: "–", successes: 0 });
+
+  const mic = measured(
+    {
+      ...idle,
+      transcription: { ...idle.transcription, latency_ms: 321 },
+      translation: { ...idle.translation, latency_ms: 654 },
+    },
+    { audio_ms: 125000, final_count: 3, final_lag_ms_total: 900 },
+    { final_requests: 2, preview_requests: 5, completed: 2, latency_ms_total: 1500 },
+  );
+  const systemNoSamples = measured(
+    {
+      ...idle,
+      meter: { ...idle.meter, phase: "running", sequence: 2 },
+      transcription: { ...idle.transcription, phase: "listening", sequence: 2 },
+      translation: { ...idle.translation, phase: "active", sequence: 2 },
+    },
+    { audio_ms: 0, final_count: 0, final_lag_ms_total: 0 },
+    { final_requests: 0, preview_requests: 0, completed: 0, latency_ms_total: 0 },
+  );
+  await act(async () => emit([mic, systemNoSamples]));
+  expect(metric("Deepgram · audio enviado", "Micrófono")).toContain("2 min 5 s");
+  expect(metric("Deepgram · finalización estimada", "Micrófono")).toContain("300 ms · muestras: 3");
+  expect(metric("Traducción final", "Micrófono")).toContain("750 ms · completadas: 2");
+  expect(metric("Intentos de traducción", "Micrófono")).toContain("finales 2 · borradores 5");
+  const micSource = document.querySelectorAll(".source")[0]?.textContent ?? "";
+  expect(micSource).toContain("STT parcial: 321 ms");
+  expect(micSource).toContain("Traducción: 654 ms");
+
+  const system = "Audio del sistema" as const;
+  expect(metric("Deepgram · audio enviado", system)).toContain("0 s");
+  expect(metric("Deepgram · audio enviado", system)).not.toContain("–");
+  expect(metric("Deepgram · finalización estimada", system)).toContain("– · muestras: 0");
+  expect(metric("Traducción final", system)).toContain("– · completadas: 0");
+  expect(metric("Intentos de traducción", system)).toContain("finales 0 · borradores 0");
+
+  const systemZero = measured(
+    {
+      ...systemNoSamples,
+      meter: { ...systemNoSamples.meter, sequence: 3 },
+      transcription: { ...systemNoSamples.transcription, sequence: 3 },
+      translation: { ...systemNoSamples.translation, sequence: 3 },
+    },
+    { audio_ms: 0, final_count: 1, final_lag_ms_total: 0 },
+    { final_requests: 0, preview_requests: 0, completed: 1, latency_ms_total: 0 },
+  );
+  await act(async () => emit([mic, systemZero]));
+  expect(metric("Deepgram · finalización estimada", system)).toContain("0 ms · muestras: 1");
+  expect(metric("Traducción final", system)).toContain("0 ms · completadas: 1");
+
+  const beforeRepeat = performanceText();
+  await act(async () => emit([mic, systemZero]));
+  await act(async () => emit([mic, systemZero]));
+  expect(performanceText()).toBe(beforeRepeat);
+  await click("Volver a Live Session");
+  expect(document.querySelector("dialog details.session-performance")).toBeNull();
+});
+
+test("session performance separates manual, automatic and idea/draft timings", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    interface PendingRequest {
+      action: string;
+      resolve: (value: unknown) => void;
+      reject: (error: unknown) => void;
+    }
+    const requests: PendingRequest[] = [];
+    vi.mocked(invoke).mockImplementation((name, args) => {
+      if (name === "cancel_assistance") return Promise.resolve(null);
+      if (name === "request_assistance") {
+        const action = (args as { action: string }).action;
+        return new Promise<unknown>((resolve, reject) => {
+          requests.push({ action, resolve, reject });
+        });
+      }
+      return Promise.resolve(null);
+    });
+    await act(async () => root.render(<Screen />));
+    await openPerformance();
+
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+    await click("Sugerir respuesta");
+    expect(requests.map(({ action }) => action)).toEqual(["reply"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    await act(async () =>
+      requests[0].resolve({ kind: "reply", english: "Answer", spanish: "Respuesta" }),
+    );
+    expect(timing("Respuesta manual")).toEqual({ attempts: 1, average: "250 ms", successes: 1 });
+    expect(timing("Respuesta automática")).toEqual({ attempts: 0, average: "–", successes: 0 });
+    expect(timing("Traducir/Redactar")).toEqual({ attempts: 0, average: "–", successes: 0 });
+
+    await act(async () => typeInto(document.querySelector(".composer input"), "Hola"));
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>(".composer [type=submit]")?.click(),
+    );
+    expect(requests[1]?.action).toBe("idea");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => requests[1].resolve({ kind: "idea", english: "Hello" }));
+    await click("Redactar");
+    await act(async () => typeInto(document.querySelector(".composer input"), "Saludo"));
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>(".composer [type=submit]")?.click(),
+    );
+    expect(requests[2]?.action).toBe("draft");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => requests[2].resolve({ kind: "idea", english: "Greeting" }));
+    expect(timing("Traducir/Redactar")).toEqual({ attempts: 2, average: "200 ms", successes: 2 });
+    expect(timing("Respuesta manual")).toEqual({ attempts: 1, average: "250 ms", successes: 1 });
+
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Retry question"));
+    await click("Sugerir respuesta");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    await act(async () => requests[3].reject("OpenAI rate limit reached. Retry later."));
+    expect(timing("Respuesta manual")).toEqual({ attempts: 2, average: "250 ms", successes: 1 });
+
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Canceled question"));
+    await click("Sugerir respuesta");
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Edited question"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    await act(async () =>
+      requests[4].resolve({ kind: "reply", english: "Stale", spanish: "Viejo" }),
+    );
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+    expect(timing("Respuesta manual")).toEqual({ attempts: 3, average: "250 ms", successes: 1 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("automatic assistance timing excludes debounce while its indicator includes wait", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    let finish!: (value: unknown) => void;
+    const pending = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(invoke).mockImplementation((name) =>
+      name === "request_assistance" ? pending : Promise.resolve(null),
+    );
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () => emit([idle, listeningStatus(2, [finalQuestion(1, "First auto?")])]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => emit([idle, listeningStatus(3, [finalQuestion(2, "Statement.")])]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(900);
+    });
+    expect(requestCalls()).toHaveLength(0);
+    await openPerformance();
+    expect(timing("Respuesta automática")).toEqual({ attempts: 0, average: "–", successes: 0 });
+
+    await act(async () => emit([idle, listeningStatus(4, [finalQuestion(3, "Auto question?")])]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    await act(async () => finish({ kind: "reply", english: "Auto answer", spanish: "Respuesta" }));
+    expect(document.querySelector("#suggestions .auto-indicator")?.textContent).toContain("650 ms");
+    expect(timing("Respuesta automática")).toEqual({ attempts: 1, average: "300 ms", successes: 1 });
+    expect(timing("Respuesta manual")).toEqual({ attempts: 0, average: "–", successes: 0 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("new session resets assistance and translation usage aggregates through the existing session key", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    let finish!: (value: unknown) => void;
+    const pending = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(invoke).mockImplementation((name) => {
+      if (name === "request_assistance") return pending;
+      if (name === "reset_session") {
+        return Promise.resolve(
+          (["mic", "system"] as const).map((source) => ({
+            ...idle,
+            source,
+            meter: { ...idle.meter, sequence: 3 },
+            transcription: { ...idle.transcription, sequence: 3 },
+            translation: { ...idle.translation, sequence: 3 },
+          })),
+        );
+      }
+      return Promise.resolve(null);
+    });
+    await act(async () => root.render(<Screen />));
+    await openPerformance();
+    const usageTranslation = {
+      final_usage: { input_tokens: 40, output_tokens: 10, reports: 1 },
+      preview_usage: { input_tokens: 20, output_tokens: 5, reports: 2 },
+    };
+    await act(async () =>
+      emit([
+        measured(
+          {
+            ...idle,
+            meter: { ...idle.meter, sequence: 2 },
+            transcription: { ...idle.transcription, sequence: 2 },
+            translation: { ...idle.translation, sequence: 2 },
+          },
+          undefined,
+          {
+            final_requests: 1,
+            preview_requests: 2,
+            completed: 1,
+            latency_ms_total: 420,
+            ...usageTranslation,
+          },
+        ),
+        idle,
+      ]),
+    );
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
+    await click("Sugerir respuesta");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(420);
+    });
+    await act(async () =>
+      finish({
+        kind: "reply",
+        english: "Answer",
+        spanish: "Respuesta",
+        usage: { input_tokens: 100, output_tokens: 20 },
+      }),
+    );
+    expect(timing("Respuesta manual")).toEqual({ attempts: 1, average: "420 ms", successes: 1 });
+    expect(metric("Respuesta manual")).toContain(
+      "tokens: entrada 100 · salida 20 · reportes 1",
+    );
+    expect(metric("OpenAI · finales", "Micrófono")).toContain(
+      "entrada 40 · salida 10 · reportes 1",
+    );
+    expect(metric("OpenAI · borradores", "Micrófono")).toContain(
+      "entrada 20 · salida 5 · reportes 2",
+    );
+    expect(metric("Total reportado")).toContain("entrada 160 · salida 35 · reportes 4");
+
+    await click("Nueva sesión");
+    await click("Limpiar y continuar");
+    expect(invoke).toHaveBeenCalledWith("reset_session");
+    await openPerformance();
+    expect(timing("Respuesta manual")).toEqual({ attempts: 0, average: "–", successes: 0 });
+    expect(timing("Respuesta automática")).toEqual({ attempts: 0, average: "–", successes: 0 });
+    expect(timing("Traducir/Redactar")).toEqual({ attempts: 0, average: "–", successes: 0 });
+    expect(metric("Respuesta manual")).toContain("tokens: entrada – · salida – · reportes 0");
+    expect(metric("OpenAI · finales", "Micrófono")).toContain(
+      "entrada – · salida – · reportes –",
+    );
+    expect(metric("OpenAI · borradores", "Micrófono")).toContain(
+      "entrada – · salida – · reportes –",
+    );
+    expect(metric("Total reportado")).toContain("entrada – · salida – · reportes 0");
+    expect(performanceText()).not.toContain("160");
+    expect(metric("Deepgram · audio enviado", "Micrófono")).toContain("–");
   } finally {
     vi.useRealTimers();
   }

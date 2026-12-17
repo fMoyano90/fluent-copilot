@@ -10,12 +10,19 @@ import {
   cancelAssistance,
   contextFromSegments,
   createAssistanceTracker,
+  emptyAssistanceTimings,
   finishAssistanceRequest,
   generateRequestId,
   maxSessionContext,
   parseAssistanceIdea,
   parseAssistanceReply,
+  recordAssistanceAttempt,
+  recordAssistanceSuccess,
   requestAssistance,
+  type AssistanceAction,
+  type AssistanceObserver,
+  type AssistanceTracker,
+  type AssistanceUsage,
   type RequestIdEntropy,
   validateAssistanceInput,
   validateSessionContext,
@@ -38,6 +45,48 @@ function controlledEntropy(ids: number[]): RequestIdEntropy {
     index += 1;
     words[1] = id % 0x100000000;
     words[0] = (id - words[1]) / 0x100000000;
+  };
+}
+
+function requestWith(
+  tracker: AssistanceTracker,
+  action: AssistanceAction,
+  text: string,
+  id: number,
+  observer?: AssistanceObserver,
+) {
+  return requestAssistance(
+    tracker,
+    action,
+    text,
+    controlledEntropy([id]),
+    false,
+    "",
+    undefined,
+    observer,
+  );
+}
+
+async function requestResolved(
+  tracker: AssistanceTracker,
+  action: AssistanceAction,
+  response: unknown,
+  id: number,
+  observer?: AssistanceObserver,
+) {
+  vi.mocked(invoke).mockResolvedValueOnce(response);
+  return requestWith(tracker, action, "Synthetic request.", id, observer);
+}
+
+function recordingObserver() {
+  const successes: { elapsedMs: number; usage?: AssistanceUsage }[] = [];
+  return {
+    successes,
+    observer: {
+      onRequest: vi.fn(),
+      onSuccess: (elapsedMs: number, usage?: AssistanceUsage) =>
+        successes.push({ elapsedMs, usage }),
+    },
   };
 }
 
@@ -234,6 +283,230 @@ test("both flows send only explicit request id, action and text and validate min
   expect(malformed).toEqual({ current: true, error: assistanceErrors.invalidResponse });
 });
 
+test("validates optional usage sibling and keeps it out of results", async () => {
+  vi.mocked(invoke).mockReset();
+  const usage = { input_tokens: 12, output_tokens: 3 };
+  const valid = [
+    {
+      action: "reply" as const,
+      response: {
+        kind: "reply",
+        english: " Synthetic reply. ",
+        spanish: " Respuesta sintética. ",
+        usage,
+      },
+      result: { kind: "reply", english: "Synthetic reply.", spanish: "Respuesta sintética." },
+      expectedUsage: usage,
+    },
+    {
+      action: "idea" as const,
+      response: {
+        kind: "idea",
+        english: " Synthetic. ",
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+      result: { kind: "idea", english: "Synthetic." },
+      expectedUsage: { input_tokens: 0, output_tokens: 0 },
+    },
+    {
+      action: "reply" as const,
+      response: { kind: "reply", english: "Legacy.", spanish: "Legado." },
+      result: { kind: "reply", english: "Legacy.", spanish: "Legado." },
+      expectedUsage: undefined,
+    },
+    {
+      action: "idea" as const,
+      response: {
+        kind: "idea",
+        english: "Maximum.",
+        usage: { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: Number.MAX_SAFE_INTEGER },
+      },
+      result: { kind: "idea", english: "Maximum." },
+      expectedUsage: {
+        input_tokens: Number.MAX_SAFE_INTEGER,
+        output_tokens: Number.MAX_SAFE_INTEGER,
+      },
+    },
+  ];
+  const tracker = createAssistanceTracker();
+  const { successes, observer } = recordingObserver();
+  for (const [index, item] of valid.entries()) {
+    const parse = item.action === "reply" ? parseAssistanceReply : parseAssistanceIdea;
+    expect(parse(item.response)).toEqual(item.result);
+    const outcome = await requestResolved(
+      tracker,
+      item.action,
+      item.response,
+      8101 + index,
+      observer,
+    );
+    expect(outcome).toEqual({ current: true, result: item.result });
+    expect(Object.keys(outcome.result ?? {}).sort()).toEqual(Object.keys(item.result).sort());
+    expect(successes[index]?.usage).toEqual(item.expectedUsage);
+    expect(successes[index]?.elapsedMs).toBeGreaterThanOrEqual(0);
+  }
+  expect(successes).toHaveLength(valid.length);
+
+  const reply = { kind: "reply", english: "Synthetic.", spanish: "Sintético." };
+  const idea = { kind: "idea", english: "Synthetic." };
+  for (const invalidUsage of [
+    null,
+    [],
+    "12",
+    12,
+    {},
+    { input_tokens: 1 },
+    { output_tokens: 1 },
+    { input_tokens: 1, output_tokens: 2, extra: 3 },
+    { input_tokens: -1, output_tokens: 2 },
+    { input_tokens: 1, output_tokens: -1 },
+    { input_tokens: 1.5, output_tokens: 2 },
+    { input_tokens: "1", output_tokens: 2 },
+    { input_tokens: null, output_tokens: 2 },
+    { input_tokens: true, output_tokens: 2 },
+    { input_tokens: Number.MAX_SAFE_INTEGER + 1, output_tokens: 2 },
+    { input_tokens: 1, output_tokens: Number.MAX_SAFE_INTEGER + 1 },
+    { input_tokens: Infinity, output_tokens: 0 },
+    { input_tokens: NaN, output_tokens: 0 },
+  ]) {
+    expect(() => parseAssistanceReply({ ...reply, usage: invalidUsage })).toThrow(
+      assistanceErrors.invalidResponse,
+    );
+    expect(() => parseAssistanceIdea({ ...idea, usage: invalidUsage })).toThrow(
+      assistanceErrors.invalidResponse,
+    );
+  }
+  for (const invalid of [
+    { ...reply, usage, extra: "unrelated" },
+    { ...reply, usage: undefined },
+    { ...idea, usage, extra: "unrelated" },
+    { ...idea, usage: undefined },
+  ]) {
+    expect(() => parseAssistanceReply(invalid)).toThrow(assistanceErrors.invalidResponse);
+    expect(() => parseAssistanceIdea(invalid)).toThrow(assistanceErrors.invalidResponse);
+  }
+
+  const malformed = await requestResolved(
+    tracker,
+    "reply",
+    { ...reply, usage: { input_tokens: 1 } },
+    8109,
+    observer,
+  );
+  expect(malformed).toEqual({ current: true, error: assistanceErrors.invalidResponse });
+  expect(successes).toHaveLength(valid.length);
+});
+
+test("assistance timings aggregate reported usage safely per category", async () => {
+  vi.mocked(invoke).mockReset();
+  const tracker = createAssistanceTracker();
+  const zeroUsage = { input_tokens: 0, output_tokens: 0, reports: 0 };
+  let timings = emptyAssistanceTimings;
+  const observerFor = (key: "manualReply" | "ideaDraft") => ({
+    onRequest: () => {
+      timings = recordAssistanceAttempt(timings, key);
+    },
+    onSuccess: (elapsedMs: number, usage?: AssistanceUsage) => {
+      timings = recordAssistanceSuccess(timings, key, elapsedMs, usage);
+    },
+  });
+  for (const key of ["manualReply", "autoReply", "ideaDraft"] as const) {
+    expect(timings[key].usage).toEqual(zeroUsage);
+  }
+  const cases = [
+    {
+      key: "manualReply" as const,
+      action: "reply" as const,
+      response: {
+        kind: "reply",
+        english: "A",
+        spanish: "B",
+        usage: { input_tokens: 10, output_tokens: 4 },
+      },
+      expected: {
+        attempts: 1,
+        successes: 1,
+        usage: { input_tokens: 10, output_tokens: 4, reports: 1 },
+      },
+    },
+    {
+      key: "manualReply" as const,
+      action: "reply" as const,
+      response: { kind: "reply", english: "Legacy", spanish: "Viejo" },
+      expected: {
+        attempts: 2,
+        successes: 2,
+        usage: { input_tokens: 10, output_tokens: 4, reports: 1 },
+      },
+    },
+    {
+      key: "ideaDraft" as const,
+      action: "idea" as const,
+      response: { kind: "idea", english: "Hola", usage: { input_tokens: 0, output_tokens: 0 } },
+      expected: {
+        attempts: 1,
+        successes: 1,
+        usage: { input_tokens: 0, output_tokens: 0, reports: 1 },
+      },
+    },
+    {
+      key: "ideaDraft" as const,
+      action: "draft" as const,
+      response: { kind: "idea", english: "Hello", usage: { input_tokens: 7, output_tokens: 5 } },
+      expected: {
+        attempts: 2,
+        successes: 2,
+        usage: { input_tokens: 7, output_tokens: 5, reports: 2 },
+      },
+    },
+  ];
+  for (const [index, item] of cases.entries()) {
+    await requestResolved(tracker, item.action, item.response, 8301 + index, observerFor(item.key));
+    expect(timings[item.key]).toMatchObject(item.expected);
+  }
+
+  const malformed = await requestResolved(
+    tracker,
+    "idea",
+    { kind: "idea", english: "Bad", usage: { input_tokens: 3 } },
+    8310,
+    observerFor("ideaDraft"),
+  );
+  expect(malformed).toEqual({ current: true, error: assistanceErrors.invalidResponse });
+  expect(timings.ideaDraft).toMatchObject({
+    attempts: 3,
+    successes: 2,
+    usage: { input_tokens: 7, output_tokens: 5, reports: 2 },
+  });
+
+  // MAX_SAFE_INTEGER + 1 saturates like Rust usage metrics.
+  const saturated = {
+    input_tokens: Number.MAX_SAFE_INTEGER,
+    output_tokens: Number.MAX_SAFE_INTEGER,
+    reports: Number.MAX_SAFE_INTEGER,
+  };
+  timings = {
+    ...emptyAssistanceTimings,
+    manualReply: { ...emptyAssistanceTimings.manualReply, usage: saturated },
+  };
+  await requestResolved(
+    tracker,
+    "reply",
+    {
+      kind: "reply",
+      english: "Overflow",
+      spanish: "Tope",
+      usage: { input_tokens: 1, output_tokens: 1 },
+    },
+    8311,
+    observerFor("manualReply"),
+  );
+  expect(timings.manualReply.usage).toEqual(saturated);
+  for (const key of ["manualReply", "autoReply", "ideaDraft"] as const) {
+    expect(emptyAssistanceTimings[key].usage).toEqual(zeroUsage);
+  }
+});
+
 test("only allowlisted static errors are displayed without echoing raw values", async () => {
   vi.mocked(invoke).mockReset();
   const tracker = createAssistanceTracker();
@@ -279,14 +552,16 @@ test("cancelling or editing invalidates in-flight requests and ignores late resu
   const requestId = 3001;
   const pending = deferred<unknown>();
   const cancelPending = deferred<unknown>();
+  const { successes, observer } = recordingObserver();
   vi.mocked(invoke)
     .mockReturnValueOnce(pending.promise)
     .mockReturnValueOnce(cancelPending.promise);
-  const outcomePromise = requestAssistance(
+  const outcomePromise = requestWith(
     tracker,
     "reply",
     "Synthetic context.",
-    controlledEntropy([requestId]),
+    requestId,
+    observer,
   );
   expect(tracker.active?.action).toBe("reply");
   expect(tracker.active?.requestId).toBe(requestId);
@@ -296,10 +571,12 @@ test("cancelling or editing invalidates in-flight requests and ignores late resu
     kind: "reply",
     english: "Late synthetic reply.",
     spanish: "Tarde.",
+    usage: { input_tokens: 9, output_tokens: 4 },
   });
   await expect(outcomePromise).resolves.toEqual({ current: false });
   cancelPending.resolve(undefined);
   await cancelling;
+  expect(successes).toHaveLength(0);
   expect(tracker.active).toBeNull();
   vi.mocked(invoke).mockClear();
   await cancelAssistance(tracker);
@@ -433,18 +710,21 @@ test("a newer request supersedes an older one and stale completion is rejected",
   const secondId = 5002;
   const first = deferred<unknown>();
   const second = deferred<unknown>();
+  const { successes, observer } = recordingObserver();
   vi.mocked(invoke).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-  const firstOutcome = requestAssistance(
+  const firstOutcome = requestWith(
     tracker,
     "reply",
     "First synthetic context.",
-    controlledEntropy([firstId]),
+    firstId,
+    observer,
   );
-  const secondOutcome = requestAssistance(
+  const secondOutcome = requestWith(
     tracker,
     "idea",
     "Segunda idea sintética.",
-    controlledEntropy([secondId]),
+    secondId,
+    observer,
   );
   expect(invoke).toHaveBeenNthCalledWith(1, "request_assistance", {
     requestId: firstId,
@@ -456,7 +736,11 @@ test("a newer request supersedes an older one and stale completion is rejected",
     action: "idea",
     text: "Segunda idea sintética.",
   });
-  second.resolve({ kind: "idea", english: "New synthetic English." });
+  second.resolve({
+    kind: "idea",
+    english: "New synthetic English.",
+    usage: { input_tokens: 2, output_tokens: 1 },
+  });
   await expect(secondOutcome).resolves.toEqual({
     current: true,
     result: { kind: "idea", english: "New synthetic English." },
@@ -465,8 +749,14 @@ test("a newer request supersedes an older one and stale completion is rejected",
     kind: "reply",
     english: "Stale synthetic reply.",
     spanish: "Tarde.",
+    usage: { input_tokens: 8, output_tokens: 3 },
   });
   await expect(firstOutcome).resolves.toEqual({ current: false });
+  expect(successes).toHaveLength(1);
+  expect(successes[0]).toEqual({
+    elapsedMs: expect.any(Number),
+    usage: { input_tokens: 2, output_tokens: 1 },
+  });
   expect(tracker.active).toBeNull();
 
   const staleTracker = createAssistanceTracker();

@@ -703,6 +703,39 @@ dialog > .primary {
   display: block;
   margin-top: 6px;
 }
+.session-performance {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.session-performance summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--sub);
+}
+.session-performance h3 {
+  margin-top: 10px;
+  font-size: 13px;
+}
+.session-performance h4 {
+  margin: 8px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.session-performance p {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.session-performance ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--sub);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
 .settings {
   display: grid;
   gap: 12px;
