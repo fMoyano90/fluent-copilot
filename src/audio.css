@@ -704,9 +704,6 @@ input:disabled {
   color: #d3cbe9;
 }
 .composer {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
   flex: none;
   display: flex;
   flex-direction: column;

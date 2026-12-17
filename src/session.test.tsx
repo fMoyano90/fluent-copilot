@@ -1019,6 +1019,25 @@ test("new session discards the session context", async () => {
   if (nextDetails) expect(detailsShowsActive(nextDetails)).toBe(false);
 });
 
+test("session context renders directly below the composer and stays collapsed until opened", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  const composer = composerElement();
+  const details = document.querySelector<HTMLDetailsElement>("details.session-context");
+  if (!details) throw new Error("Missing collapsible session context");
+  expect(composer.nextElementSibling).toBe(details);
+  expect(composer.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(details.open).toBe(false);
+  const summary = details.querySelector("summary");
+  const session = sessionField();
+  if (!summary || !session) throw new Error("Missing session context controls");
+  await act(async () => summary.click());
+  expect(details.open).toBe(true);
+  await act(async () => typeInto(session, "Goal"));
+  expect(session.value).toBe("Goal");
+  expect(detailsShowsActive(details)).toBe(true);
+});
+
 test("session context and profile ride with replies plus memory and are omitted from idea and draft", async () => {
   vi.mocked(invoke).mockImplementation(async (name, args) => {
     if (name !== "request_assistance") return null;
