@@ -319,7 +319,7 @@ export function SessionControls({
         </p>
         <p>
           Al iniciar, el audio marcado va a api.deepgram.com (se solicita excluirlo del
-          entrenamiento). Al traducir, solo se envía texto a api.openai.com (gpt-5.4-mini, store:
+          entrenamiento). Al traducir, solo se envía texto a api.openai.com (gpt-5.4-nano, store:
           false). El modo en vivo también envía borradores y puede costar más. Aplican cargos y
           condiciones de retención. La app no guarda grabaciones ni transcripciones.
         </p>

@@ -1,11 +1,13 @@
 use crate::credentials;
 use crate::transcription::{Cancel, wait_cancelled};
-use crate::translation::{MODEL, OpenAi, TranslationFailure};
+use crate::translation::{OpenAi, TranslationFailure};
 use crate::usage::TokenUsage;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
+
+const MODEL: &str = "gpt-5.4-mini";
 
 const MAX_INPUT_CHARS: usize = 4096;
 const MAX_SESSION_CONTEXT_CHARS: usize = 2048;
@@ -265,6 +267,17 @@ fn validate_recent_conversation(
     Ok(Some(conversation))
 }
 
+#[derive(Serialize)]
+struct ReplyInput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_context: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_conversation: Option<&'a [RecentTurn]>,
+    conversation: &'a str,
+}
+
 fn request_json(
     action: AssistanceAction,
     text: &str,
@@ -290,18 +303,15 @@ fn request_json(
         let profile = profile.filter(|text| !text.trim().is_empty());
         let session_context = session_context.filter(|text| !text.trim().is_empty());
         if profile.is_some() || session_context.is_some() || recent_conversation.is_some() {
-            let mut data = serde_json::json!({ "conversation": input });
-            if let Some(profile) = profile {
-                data["profile"] = serde_json::Value::String(profile.to_owned());
-            }
-            if let Some(session_context) = session_context {
-                data["session_context"] = serde_json::Value::String(session_context.to_owned());
-            }
-            if let Some(recent_conversation) = recent_conversation {
-                data["recent_conversation"] = serde_json::to_value(&recent_conversation.turns)
-                    .map_err(|_| AssistanceFailure::InvalidInput)?;
-            }
-            body["input"] = serde_json::Value::String(data.to_string());
+            let structured = ReplyInput {
+                profile,
+                session_context,
+                recent_conversation: recent_conversation.map(|recent| recent.turns.as_slice()),
+                conversation: input,
+            };
+            let encoded =
+                serde_json::to_string(&structured).map_err(|_| AssistanceFailure::InvalidInput)?;
+            body["input"] = serde_json::Value::String(encoded);
             let mut guidance = format!("{REPLY_PROMPT}{REPLY_CONTEXT_GUIDANCE}");
             if recent_conversation.is_some() {
                 guidance.push_str(REPLY_THREAD_GUIDANCE);
@@ -2275,5 +2285,34 @@ mod tests {
             ),
             Err(AssistanceFailure::Malformed)
         );
+    }
+
+    #[test]
+    fn reply_input_serializes_stable_prefix_before_changing_question() {
+        let recent = RecentConversation {
+            include_microphone: false,
+            turns: vec![RecentTurn {
+                source: ConversationSource::System,
+                text: "We are migrating to Rust.".into(),
+                speaker: Some(1),
+            }],
+        };
+        let bytes = request_json(
+            AssistanceAction::Reply,
+            "What risk do you see?",
+            Some("Backend engineer"),
+            Some("Architecture review"),
+            Some(&recent),
+        )
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let input = body["input"].as_str().unwrap();
+        let profile_pos = input.find("\"profile\"").unwrap();
+        let session_pos = input.find("\"session_context\"").unwrap();
+        let recent_pos = input.find("\"recent_conversation\"").unwrap();
+        let question_pos = input.find("\"conversation\"").unwrap();
+        assert!(profile_pos < session_pos);
+        assert!(session_pos < recent_pos);
+        assert!(recent_pos < question_pos);
     }
 }
