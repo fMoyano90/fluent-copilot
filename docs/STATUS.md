@@ -1,5 +1,17 @@
 # Project status
 
+## Performance P2 — live translation model, preview gating and cache-friendly reply prefix
+
+**Implemented locally on `feat/performance-p2`; awaiting manual validation.**
+
+- **Live translation model (`src-tauri/src/translation.rs`, `src/SessionControls.tsx`):** Separated live translation onto `gpt-5.4-nano` (`store: false`, `reasoning: { effort: "none" }`, `max_output_tokens: 1024`) while keeping assistance (**Responder**, **Redactar** and **Traducir**) on `gpt-5.4-mini` (`src-tauri/src/assistance.rs`). Updated the capture disclosure to `gpt-5.4-nano` and recorded the change in [ADR 0005](adr/0005-openai-live-translation.md).
+- **Preview gating (`src-tauri/src/translation.rs`):** Live translation previews now require at least 3 words before starting and at least 2 added words before re-translating an extending phrase on the same utterance, while still translating corrections promptly and preserving exact preview promotion.
+- **Cache-friendly reply payload (`src-tauri/src/assistance.rs`):** Structured reply input now serializes from a borrowed `ReplyInput` struct placing static context first (`profile`, `session_context`, `recent_conversation`) and the changing `conversation` question last, avoiding extra clones and preserving the prompt prefix for OpenAI automatic prompt caching.
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0: Biome lint (19 files), 168 frontend tests, TypeScript/Vite build, `cargo fmt --check`, Clippy (`-D warnings`), 143 Rust tests, `cargo check` and native custom-protocol build. Offline tests cover `gpt-5.4-nano` vs `gpt-5.4-mini` model selection, preview minimum-word and word-delta gating (including immediate correction and no retry loop after transient errors or 3 s timeouts on an unchanged partial), and field ordering in `ReplyInput`. No live provider, latency, token-cost, device or GUI checks were run by the agent.
+
+Manual acceptance pending: replay an authorized practice clip with live translation and assistance enabled, inspect **Captura de audio → Rendimiento de la sesión** and compare final translation mean latency, preview request count, reported translation/assistance tokens and Spanish translation quality against the P1 baseline.
+
 ## FC-044 — unified assistance composer
 
 **Merged in PR #13 (`178385b`); maintainer confirmed FC-044 validation.** A follow-up PR (`fix/fc-044-context-below-composer`) moves collapsible **Contexto de sesión** directly below the footer composer and removes sticky positioning from `.composer` so the expanded section is not covered. The footer has one text area and three modes with independent information buttons. **Responder** keeps the question and its transcript anchor separate from the idea shared by **Redactar** and **Traducir**. Enter submits, Shift+Enter inserts a newline. **Contexto de sesión** starts closed; folding it keeps the note available to replies.

@@ -12,10 +12,12 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 pub(crate) const ENDPOINT: &str = "https://api.openai.com/v1/responses";
-pub(crate) const MODEL: &str = "gpt-5.4-mini";
+const TRANSLATION_MODEL: &str = "gpt-5.4-nano";
 pub(crate) const STT_UNAVAILABLE: &str =
     "Translation stopped because transcription is not running.";
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(650);
+const MIN_PREVIEW_WORDS: usize = 3;
+const MIN_PREVIEW_WORD_DELTA: usize = 2;
 const MAX_OUTPUT_TOKENS: u32 = 1024;
 const MAX_INPUT_CHARS: usize = 4096;
 const MAX_TRANSLATION_CHARS: usize = 8192;
@@ -281,7 +283,7 @@ fn request_json(text: &str, language: Language) -> Result<Vec<u8>, TranslationFa
         }
     };
     let body = serde_json::json!({
-        "model": MODEL,
+        "model": TRANSLATION_MODEL,
         "store": false,
         "reasoning": { "effort": "none" },
         "max_output_tokens": MAX_OUTPUT_TOKENS,
@@ -827,6 +829,31 @@ impl TranslationState {
     }
 }
 
+fn should_request_preview(epoch: u64, input: &str, last_sent: Option<(u64, &str)>) -> bool {
+    let words = input.split_whitespace().count();
+    if words < MIN_PREVIEW_WORDS {
+        return false;
+    }
+    let Some((prior_epoch, prior_text)) = last_sent else {
+        return true;
+    };
+    if prior_epoch != epoch {
+        return true;
+    }
+    if input == prior_text {
+        return false;
+    }
+    if extends_phrase(input, prior_text) {
+        words
+            >= prior_text
+                .split_whitespace()
+                .count()
+                .saturating_add(MIN_PREVIEW_WORD_DELTA)
+    } else {
+        true
+    }
+}
+
 async fn run_previews(
     provider: &impl TranslationProvider,
     key: &str,
@@ -836,12 +863,17 @@ async fn run_previews(
     session: u64,
 ) {
     let mut next_start = tokio::time::Instant::now();
+    let mut last_sent: Option<(u64, String)> = None;
     while rx.changed().await.is_ok() {
         tokio::time::sleep_until(next_start).await;
         let Some((epoch, input)) = rx.borrow_and_update().clone() else {
             continue;
         };
-        if input.split_whitespace().nth(1).is_none() {
+        if !should_request_preview(
+            epoch,
+            &input,
+            last_sent.as_ref().map(|(id, text)| (*id, text.as_str())),
+        ) {
             continue;
         }
         {
@@ -887,6 +919,7 @@ async fn run_previews(
             return;
         }
         if let Some(Ok(response)) = result {
+            last_sent = Some((epoch, input.clone()));
             mutate(
                 state,
                 session,
@@ -910,11 +943,16 @@ async fn run_previews(
             );
         }
         // changed() may already have consumed the notification for the newest extension.
-        if rx
-            .borrow()
-            .as_ref()
-            .is_some_and(|(id, text)| *id != epoch || *text != input)
-        {
+        if rx.borrow().as_ref().is_some_and(|(id, text)| {
+            (*id != epoch || *text != input)
+                && should_request_preview(
+                    *id,
+                    text,
+                    last_sent
+                        .as_ref()
+                        .map(|(prior_id, prior)| (*prior_id, prior.as_str())),
+                )
+        }) {
             rx.mark_changed();
         }
     }
@@ -1465,8 +1503,8 @@ mod tests {
                 "store"
             ]
         );
-        assert_eq!(object["model"], MODEL);
-        assert_eq!(MODEL, "gpt-5.4-mini");
+        assert_eq!(object["model"], TRANSLATION_MODEL);
+        assert_eq!(TRANSLATION_MODEL, "gpt-5.4-nano");
         assert_eq!(object["store"], false);
         assert_eq!(object["reasoning"]["effort"], "none");
         assert_eq!(
@@ -1791,9 +1829,9 @@ mod tests {
                 cancel.clone(),
                 Duration::from_secs(5),
             ));
-            sink.partial(Some("Initial draft"));
+            sink.partial(Some("Initial draft text"));
             wait_until(|| sink.previews.as_ref().unwrap().is_closed()).await;
-            sink.partial(Some("Another draft"));
+            sink.partial(Some("Another draft text"));
             sink.enqueue(1, "Final text".into());
             wait_until(|| !state.lock().unwrap().segments.is_empty()).await;
             {
@@ -1831,8 +1869,8 @@ mod tests {
             cancel.clone(),
             Duration::from_secs(5),
         ));
-        sink.partial(Some("Initial draft"));
-        sink.partial(Some("Another draft"));
+        sink.partial(Some("Initial draft text"));
+        sink.partial(Some("Another draft text"));
         wait_until(|| state.lock().unwrap().preview.is_some()).await;
         {
             let inner = state.lock().unwrap();
@@ -1845,7 +1883,7 @@ mod tests {
         {
             let requests = requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].1, "Another draft");
+            assert_eq!(requests[0].1, "Another draft text");
         }
         cancel.cancel();
         task.await.unwrap();
@@ -1956,7 +1994,7 @@ mod tests {
             cancel.clone(),
             Duration::from_secs(5),
         ));
-        sink.partial(Some("Pending draft"));
+        sink.partial(Some("Pending draft text"));
         wait_until(|| !requests.lock().unwrap().is_empty()).await;
         {
             let inner = state.lock().unwrap();
@@ -2244,7 +2282,7 @@ mod tests {
             cancel.clone(),
             Duration::from_secs(5),
         ));
-        sink.partial(Some("Initial draft"));
+        sink.partial(Some("Initial draft text"));
         wait_until(|| state.lock().unwrap().preview.is_some()).await;
         {
             let inner = state.lock().unwrap();
@@ -2316,9 +2354,9 @@ mod tests {
             cancel.clone(),
             Duration::from_secs(5),
         ));
-        sink.partial(Some("The branch"));
+        sink.partial(Some("The branch now"));
         wait_until(|| state.lock().unwrap().preview.is_some()).await;
-        sink.enqueue(42, "The branch".into());
+        sink.enqueue(42, "The branch now".into());
         {
             let inner = state.lock().unwrap();
             assert_eq!(inner.segments[0].text, "La rama");
@@ -2489,11 +2527,11 @@ mod tests {
             cancel.clone(),
             Duration::from_secs(5),
         ));
-        sink.partial(Some("The branch"));
+        sink.partial(Some("The branch now"));
         wait_until(|| state.lock().unwrap().preview.is_some()).await;
-        sink.partial(Some("The brand"));
+        sink.partial(Some("The brand now"));
         assert!(state.lock().unwrap().preview.is_none());
-        sink.enqueue(42, "The brand.".into());
+        sink.enqueue(42, "The brand now.".into());
         wait_until(|| !state.lock().unwrap().segments.is_empty()).await;
         assert_eq!(state.lock().unwrap().segments[0].text, "La marca");
         cancel.cancel();
@@ -2736,5 +2774,148 @@ mod tests {
         assert_eq!(inner.dropped_segments, 0);
         assert!(inner.add_dropped(1));
         assert_eq!(inner.dropped_segments, 1);
+    }
+
+    #[test]
+    fn preview_gating_requires_minimum_words_and_word_delta_except_corrections() {
+        assert!(!should_request_preview(0, "", None));
+        assert!(!should_request_preview(0, "One", None));
+        assert!(!should_request_preview(0, "Two words", None));
+        assert!(should_request_preview(0, "We can deploy", None));
+        assert!(!should_request_preview(
+            0,
+            "We can deploy",
+            Some((0, "We can deploy"))
+        ));
+        assert!(!should_request_preview(
+            0,
+            "We can deploy it",
+            Some((0, "We can deploy"))
+        ));
+        assert!(should_request_preview(
+            0,
+            "We can deploy it today",
+            Some((0, "We can deploy"))
+        ));
+        assert!(should_request_preview(
+            0,
+            "We cannot deploy",
+            Some((0, "We can deploy"))
+        ));
+        assert!(should_request_preview(
+            1,
+            "We can deploy",
+            Some((0, "We can deploy"))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_previews_skip_short_and_single_word_extensions_until_delta_or_correction() {
+        let state = active_state(1);
+        let notifier = Notifier::default();
+        let cancel = Cancel::default();
+        let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+        let (tx, rx) = watch::channel(None);
+        sink.previews = Some(tx);
+        let provider = FakeProvider::new(vec![
+            FakeReply::Immediate(Ok("Podemos desplegar".into())),
+            FakeReply::Immediate(Ok("Podemos desplegar hoy mismo".into())),
+            FakeReply::Immediate(Ok("No podemos desplegar".into())),
+        ]);
+        let requests = Arc::clone(&provider.requests);
+        let task = tokio::spawn(run_worker(
+            provider,
+            "synthetic".into(),
+            queue,
+            Some(rx),
+            state.clone(),
+            notifier,
+            1,
+            cancel.clone(),
+            Duration::from_secs(5),
+        ));
+        sink.partial(Some("We can"));
+        tokio::task::yield_now().await;
+        tokio::time::advance(PREVIEW_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(requests.lock().unwrap().len(), 0);
+
+        sink.partial(Some("We can deploy"));
+        wait_until(|| requests.lock().unwrap().len() == 1).await;
+        wait_until(|| state.lock().unwrap().preview.as_deref() == Some("Podemos desplegar")).await;
+
+        sink.partial(Some("We can deploy it"));
+        tokio::time::advance(PREVIEW_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        sink.partial(Some("We can deploy it today"));
+        tokio::time::advance(PREVIEW_INTERVAL).await;
+        wait_until(|| requests.lock().unwrap().len() == 2).await;
+        wait_until(|| {
+            state.lock().unwrap().preview.as_deref() == Some("Podemos desplegar hoy mismo")
+        })
+        .await;
+
+        sink.partial(Some("We cannot deploy"));
+        tokio::time::advance(PREVIEW_INTERVAL).await;
+        wait_until(|| requests.lock().unwrap().len() == 3).await;
+        wait_until(|| state.lock().unwrap().preview.as_deref() == Some("No podemos desplegar"))
+            .await;
+
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_previews_do_not_retry_unchanged_partial_after_transient_error_or_timeout() {
+        for first_reply in [
+            FakeReply::Immediate(Err(TranslationFailure::Network)),
+            FakeReply::Pending,
+        ] {
+            let state = active_state(1);
+            let notifier = Notifier::default();
+            let cancel = Cancel::default();
+            let (mut sink, queue) = test_sink(state.clone(), notifier.clone(), cancel.clone(), 1);
+            let (tx, rx) = watch::channel(None);
+            sink.previews = Some(tx);
+            let provider = FakeProvider::new(vec![
+                first_reply,
+                FakeReply::Immediate(Ok("Podemos desplegar hoy".into())),
+            ]);
+            let requests = Arc::clone(&provider.requests);
+            let task = tokio::spawn(run_worker(
+                provider,
+                "synthetic".into(),
+                queue,
+                Some(rx),
+                state.clone(),
+                notifier,
+                1,
+                cancel.clone(),
+                Duration::from_secs(5),
+            ));
+
+            sink.partial(Some("We can deploy"));
+            wait_until(|| requests.lock().unwrap().len() == 1).await;
+            for _ in 0..4 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(state.lock().unwrap().metrics.preview_requests, 1);
+            assert!(state.lock().unwrap().preview.is_none());
+
+            sink.partial(Some("We can deploy today"));
+            tokio::time::advance(PREVIEW_INTERVAL).await;
+            wait_until(|| requests.lock().unwrap().len() == 2).await;
+            wait_until(|| {
+                state.lock().unwrap().preview.as_deref() == Some("Podemos desplegar hoy")
+            })
+            .await;
+
+            cancel.cancel();
+            task.await.unwrap();
+        }
     }
 }

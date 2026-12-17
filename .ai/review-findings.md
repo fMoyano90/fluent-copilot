@@ -17,3 +17,4 @@
 2026-12-17 | PR #12 | A long second system segment put the first final outside the echo window even when both sources finished together | src/session.ts
 2026-12-17 | PR #12 | Counting only turns before the selected question froze the memory counter after new finals and resets | src/LiveSession.tsx
 2026-12-17 | FC-044 | A hidden idea draft blocked automatic questions from appearing in the empty reply field | src/LiveSession.tsx
+2026-12-17 | PR #15 | Dropping the changed-input guard on rx.mark_changed() caused an infinite preview retry loop after transient errors or 3 s timeouts on an unchanged partial | src-tauri/src/translation.rs
