@@ -1,4 +1,10 @@
-import { type Language, type Source, type Sources, translationForSegment } from "./audio";
+import {
+  type FinalSegment,
+  type Language,
+  type Source,
+  type Sources,
+  translationForSegment,
+} from "./audio";
 
 export const sources = ["mic", "system"] as const;
 export const names = { mic: "Micrófono", system: "Audio del sistema" };
@@ -110,26 +116,73 @@ export function conversation(status?: Sources): Line[] {
       playback.push({ ...group[0], text: group.map((turn) => turn.text).join(" ") });
     }
   }
+  const playbackWords = playback.map((line) => ({ line, words: normalizedWords(line.text) }));
+  const pairs = new Map<
+    string,
+    { language: Language; first: number; second: number; duration: number }[]
+  >();
+  const byConnection = new Map<FinalSegment["connection"], FinalSegment[]>();
+  for (const final of status[1].transcription.finals) {
+    const group = byConnection.get(final.connection);
+    if (group) group.push(final);
+    else byConnection.set(final.connection, [final]);
+  }
+  for (const finals of byConnection.values()) {
+    finals.sort((a, b) => a.start_ms - b.start_ms);
+    for (let index = 1; index < finals.length; index++) {
+      const first = finals[index - 1];
+      const second = finals[index];
+      if (Math.abs(second.start_ms - (first.start_ms + first.duration_ms)) > 150) continue;
+      const words = [...normalizedWords(first.text), ...normalizedWords(second.text)];
+      if (words.length < 8) continue;
+      const key = words.join(" ");
+      const candidate = {
+        language: status[1].transcription.language,
+        first: first.captured_at,
+        second: second.captured_at,
+        duration: second.duration_ms,
+      };
+      const candidates = pairs.get(key);
+      if (candidates) candidates.push(candidate);
+      else pairs.set(key, [candidate]);
+    }
+  }
   return lines.filter((line) => {
     if (line.source === "system") return true;
     const words = normalizedWords(line.text);
     if (words.length < 3) return true;
     const windowMs = words.length === 3 ? 1000 : words.length >= 8 ? 2000 : 1500;
-    return !playback.some(
-      (other) =>
+    if (words.length >= 8) {
+      const candidates = pairs.get(words.join(" "));
+      if (
+        candidates?.some(
+          (pair) =>
+            pair.language === line.language &&
+            Math.abs(pair.second - line.time) <= windowMs &&
+            pair.first <= line.time + windowMs &&
+            pair.first >= line.time - windowMs - pair.duration,
+        )
+      ) {
+        return false;
+      }
+    }
+    return !playbackWords.some(
+      ({ line: other, words: otherWords }) =>
         other.language === line.language &&
         Math.abs(other.time - line.time) <= windowMs &&
-        matchesPlayback(words, normalizedWords(other.text)),
+        matchesPlayback(words, otherWords),
     );
   });
 }
 
-// FC-042: optional prior-turn history for automatic replies only. `lines` is the
-// newest-first echo-filtered conversation (already alias-corrected); baselines are
-// the newest segment ids seen when each consent started, so earlier turns are
-// never sent. Stops at the first turn that would exceed 10 turns or 3000 code points.
-export const maxRecentTurns = 10;
-export const maxRecentCharacters = 3000;
+// FC-043: optional prior-turn history for replies. Only typed questions with no
+// anchor pass `questionKey` as undefined; manual Responder and automatic replies
+// carry a key and are anchored before that turn. `lines` is newest-first;
+// baselines are the newest segment ids seen when each consent started. A missing
+// string anchor fails closed. Stops at the first turn exceeding 20 turns or 6000
+// Unicode code points.
+export const maxRecentTurns = 20;
+export const maxRecentCharacters = 6000;
 
 export interface RecentTurn {
   source: Source;
@@ -144,16 +197,24 @@ export interface RecentConversation {
 
 export function recentTurns(
   lines: Line[],
-  questionKey: string,
+  questionKey: string | undefined,
   systemAfter: number,
   micAfter?: number,
 ): RecentTurn[] {
-  const start = lines.findIndex((line) => line.key === questionKey);
+  let candidates: Line[];
+  if (questionKey === undefined) {
+    candidates = lines;
+  } else {
+    const start = lines.findIndex((line) => line.key === questionKey);
+    if (start < 0) return [];
+    candidates = lines.slice(start + 1);
+  }
   const turns: RecentTurn[] = [];
   let budget = maxRecentCharacters;
-  for (const line of start < 0 ? [] : lines.slice(start + 1)) {
+  for (const line of candidates) {
     if (!line.text.trim()) continue;
     const id = Number(line.key.split(":")[2]);
+    if (!Number.isSafeInteger(id)) continue;
     if (line.source === "mic") {
       if (micAfter === undefined || id <= micAfter) continue;
     } else if (id <= systemAfter) continue;

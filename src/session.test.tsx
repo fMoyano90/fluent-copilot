@@ -3,7 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { type AssistanceIdea, assistanceDisclosure, autoSuggestDisclosure } from "./assistance";
+import {
+  type AssistanceIdea,
+  assistanceDisclosure,
+  autoSuggestDisclosure,
+  includeMicDisclosure,
+  memoryDisclosure,
+} from "./assistance";
 import * as audio from "./audio";
 import { LiveSession } from "./LiveSession";
 import { CaptureIndicators } from "./SessionControls";
@@ -254,7 +260,8 @@ test("new session clears the conversation without interrupting either capture", 
   expect(vi.mocked(invoke).mock.calls.some(([name]) => name === "set_capture")).toBe(false);
   await act(async () => emit([running, old]));
   expect(document.body.textContent).not.toContain("Previous");
-  expect(document.querySelector(".counter")?.textContent).toContain("Contexto: 0");
+  expect(document.querySelector(".counter")?.textContent).toContain("Pregunta actual");
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
   expect(document.querySelectorAll(".signal")).toHaveLength(2);
   expect(document.querySelector(".session-feed .signal")).toBeNull();
   expect(document.querySelectorAll(".signals meter")).toHaveLength(2);
@@ -312,22 +319,26 @@ test("OpenAI disclosure previews on hover, stays on click and closes with Escape
   expect(tooltip.hidden).toBe(true);
 });
 
+function optionInfo(descriptionId: string): HTMLButtonElement | null {
+  return (
+    document.getElementById(descriptionId)?.closest<HTMLButtonElement>(".assistance-info") ?? null
+  );
+}
+
 test("auto suggestions disclosure lives in an info icon that never toggles the checkbox", async () => {
   vi.mocked(invoke).mockResolvedValue(null);
   await act(async () => root.render(<Screen />));
   await act(async () => emit([idle, listeningStatus(1)]));
   const box = autoSuggestions();
   const describedBy = box.getAttribute("aria-describedby") ?? "";
-  const info = document.querySelector<HTMLButtonElement>(
-    "#suggestions .auto-suggestions-heading .assistance-info",
-  );
+  const info = optionInfo(describedBy);
   if (!info) throw new Error("Missing auto suggestions info icon");
   const tooltip = document.getElementById(describedBy);
   if (!tooltip) throw new Error("Checkbox description is not linked");
   expect(describedBy).not.toBe("assistance-disclosure");
   expect(tooltip.getAttribute("role")).toBe("tooltip");
   expect(tooltip.hidden).toBe(true);
-  expect(tooltip.textContent).toBe(autoSuggestDisclosure);
+  expect(tooltip.textContent).toBe(`Sugerencias automáticas: ${autoSuggestDisclosure}`);
   expect(box.checked).toBe(false);
   await act(async () => info.click());
   expect(box.checked).toBe(false);
@@ -338,13 +349,69 @@ test("auto suggestions disclosure lives in an info icon that never toggles the c
   expect(tooltip.hidden).toBe(true);
   await act(async () => box.click());
   expect(box.checked).toBe(true);
-  expect(document.querySelector("#suggestions .auto-suggestions-heading .assistance-info")).toBe(
-    info,
-  );
+  expect(optionInfo(describedBy)).toBe(info);
   expect(document.getElementById(describedBy)).toBe(tooltip);
 });
 
-test("adding an earlier turn opens suggestions alongside the latest turn", async () => {
+test("compact option groups keep native checkboxes accessible with independent info icons", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const groups = [
+    {
+      name: "Sugerencias automáticas",
+      id: "auto-suggestions-disclosure",
+      disclosure: autoSuggestDisclosure,
+      box: autoSuggestions(),
+    },
+    {
+      name: "Memoria conversacional",
+      id: "memory-disclosure",
+      disclosure: memoryDisclosure,
+      box: memoryBox(),
+    },
+    {
+      name: "Incluir mis intervenciones",
+      id: "auto-mic-disclosure",
+      disclosure: includeMicDisclosure,
+      box: micBox(),
+    },
+  ];
+  for (const { name, id, disclosure, box } of groups) {
+    const label = box.closest("label");
+    const info = optionInfo(id);
+    const tooltip = document.getElementById(id);
+    if (!label || !info || !tooltip) throw new Error(`Missing option group: ${name}`);
+    expect(box.type).toBe("checkbox");
+    expect(label.title).toBe(name);
+    expect(label.querySelector(".sr-only")?.textContent).toBe(name);
+    expect(label.querySelector("svg")).toBeTruthy();
+    expect(label.contains(info)).toBe(false);
+    expect(box.getAttribute("aria-describedby")).toBe(id);
+    expect(tooltip.getAttribute("role")).toBe("tooltip");
+    expect(tooltip.textContent).toBe(`${name}: ${disclosure}`);
+    const checked = box.checked;
+    await act(async () => info.click());
+    expect(box.checked).toBe(checked);
+    expect(box.getAttribute("aria-describedby")).toBe(id);
+    expect(tooltip.hidden).toBe(false);
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+    expect(tooltip.hidden).toBe(true);
+    await act(async () => {
+      info.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    });
+    expect(tooltip.hidden).toBe(false);
+    await act(async () => {
+      info.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+    });
+    expect(tooltip.hidden).toBe(true);
+  }
+});
+
+test("Responder on any turn replaces the question with its raw text and opens suggestions", async () => {
   vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A reply", spanish: "Respuesta" });
   await act(async () => root.render(<Screen />));
   await click("Sugerencias");
@@ -360,10 +427,20 @@ test("adding an earlier turn opens suggestions alongside the latest turn", async
   await act(async () =>
     emit([idle, { ...idle, transcription: { ...idle.transcription, finals } }]),
   );
+  for (const action of document.querySelectorAll<HTMLButtonElement>(".context-action")) {
+    expect(action.title).toBe("Responder");
+    expect(action.getAttribute("aria-label")).toBe("Responder");
+    expect(action.getAttribute("aria-pressed")).toBeNull();
+  }
   const list = document.querySelector(".transcript .history-list");
   await act(async () => list?.querySelector<HTMLButtonElement>(".context-action")?.click());
   expect(panel?.hidden).toBe(false);
-  expect(panel?.querySelector("textarea")?.value).toContain("Question 1");
+  expect(panel?.querySelector("textarea")?.value).toBe("Question 1");
+  expect(panel?.querySelector("textarea")?.getAttribute("aria-label")).toBe("Pregunta actual");
+  expect(invoke).toHaveBeenCalledWith(
+    "request_assistance",
+    expect.objectContaining({ action: "reply", text: "Question 1" }),
+  );
   expect(panel?.querySelector(".speech")?.textContent).toBe("A reply");
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { clipboard: { writeText } });
@@ -373,14 +450,21 @@ test("adding an earlier turn opens suggestions alongside the latest turn", async
   expect(document.querySelector(".transcript .current")?.textContent).toContain("Question 2");
   expect(document.querySelector(".history-list")).toBe(list);
   expect(list?.textContent).not.toContain("Question 2");
-  await click("Limpiar contexto");
+  const currentAction = document.querySelector<HTMLButtonElement>(".current .context-action");
+  await act(async () => currentAction?.click());
+  expect(panel?.querySelector("textarea")?.value).toBe("Question 2");
+  await act(async () => currentAction?.click());
+  expect(panel?.querySelector("textarea")?.value).toBe("Question 2");
+  expect(requestCalls().at(-1)?.[1]).toEqual(expect.objectContaining({ text: "Question 2" }));
+  expect(requestCalls()).toHaveLength(3);
+  await click("Limpiar respuesta");
   expect(panel?.querySelector("textarea")?.value).toBe("");
   expect(panel?.querySelector(".speech")).toBeNull();
   expect(list?.textContent).toContain("Question 1");
   expect(vi.mocked(invoke).mock.calls.some(([name]) => name.endsWith("_profile"))).toBe(false);
 });
 
-test("remote speaker labels follow turns into history and selected context", async () => {
+test("remote speaker labels follow turns into history and the current question", async () => {
   vi.mocked(invoke).mockResolvedValue(null);
   await act(async () => root.render(<Screen />));
   const finals = [0, 1, 2].map((speaker) => ({
@@ -402,13 +486,13 @@ test("remote speaker labels follow turns into history and selected context", asy
   expect(invoke).toHaveBeenCalledWith(
     "request_assistance",
     expect.objectContaining({
-      text: "Participant 3: Turn 2",
+      text: "Turn 2",
     }),
   );
   await click("Participante 3");
   await act(async () => document.querySelector<HTMLButtonElement>("dialog[open] button")?.click());
   expect(document.querySelector(".current strong")?.textContent).toBe("Participante 1");
-  expect(document.querySelector("textarea")?.value).toBe("Participant 1: Turn 2");
+  expect(document.querySelector("#reply-context")?.value).toBe("Turn 2");
   const next = { ...finals[2], id: 4, text: "New turn", captured_at: 2000 };
   await act(async () =>
     emit([
@@ -603,10 +687,11 @@ test("session context is a separate bounded field with an active indicator and i
   expect(session.getAttribute("aria-invalid")).toBeNull();
   expect(session.getAttribute("aria-describedby")).toBe("session-context-limit");
 
-  // Separate from the manual question: clearing the reply context keeps the session context.
+  // Separate from the manual question: clearing the reply keeps the session context.
   const reply = document.querySelector<HTMLTextAreaElement>("#reply-context");
+  expect(reply?.getAttribute("aria-label")).toBe("Pregunta actual");
   await act(async () => typeInto(reply, "Question"));
-  await click("Limpiar contexto");
+  await click("Limpiar respuesta");
   expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
   expect(sessionField()?.value).toBe("Planning sprint");
 
@@ -649,7 +734,7 @@ test("new session discards the session context", async () => {
   expect(document.querySelector(".session-context-badge")).toBeNull();
 });
 
-test("session context rides with replies and is omitted from idea and draft", async () => {
+test("session context and profile ride with replies plus memory and are omitted from idea and draft", async () => {
   vi.mocked(invoke).mockImplementation(async (name, args) => {
     if (name !== "request_assistance") return null;
     const action = (args as { action: string }).action;
@@ -657,7 +742,12 @@ test("session context rides with replies and is omitted from idea and draft", as
       ? { kind: "reply", english: "Answer", spanish: "Respuesta" }
       : { kind: "idea", english: "Synthetic." };
   });
-  await act(async () => root.render(<Screen />));
+  await act(async () => root.render(<Screen prefs={{ ...defaults, useProfile: true }} />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  await act(async () =>
+    emit([listeningStatus(2), listeningStatus(2, [finalTurn(1, "Prior context.", 1000, 1)])]),
+  );
   await act(async () => typeInto(sessionField(), "Goal"));
   await act(async () => typeInto(document.querySelector("#reply-context"), "Question"));
   await click("Sugerir respuesta");
@@ -671,7 +761,12 @@ test("session context rides with replies and is omitted from idea and draft", as
     requestId: expect.any(Number),
     action: "reply",
     text: "Question",
+    includeProfile: true,
     sessionContext: "Goal",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [{ source: "system", text: "Prior context.", speaker: 1 }],
+    },
   });
 
   await act(async () => typeInto(document.querySelector(".composer input"), "Idea"));
@@ -701,7 +796,7 @@ test("session context rides with replies and is omitted from idea and draft", as
   });
 });
 
-test("adding an intervention sends the session context with the reply", async () => {
+test("Responder sends the session context with the raw turn", async () => {
   vi.mocked(invoke).mockImplementation(async (name, args) => {
     if (name !== "request_assistance") return null;
     const action = (args as { action: string }).action;
@@ -732,7 +827,7 @@ test("adding an intervention sends the session context with the reply", async ()
   );
 });
 
-test("overlong session context blocks add-turn replies but keeps the intervention removable", async () => {
+test("overlong session context blocks Responder replies without a toggle state", async () => {
   vi.mocked(invoke).mockImplementation(async (name) =>
     name === "request_assistance"
       ? { kind: "reply", english: "Answer", spanish: "Respuesta" }
@@ -753,14 +848,18 @@ test("overlong session context blocks add-turn replies but keeps the interventio
     ]),
   );
   const action = document.querySelector<HTMLButtonElement>(".current .context-action");
+  expect(action?.title).toBe("Responder");
+  expect(action?.getAttribute("aria-label")).toBe("Responder");
+  expect(action?.getAttribute("aria-pressed")).toBeNull();
   await act(async () => action?.click());
-  expect(action?.getAttribute("aria-pressed")).toBe("true");
   expect(document.body.textContent).toContain(
     "El contexto de sesión supera los 2048 caracteres",
   );
   expect(invoke).not.toHaveBeenCalledWith("request_assistance", expect.anything());
   await act(async () => action?.click());
-  expect(action?.getAttribute("aria-pressed")).toBe("false");
+  expect(invoke).not.toHaveBeenCalledWith("request_assistance", expect.anything());
+  await click("Limpiar respuesta");
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
 });
 
 test("editing session context cancels a pending reply and ignores its late result", async () => {
@@ -793,14 +892,18 @@ test("editing session context cancels a pending reply and ignores its late resul
 // "Sugerencias automáticas" (aria-label or wrapping label) in the suggestions
 // panel. It observes only NEW system finals, debounces 350 ms, and reports the
 // measured latency in milliseconds in the panel after a successful reply.
-function autoSuggestions(): HTMLInputElement {
-  const box = Array.from(
-    document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
-  ).find(
-    (input) =>
-      input.getAttribute("aria-label") === "Sugerencias automáticas" ||
-      input.closest("label")?.textContent?.trim() === "Sugerencias automáticas",
+function checkbox(label: string): HTMLInputElement | null {
+  return (
+    Array.from(document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(
+      (input) =>
+        input.getAttribute("aria-label") === label ||
+        input.closest("label")?.textContent?.trim() === label,
+    ) ?? null
   );
+}
+
+function autoSuggestions(): HTMLInputElement {
+  const box = checkbox("Sugerencias automáticas");
   if (!box) throw new Error("Missing 'Sugerencias automáticas' checkbox");
   return box;
 }
@@ -868,17 +971,38 @@ function requestCalls() {
     .mock.calls.filter(([name]) => name === "request_assistance");
 }
 
-// FC-042 microphone consent for automatic suggestions: an extra opt-in named
-// exactly "Incluir mis intervenciones" that is only usable while auto is on and
-// the microphone is listening. Its prior turns ride in recentConversation.
+function lastReplyPayload() {
+  const call = requestCalls().at(-1);
+  if (!call) throw new Error("Missing request_assistance call");
+  return call[1] as {
+    requestId: number;
+    action: string;
+    text: string;
+    includeProfile?: boolean;
+    sessionContext?: string;
+    recentConversation?: {
+      includeMicrophone: boolean;
+      turns: { source: "mic" | "system"; text: string; speaker?: number }[];
+    };
+  };
+}
+
+// FC-043 conversation memory is independent of automatic suggestions. System
+// turns need "Memoria conversacional"; microphone turns also need the
+// microphone consent checkbox while it listens. Both ride in recentConversation
+// for manual and automatic replies.
+function memoryOptIn(): HTMLInputElement | null {
+  return checkbox("Memoria conversacional");
+}
+
+function memoryBox(): HTMLInputElement {
+  const box = memoryOptIn();
+  if (!box) throw new Error("Missing 'Memoria conversacional' checkbox");
+  return box;
+}
+
 function micOptIn(): HTMLInputElement | null {
-  return (
-    Array.from(document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).find(
-      (input) =>
-        input.getAttribute("aria-label") === "Incluir mis intervenciones" ||
-        input.closest("label")?.textContent?.trim() === "Incluir mis intervenciones",
-    ) ?? null
-  );
+  return checkbox("Incluir mis intervenciones");
 }
 
 function micBox(): HTMLInputElement {
@@ -919,12 +1043,48 @@ test("auto suggestions default off and enable only while system transcription li
   expect(box.checked).toBe(true);
 });
 
+test("conversation memory defaults off and is independent of automatic suggestions", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await act(async () => root.render(<Screen />));
+  expect(memoryBox().checked).toBe(false);
+  expect(memoryBox().disabled).toBe(true);
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  expect(memoryBox().checked).toBe(false);
+  expect(memoryBox().disabled).toBe(false);
+  expect(micConsentAvailable()).toBe(false);
+
+  await act(async () => autoSuggestions().click());
+  expect(autoSuggestions().checked).toBe(true);
+  expect(memoryBox().checked).toBe(false);
+  expect(micConsentAvailable()).toBe(false);
+  await act(async () => autoSuggestions().click());
+  expect(memoryBox().checked).toBe(false);
+
+  await act(async () => memoryBox().click());
+  expect(memoryBox().checked).toBe(true);
+  expect(autoSuggestions().checked).toBe(false);
+  expect(micConsentAvailable()).toBe(true);
+  expect(micBox().checked).toBe(false);
+  await act(async () => micBox().click());
+  expect(micBox().checked).toBe(true);
+  await act(async () => autoSuggestions().click());
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+  await act(async () => autoSuggestions().click());
+  expect(autoSuggestions().checked).toBe(false);
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+});
+
 test("auto suggestions stay disabled without OpenAI", async () => {
   vi.mocked(invoke).mockResolvedValue(null);
   await act(async () => root.render(<Screen prefs={{ ...defaults, openai: false }} />));
-  await act(async () => emit([idle, listeningStatus(1)]));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
   expect(autoSuggestions().disabled).toBe(true);
   expect(autoSuggestions().checked).toBe(false);
+  expect(memoryBox().disabled).toBe(true);
+  expect(memoryBox().checked).toBe(false);
+  expect(micConsentAvailable()).toBe(false);
 });
 
 test("enabling auto suggestions never replays pre-existing finals", async () => {
@@ -1275,10 +1435,10 @@ test.each(loseStateScenarios)(
   },
 );
 
-// FC-042 automatic suggestions may carry prior conversation turns. Only the
-// existing automatic checkbox and its 350 ms debounce trigger requests; the
-// microphone needs a separate opt-in and its turns are limited to what happened
-// after consent, oldest first, newest 10 turns within 3000 raw code points.
+// FC-043 unified conversation memory is independent of automatic suggestions:
+// manual and automatic replies share an explicit opt-in for system turns plus
+// microphone consent, limited to finals received after opt-in, oldest first,
+// newest 20 turns and 6000 raw code points.
 const baselineQuestion = finalTurn(10, "Old baseline question?", 10_000);
 const nextQuestion = finalTurn(12, "What's next?", 12_000);
 
@@ -1287,23 +1447,34 @@ async function startAuto(micConsent: boolean) {
   await act(async () => root.render(<Screen />));
   await act(async () => emit([listeningStatus(1), listeningStatus(1, [baselineQuestion])]));
   await act(async () => autoSuggestions().click());
+  await act(async () => memoryBox().click());
   if (micConsent) await act(async () => micBox().click());
 }
 
-test("microphone consent is offered only while auto suggestions are on and the microphone listens", async () => {
+test("microphone consent appears only with conversation memory and a listening microphone, independent of auto", async () => {
   vi.mocked(invoke).mockResolvedValue(null);
   await act(async () => root.render(<Screen />));
   await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
   expect(micConsentAvailable()).toBe(false);
   await act(async () => autoSuggestions().click());
+  expect(autoSuggestions().checked).toBe(true);
+  expect(micConsentAvailable()).toBe(false);
+  await act(async () => autoSuggestions().click());
+  await act(async () => memoryBox().click());
+  expect(autoSuggestions().checked).toBe(false);
   expect(micConsentAvailable()).toBe(true);
   expect(micBox().checked).toBe(false);
   await act(async () => micBox().click());
   expect(micBox().checked).toBe(true);
+  expect(autoSuggestions().checked).toBe(false);
   await act(async () =>
-    emit([{ ...idle, transcription: { ...idle.transcription, sequence: 2 } }, listeningStatus(2)]),
+    emit([
+      { ...idle, transcription: { ...idle.transcription, sequence: 2 } },
+      listeningStatus(2),
+    ]),
   );
   expect(micConsentAvailable()).toBe(false);
+  expect(memoryBox().checked).toBe(true);
 });
 
 test("enabling microphone consent never backfills earlier finals", async () => {
@@ -1316,6 +1487,7 @@ test("enabling microphone consent never backfills earlier finals", async () => {
       emit([listeningStatus(1, [oldMic]), listeningStatus(1, [baselineQuestion])]),
     );
     await act(async () => autoSuggestions().click());
+    await act(async () => memoryBox().click());
     await act(async () => micBox().click());
     await act(async () =>
       emit([
@@ -1454,6 +1626,7 @@ test("revoking microphone consent cancels the scheduled automatic request", asyn
     });
     await act(async () => micBox().click());
     expect(micBox().checked).toBe(false);
+    expect(memoryBox().checked).toBe(true);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
@@ -1484,6 +1657,8 @@ test("a microphone restart cancels automatic work that would carry microphone tu
       await vi.advanceTimersByTimeAsync(2000);
     });
     expect(requestCalls()).toHaveLength(0);
+    expect(micBox().checked).toBe(false);
+    expect(memoryBox().checked).toBe(true);
   } finally {
     vi.useRealTimers();
   }
@@ -1518,51 +1693,54 @@ test("a microphone restart without microphone consent keeps the system question"
   }
 });
 
-test("manual replies keep their exact payload while microphone consent is on", async () => {
-  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Manual", spanish: "Manual" });
+test("manual replies carry conversation memory and retain memory and microphone consent while turning auto off", async () => {
   await startAuto(true);
+  expect(autoSuggestions().checked).toBe(true);
+  const okay = finalTurn(6, "Okay", 11_000);
+  const statement = finalTurn(11, "We need to ship this tomorrow.", 10_500, 1);
   await act(async () =>
-    emit([
-      listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
-      listeningStatus(2, [baselineQuestion, nextQuestion]),
-    ]),
+    emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion, statement])]),
   );
   await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+  expect(autoSuggestions().checked).toBe(false);
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
   await click("Sugerir respuesta");
   expect(invoke).toHaveBeenCalledWith("request_assistance", {
     requestId: expect.any(Number),
     action: "reply",
     text: "Manual question",
+    recentConversation: {
+      includeMicrophone: true,
+      turns: [
+        { source: "system", text: "We need to ship this tomorrow.", speaker: 1 },
+        { source: "mic", text: "Okay" },
+      ],
+    },
   });
 });
 
-test("turning auto suggestions off resets microphone consent and re-baselines history", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  try {
-    await startAuto(true);
-    const okay = finalTurn(6, "Okay", 11_000);
-    await act(async () =>
-      emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion])]),
-    );
-    await act(async () => autoSuggestions().click());
-    expect(autoSuggestions().checked).toBe(false);
-    await act(async () => autoSuggestions().click());
-    expect(micBox().checked).toBe(false);
-    await act(async () =>
-      emit([listeningStatus(3, [okay]), listeningStatus(3, [baselineQuestion, nextQuestion])]),
-    );
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(350);
-    });
-    expect(invoke).toHaveBeenCalledWith("request_assistance", {
-      requestId: expect.any(Number),
-      action: "reply",
-      text: "What's next?",
-    });
-    expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
-  } finally {
-    vi.useRealTimers();
-  }
+test("turning auto suggestions off keeps conversation memory and microphone consent", async () => {
+  await startAuto(true);
+  const okay = finalTurn(6, "Okay", 11_000);
+  await act(async () =>
+    emit([listeningStatus(2, [okay]), listeningStatus(2, [baselineQuestion])]),
+  );
+  await act(async () => autoSuggestions().click());
+  expect(autoSuggestions().checked).toBe(false);
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Manual after auto off"));
+  await click("Sugerir respuesta");
+  expect(invoke).toHaveBeenCalledWith("request_assistance", {
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Manual after auto off",
+    recentConversation: {
+      includeMicrophone: true,
+      turns: [{ source: "mic", text: "Okay" }],
+    },
+  });
 });
 
 test("a microphone reconnect in the same session cancels pending work and drops microphone consent", async () => {
@@ -1584,6 +1762,7 @@ test("a microphone reconnect in the same session cancels pending work and drops 
       ]),
     );
     expect(micBox().checked).toBe(false);
+    expect(memoryBox().checked).toBe(true);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(2000);
     });
@@ -1601,6 +1780,727 @@ test("a microphone reconnect in the same session cancels pending work and drops 
     });
     expect(requestCalls()).toHaveLength(1);
     expect(JSON.stringify(vi.mocked(invoke).mock.calls)).not.toContain("Okay");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("enabling conversation memory never backfills earlier system or microphone finals", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+  await act(async () => root.render(<Screen />));
+  await act(async () =>
+    emit([
+      listeningStatus(1, [finalTurn(3, "Old microphone line.", 9000)]),
+      listeningStatus(1, [finalTurn(10, "Old system line.", 8000)]),
+    ]),
+  );
+  await act(async () => memoryBox().click());
+  await act(async () => micBox().click());
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question"));
+  await click("Sugerir respuesta");
+  expect(invoke).toHaveBeenCalledWith("request_assistance", {
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Typed question",
+  });
+});
+
+test("Limpiar respuesta clears question, result and pending reply while preserving memory, profile, note and idea", async () => {
+  let finish!: (value: unknown) => void;
+  const late = new Promise<unknown>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(invoke).mockImplementation((name, args) => {
+    if (name === "cancel_assistance") return Promise.resolve(null);
+    if (name !== "request_assistance") return Promise.resolve(null);
+    const text = (args as { text: string }).text;
+    if (text === "Pending question") return late;
+    return Promise.resolve(
+      text === "Final question"
+        ? { kind: "reply", english: "Final answer", spanish: "Final" }
+        : { kind: "reply", english: "Answer", spanish: "Respuesta" },
+    );
+  });
+  await act(async () => root.render(<Screen prefs={{ ...defaults, useProfile: true }} />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  await act(async () => micBox().click());
+  const priorSystem = finalTurn(1, "Earlier system.", 1000, 1);
+  const priorMic = finalTurn(2, "Earlier mic.", 2000);
+  await act(async () => emit([listeningStatus(2, [priorMic]), listeningStatus(2, [priorSystem])]));
+  await act(async () => typeInto(sessionField(), "Meeting note"));
+  await act(async () => typeInto(document.querySelector(".composer input"), "Typed idea"));
+  await act(async () => typeInto(document.querySelector("#reply-context"), "First question"));
+  await click("Sugerir respuesta");
+  expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Answer");
+  expect(document.body.textContent).toContain("Perfil activo");
+
+  await click("Limpiar respuesta");
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(document.querySelector(".suggestion .speech")).toBeNull();
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+  expect(sessionField()?.value).toBe("Meeting note");
+  expect(document.querySelector<HTMLInputElement>(".composer input")?.value).toBe("Typed idea");
+  expect(document.body.textContent).toContain("Perfil activo");
+
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Pending question"));
+  await click("Sugerir respuesta");
+  expect(document.body.textContent).toContain("Generando…");
+  await click("Limpiar respuesta");
+  expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(document.body.textContent).not.toContain("Generando…");
+  await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+  expect(document.querySelector(".suggestion .speech")).toBeNull();
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Final question"));
+  await click("Sugerir respuesta");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Final question",
+    includeProfile: true,
+    sessionContext: "Meeting note",
+    recentConversation: {
+      includeMicrophone: true,
+      turns: [
+        { source: "system", text: "Earlier system.", speaker: 1 },
+        { source: "mic", text: "Earlier mic." },
+      ],
+    },
+  });
+  expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Final answer");
+});
+
+test("Reiniciar memoria rebaselines system and microphone turns without stopping capture or dropping consent", async () => {
+  let finish!: (value: unknown) => void;
+  const late = new Promise<unknown>((resolve) => {
+    finish = resolve;
+  });
+  vi.mocked(invoke).mockImplementation((name, args) => {
+    if (name === "cancel_assistance") return Promise.resolve(null);
+    if (name !== "request_assistance") return Promise.resolve(null);
+    const text = (args as { text: string }).text;
+    return text === "Pending before reset"
+      ? late
+      : Promise.resolve({ kind: "reply", english: "After reset answer", spanish: "Después" });
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  await act(async () => micBox().click());
+  const earlierSystem = finalTurn(11, "Earlier system.", 10_500, 1);
+  const earlierMic = finalTurn(6, "Earlier mic.", 11_000);
+  await act(async () =>
+    emit([listeningStatus(2, [earlierMic]), listeningStatus(2, [earlierSystem])]),
+  );
+  const count = () => document.querySelector(".memory-count");
+  expect(count()?.textContent?.trim()).toBe("2/20");
+  expect(count()?.getAttribute("role")).toBe("status");
+  await act(async () =>
+    typeInto(document.querySelector("#reply-context"), "Pending before reset"),
+  );
+  await click("Sugerir respuesta");
+  expect(requestCalls()).toHaveLength(1);
+
+  await click("Reiniciar memoria");
+  const resetButton = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Reiniciar memoria"]',
+  );
+  expect(resetButton?.title).toBe("Reiniciar memoria");
+  expect(resetButton?.textContent?.trim()).toBe("");
+  expect(count()?.textContent?.trim()).toBe("0/20");
+  expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+  expect(memoryBox().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+  expect(invoke).not.toHaveBeenCalledWith("set_capture", expect.anything());
+  expect(invoke).not.toHaveBeenCalledWith("reset_session");
+  expect(stop).not.toHaveBeenCalled();
+  await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+  expect(document.querySelector(".suggestion .speech")).toBeNull();
+
+  const laterSystem = finalTurn(12, "Later system.", 12_500, 1);
+  const laterMic = finalTurn(7, "Later mic.", 13_000);
+  await act(async () =>
+    emit([
+      listeningStatus(3, [earlierMic, laterMic]),
+      listeningStatus(3, [earlierSystem, laterSystem]),
+    ]),
+  );
+  await act(async () => typeInto(document.querySelector("#reply-context"), "After reset"));
+  await click("Sugerir respuesta");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "After reset",
+    recentConversation: {
+      includeMicrophone: true,
+      turns: [
+        { source: "system", text: "Later system.", speaker: 1 },
+        { source: "mic", text: "Later mic." },
+      ],
+    },
+  });
+});
+
+test("memory anchored to an older Responder question excludes it and later turns across edits and retries", async () => {
+  let attempts = 0;
+  vi.mocked(invoke).mockImplementation(async (name, args) => {
+    if (name === "cancel_assistance") return null;
+    if (name !== "request_assistance") return null;
+    const text = (args as { text: string }).text;
+    if (text.startsWith("Older question?")) {
+      attempts++;
+      if (attempts === 1) throw "OpenAI rate limit reached. Retry later.";
+      return { kind: "reply", english: "Retried", spanish: "Reintento" };
+    }
+    return { kind: "reply", english: "Answer", spanish: "Respuesta" };
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const before = finalTurn(1, "Before question.", 10_000, 0);
+  const older = finalTurn(2, "Older question?", 11_000, 1);
+  const after = finalTurn(3, "After older question.", 12_000, 0);
+  await act(async () =>
+    emit([listeningStatus(2), listeningStatus(2, [before, older, after])]),
+  );
+  const olderAction = Array.from(
+    document.querySelectorAll<HTMLElement>(".history-list article"),
+  )
+    .find((article) => article.querySelector(".speech")?.textContent === "Older question?")
+    ?.querySelector<HTMLButtonElement>(".context-action");
+  if (!olderAction) throw new Error("Missing older question Responder");
+  await act(async () => olderAction.click());
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe(
+    "Older question?",
+  );
+  expect(requestCalls()).toHaveLength(1);
+  expect(requestCalls()[0][1]).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Older question?",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [{ source: "system", text: "Before question.", speaker: 0 }],
+    },
+  });
+  expect(document.body.textContent).toContain("OpenAI rate limit reached");
+
+  const later = finalTurn(4, "Even later.", 13_000, 1);
+  await act(async () =>
+    emit([listeningStatus(3), listeningStatus(3, [before, older, after, later])]),
+  );
+  await act(async () =>
+    typeInto(document.querySelector("#reply-context"), "Older question? edited"),
+  );
+  await click("Sugerir respuesta");
+  expect(requestCalls()).toHaveLength(2);
+  expect(requestCalls()[1][1]).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Older question? edited",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [{ source: "system", text: "Before question.", speaker: 0 }],
+    },
+  });
+  expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Retried");
+
+  await click("Limpiar respuesta");
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question?"));
+  await click("Sugerir respuesta");
+  expect(requestCalls()).toHaveLength(3);
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Typed question?",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [
+        { source: "system", text: "Before question.", speaker: 0 },
+        { source: "system", text: "Older question?", speaker: 1 },
+        { source: "system", text: "After older question.", speaker: 0 },
+        { source: "system", text: "Even later.", speaker: 1 },
+      ],
+    },
+  });
+});
+
+test("memory counter advances and resets independently of an anchored Responder question", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const count = () => document.querySelector(".memory-count")?.textContent?.trim();
+  const before = finalTurn(1, "Before question.", 10_000, 0);
+  const older = finalTurn(2, "Older question?", 11_000, 1);
+  const after = finalTurn(3, "After older question.", 12_000, 0);
+  await act(async () =>
+    emit([listeningStatus(2), listeningStatus(2, [before, older, after])]),
+  );
+  const olderAction = Array.from(
+    document.querySelectorAll<HTMLElement>(".history-list article"),
+  )
+    .find((article) => article.querySelector(".speech")?.textContent === "Older question?")
+    ?.querySelector<HTMLButtonElement>(".context-action");
+  if (!olderAction) throw new Error("Missing older question Responder");
+  await act(async () => olderAction.click());
+  expect(count()).toBe("3/20");
+  expect(requestCalls()).toHaveLength(1);
+
+  const later = finalTurn(4, "Later statement.", 13_000, 1);
+  await act(async () =>
+    emit([listeningStatus(3), listeningStatus(3, [before, older, after, later])]),
+  );
+  expect(count()).toBe("4/20");
+
+  await click("Reiniciar memoria");
+  expect(count()).toBe("0/20");
+  const newAfterReset = finalTurn(5, "New after reset.", 14_000, 0);
+  await act(async () =>
+    emit([
+      listeningStatus(4),
+      listeningStatus(4, [before, older, after, later, newAfterReset]),
+    ]),
+  );
+  expect(count()).toBe("1/20");
+
+  await click("Sugerir respuesta");
+  expect(requestCalls()).toHaveLength(2);
+  expect(requestCalls()[1][1]).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Older question?",
+  });
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe(
+    "Older question?",
+  );
+});
+
+test("conversation memory keeps chronological order and corrected speakers", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const first = finalTurn(1, "First statement.", 10_000, 1);
+  const second = finalTurn(2, "Second statement.", 11_000, 0);
+  await act(async () =>
+    emit([listeningStatus(2), listeningStatus(2, [first, second])]),
+  );
+  await click("Participante 2");
+  await act(async () => {
+    const choice = Array.from(
+      document.querySelectorAll<HTMLButtonElement>("dialog[open] button"),
+    ).find((button) => button.textContent?.trim() === "Participante 1");
+    if (!choice) throw new Error("Missing speaker choice");
+    choice.click();
+  });
+  expect(memoryBox().checked).toBe(true);
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Manual question"));
+  await click("Sugerir respuesta");
+  expect(lastReplyPayload()).toEqual({
+    requestId: expect.any(Number),
+    action: "reply",
+    text: "Manual question",
+    recentConversation: {
+      includeMicrophone: false,
+      turns: [
+        { source: "system", text: "First statement.", speaker: 0 },
+        { source: "system", text: "Second statement.", speaker: 0 },
+      ],
+    },
+  });
+});
+
+test("conversation memory keeps the latest 20 turns", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const turns = Array.from({ length: 22 }, (_, index) =>
+    finalTurn(index + 1, `Turn ${index + 1}`, (index + 1) * 1000),
+  );
+  await act(async () => emit([listeningStatus(2), listeningStatus(2, turns)]));
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question"));
+  await click("Sugerir respuesta");
+  const recent = lastReplyPayload().recentConversation;
+  expect(recent?.includeMicrophone).toBe(false);
+  expect(recent?.turns).toHaveLength(20);
+  expect(recent?.turns[0].text).toBe("Turn 3");
+  expect(recent?.turns.at(-1)?.text).toBe("Turn 22");
+});
+
+test("conversation memory keeps the latest 6000 raw code points", async () => {
+  vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "Answer", spanish: "Respuesta" });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  const chunk = (index: number) => `${index}${"😀".repeat(999)}`;
+  const turns = Array.from({ length: 7 }, (_, index) =>
+    finalTurn(index + 1, chunk(index + 1), (index + 1) * 1000),
+  );
+  await act(async () => emit([listeningStatus(2), listeningStatus(2, turns)]));
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Typed question"));
+  await click("Sugerir respuesta");
+  const recent = lastReplyPayload().recentConversation;
+  expect(recent?.turns.map((turn) => turn.text[0])).toEqual(["2", "3", "4", "5", "6", "7"]);
+  expect(recent?.turns.map((turn) => [...turn.text].length)).toEqual([
+    1000, 1000, 1000, 1000, 1000, 1000,
+  ]);
+});
+
+test.each([
+  { name: "restart", reconnect: false },
+  { name: "reconnect", reconnect: true },
+])(
+  "a system %s expires conversation memory, cancels a pending reply and never replays history",
+  async ({ reconnect }) => {
+    let finish!: (value: unknown) => void;
+    const late = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(invoke).mockImplementation((name, args) => {
+      if (name === "cancel_assistance") return Promise.resolve(null);
+      if (name !== "request_assistance") return Promise.resolve(null);
+      const text = (args as { text: string }).text;
+      return text === "Pending before system change"
+        ? late
+        : Promise.resolve({ kind: "reply", english: "Fresh", spanish: "Nueva" });
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+    await act(async () => memoryBox().click());
+    await act(async () => micBox().click());
+    const oldSystem = finalTurn(10, "Old system.", 10_000, 1);
+    const oldMic = finalTurn(5, "Old mic.", 10_500);
+    await act(async () =>
+      emit([listeningStatus(2, [oldMic]), listeningStatus(2, [oldSystem])]),
+    );
+    await act(async () =>
+      typeInto(document.querySelector("#reply-context"), "Pending before system change"),
+    );
+    await click("Sugerir respuesta");
+    expect(requestCalls()).toHaveLength(1);
+
+    const currentSystem = listeningStatus(2, [oldSystem]);
+    if (reconnect) {
+      await act(async () =>
+        emit([
+          listeningStatus(2, [oldMic]),
+          {
+            ...currentSystem,
+            transcription: { ...currentSystem.transcription, sequence: 3, reconnects: 1 },
+          },
+        ]),
+      );
+    } else {
+      await act(async () => emit([listeningStatus(2, [oldMic]), newSession(3, "listening")]));
+    }
+    expect(memoryBox().checked).toBe(false);
+    expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+    await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+
+    await act(async () => memoryBox().click());
+    expect(memoryBox().checked).toBe(true);
+    const baseSystem = reconnect
+      ? { ...currentSystem, transcription: { ...currentSystem.transcription, sequence: 3, reconnects: 1 } }
+      : newSession(3, "listening");
+    const fresh = finalTurn(20, "Fresh system.", 20_000, 0);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [oldMic]),
+        {
+          ...baseSystem,
+          transcription: {
+            ...baseSystem.transcription,
+            sequence: 4,
+            finals: [...baseSystem.transcription.finals, fresh],
+          },
+        },
+      ]),
+    );
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Fresh question"));
+    await click("Sugerir respuesta");
+    const payload = lastReplyPayload();
+    expect(payload.text).toBe("Fresh question");
+    expect(payload.recentConversation?.turns).toEqual([
+      { source: "system", text: "Fresh system.", speaker: 0 },
+    ]);
+    expect(JSON.stringify(payload)).not.toContain("Old system");
+    expect(JSON.stringify(payload)).not.toContain("Old mic");
+    expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Fresh");
+  },
+);
+
+test.each([
+  { name: "revoking microphone consent", reconnect: false },
+  { name: "a microphone reconnect in the same session", reconnect: true },
+])(
+  "%s cancels a pending manual reply, ignores late results and excludes microphone history",
+  async ({ reconnect }) => {
+    let finish!: (value: unknown) => void;
+    const late = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(invoke).mockImplementation((name, args) => {
+      if (name === "cancel_assistance") return Promise.resolve(null);
+      if (name !== "request_assistance") return Promise.resolve(null);
+      const text = (args as { text: string }).text;
+      return text === "Pending manual"
+        ? late
+        : Promise.resolve({ kind: "reply", english: "Fresh", spanish: "Nueva" });
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([listeningStatus(1), listeningStatus(1, [baselineQuestion])]));
+    await act(async () => memoryBox().click());
+    await act(async () => micBox().click());
+    const okay = finalTurn(6, "Okay", 11_000);
+    const statement = finalTurn(11, "System prior.", 10_500, 1);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [okay]),
+        listeningStatus(2, [baselineQuestion, statement]),
+      ]),
+    );
+    await act(async () => typeInto(document.querySelector("#reply-context"), "Pending manual"));
+    await click("Sugerir respuesta");
+    expect(requestCalls()).toHaveLength(1);
+    expect(document.body.textContent).toContain("Generando…");
+
+    if (reconnect) {
+      const mic = listeningStatus(3, [okay]);
+      await act(async () =>
+        emit([
+          { ...mic, transcription: { ...mic.transcription, reconnects: 1 } },
+          listeningStatus(3, [baselineQuestion, statement]),
+        ]),
+      );
+    } else {
+      await act(async () => micBox().click());
+    }
+    expect(micBox().checked).toBe(false);
+    expect(memoryBox().checked).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+    expect(document.body.textContent).not.toContain("Generando…");
+    await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+
+    await act(async () => typeInto(document.querySelector("#reply-context"), "After expiry"));
+    await click("Sugerir respuesta");
+    expect(lastReplyPayload()).toEqual({
+      requestId: expect.any(Number),
+      action: "reply",
+      text: "After expiry",
+      recentConversation: {
+        includeMicrophone: false,
+        turns: [{ source: "system", text: "System prior.", speaker: 1 }],
+      },
+    });
+  },
+);
+
+test("a system reconnect cancels an in-flight automatic reply and ignores its late result", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let finish!: (value: unknown) => void;
+    const late = new Promise<unknown>((resolve) => {
+      finish = resolve;
+    });
+    vi.mocked(invoke).mockImplementation((name) => {
+      if (name === "cancel_assistance") return Promise.resolve(null);
+      if (name === "request_assistance") return late;
+      return Promise.resolve(null);
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () => memoryBox().click());
+    await act(async () => micBox().click());
+    const okay = finalTurn(6, "Okay", 11_000);
+    await act(async () =>
+      emit([
+        listeningStatus(2, [okay]),
+        listeningStatus(2, [baselineQuestion, nextQuestion]),
+      ]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(lastReplyPayload().text).toBe("What's next?");
+    const system = listeningStatus(3, [baselineQuestion, nextQuestion]);
+    await act(async () =>
+      emit([
+        listeningStatus(3, [okay]),
+        {
+          ...system,
+          transcription: { ...system.transcription, reconnects: 1 },
+        },
+      ]),
+    );
+    expect(memoryBox().checked).toBe(false);
+    expect(invoke).toHaveBeenCalledWith("cancel_assistance", expect.anything());
+    await act(async () => finish({ kind: "reply", english: "Stale", spanish: "Viejo" }));
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("new session resets conversation memory, automatic suggestions and microphone consent", async () => {
+  vi.mocked(invoke).mockImplementation(async (name) => {
+    if (name === "reset_session") {
+      return [
+        { ...listeningStatus(1), source: "mic" },
+        { ...listeningStatus(1), source: "system" },
+      ];
+    }
+    if (name === "request_assistance") {
+      return { kind: "reply", english: "Fresh answer", spanish: "Nueva" };
+    }
+    return null;
+  });
+  await act(async () => root.render(<Screen />));
+  await act(async () => emit([listeningStatus(1), listeningStatus(1)]));
+  await act(async () => memoryBox().click());
+  await act(async () => autoSuggestions().click());
+  await act(async () => micBox().click());
+  await act(async () =>
+    emit([
+      listeningStatus(2, [finalTurn(6, "Okay", 11_000)]),
+      listeningStatus(2, [finalTurn(11, "Earlier statement.", 10_500, 1)]),
+    ]),
+  );
+  await act(async () => typeInto(document.querySelector("#reply-context"), "Old question"));
+  await click("Sugerir respuesta");
+  expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Fresh answer");
+  await act(async () => autoSuggestions().click());
+  expect(memoryBox().checked).toBe(true);
+  expect(autoSuggestions().checked).toBe(true);
+  expect(micBox().checked).toBe(true);
+
+  await click("Nueva sesión");
+  await click("Limpiar y continuar");
+  expect(invoke).toHaveBeenCalledWith("reset_session");
+  expect(invoke).not.toHaveBeenCalledWith("set_capture", expect.anything());
+  expect(memoryBox().checked).toBe(false);
+  expect(autoSuggestions().checked).toBe(false);
+  expect(micConsentAvailable()).toBe(false);
+  expect(document.querySelector<HTMLTextAreaElement>("#reply-context")?.value).toBe("");
+  expect(document.querySelector(".suggestion .speech")).toBeNull();
+
+  await act(async () => memoryBox().click());
+  expect(micBox().checked).toBe(false);
+  await act(async () => typeInto(document.querySelector("#reply-context"), "New question"));
+  await click("Sugerir respuesta");
+  expect(lastReplyPayload().recentConversation).toBeUndefined();
+});
+
+test("a single system reconnect snapshot with a new question expires memory and microphone before auto sends history", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    vi.mocked(invoke).mockResolvedValue({ kind: "reply", english: "A", spanish: "B" });
+    await act(async () => root.render(<Screen />));
+    const prior = finalTurn(10, "Pre-opt-in statement.", 10_000, 1);
+    await act(async () => emit([listeningStatus(1), listeningStatus(1, [prior])]));
+    await act(async () => memoryBox().click());
+    await act(async () => micBox().click());
+    await act(async () => autoSuggestions().click());
+    expect(memoryBox().checked).toBe(true);
+    expect(micBox().checked).toBe(true);
+    expect(autoSuggestions().checked).toBe(true);
+
+    const afterOptIn = finalTurn(11, "Post-opt-in statement.", 11_000, 0);
+    await act(async () =>
+      emit([listeningStatus(2), listeningStatus(2, [prior, afterOptIn])]),
+    );
+    const reconnected = listeningStatus(3, [
+      prior,
+      afterOptIn,
+      finalQuestion(12, "New question?"),
+    ]);
+    await act(async () =>
+      emit([
+        listeningStatus(2),
+        {
+          ...reconnected,
+          transcription: { ...reconnected.transcription, reconnects: 1 },
+        },
+      ]),
+    );
+    expect(memoryBox().checked).toBe(false);
+    expect(micOptIn()?.checked ?? false).toBe(false);
+    expect(micConsentAvailable()).toBe(false);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    for (const [, args] of requestCalls()) {
+      expect(args as Record<string, unknown>).not.toHaveProperty("recentConversation");
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a new automatic question hides the previous answer during debounce and after a non-question final cancels it", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    let calls = 0;
+    vi.mocked(invoke).mockImplementation(async (name) => {
+      if (name === "cancel_assistance") return null;
+      if (name !== "request_assistance") return null;
+      calls++;
+      return calls === 1
+        ? { kind: "reply", english: "Previous answer", spanish: "Anterior" }
+        : { kind: "reply", english: "New answer", spanish: "Nueva" };
+    });
+    await act(async () => root.render(<Screen />));
+    await act(async () => emit([idle, listeningStatus(1)]));
+    await act(async () => autoSuggestions().click());
+    await act(async () =>
+      emit([idle, listeningStatus(2, [finalQuestion(1, "First question?")])]),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(document.querySelector(".suggestion .speech")?.textContent).toBe("Previous answer");
+
+    await act(async () =>
+      emit([
+        idle,
+        listeningStatus(3, [
+          finalQuestion(1, "First question?"),
+          finalQuestion(2, "Second question?"),
+        ]),
+      ]),
+    );
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () =>
+      emit([
+        idle,
+        listeningStatus(4, [
+          finalQuestion(1, "First question?"),
+          finalQuestion(2, "Second question?"),
+          finalTurn(3, "Just a statement.", 3000),
+        ]),
+      ]),
+    );
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(requestCalls()).toHaveLength(1);
+    expect(document.querySelector(".suggestion .speech")).toBeNull();
   } finally {
     vi.useRealTimers();
   }

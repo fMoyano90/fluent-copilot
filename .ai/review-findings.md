@@ -11,3 +11,8 @@
 2026-12-16 | FC-042 | A microphone reconnect within the same capture session retained permission to include microphone turns in automatic replies | src/LiveSession.tsx
 2026-12-16 | PR #10 | A pre-opt-in system turn stopped the mixed history scan and dropped eligible microphone turns with earlier timestamps; filter each source independently | src/session.ts
 2026-12-16 | Performance | During silence, sent audio advanced without a new transcript sequence; merge only forward duration changes for the same session and sequence | src/audio.ts
+2026-12-16 | FC-043 | A system reconnect and new question in one snapshot could attach pre-consent history after the memory checkbox cleared | src/LiveSession.tsx
+2026-12-16 | FC-043 | A new automatic question retained the previous answer during debounce and potentially after cancellation | src/LiveSession.tsx
+2026-12-17 | FC-043 | One microphone copy of two consecutive system finals could appear as user speech in the feed and conversation memory | src/session.ts
+2026-12-17 | PR #12 | A long second system segment put the first final outside the echo window even when both sources finished together | src/session.ts
+2026-12-17 | PR #12 | Counting only turns before the selected question froze the memory counter after new finals and resets | src/LiveSession.tsx
