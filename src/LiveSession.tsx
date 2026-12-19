@@ -230,15 +230,32 @@ interface ConversationConsent {
   after: number;
 }
 
-type LiveProps = SessionProps & { settings: boolean };
+type LiveProps = SessionProps & { settings: boolean; ignoredMicSessions?: readonly number[] };
 
 export function LiveSession(props: LiveProps) {
   return <Conversation key={props.audio.sessionKey} {...props} />;
 }
 
-function Conversation({ settings, ...props }: LiveProps) {
+function Conversation({ settings, ignoredMicSessions, ...props }: LiveProps) {
   const { audio, prefs } = props;
-  const lines = useMemo(() => conversation(audio.status), [audio.status]);
+  const visibleStatus = useMemo(() => {
+    const status = audio.status;
+    if (!status || !ignoredMicSessions?.length) return status;
+    const mic = status[0];
+    if (!ignoredMicSessions.includes(mic.transcription.session)) return status;
+    return [
+      {
+        ...mic,
+        transcription: {
+          ...mic.transcription,
+          partial: null,
+          finals: [],
+        },
+      },
+      status[1],
+    ] as typeof status;
+  }, [audio.status, ignoredMicSessions]);
+  const lines = useMemo(() => conversation(visibleStatus), [visibleStatus]);
   const [current, ...history] = lines;
   const [marks, mark] = useState<string[]>([]);
   const [markedOnly, filter] = useState(false);
@@ -365,7 +382,7 @@ function Conversation({ settings, ...props }: LiveProps) {
   // FC-043 temporary conversation memory: consent and baseline expire together per source.
   const [memoryConsent, setMemoryConsent] = useState<ConversationConsent>();
   const [micConsent, setMicConsent] = useState<ConversationConsent>();
-  const micTranscript = audio.status?.[0]?.transcription;
+  const micTranscript = visibleStatus?.[0]?.transcription;
   const micSession = micTranscript?.session;
   const micReconnects = micTranscript?.reconnects;
   const micFinals = micTranscript?.finals;

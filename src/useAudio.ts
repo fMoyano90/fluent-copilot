@@ -7,6 +7,7 @@ import {
   initialPending,
   isRemoteTranscription,
   isRemoteTranslation,
+  type Language,
   latestSources,
   type Meter,
   microphoneInputs,
@@ -135,6 +136,7 @@ export function useAudio(prefs: Preferences) {
     start: boolean,
     transcribe = false,
     translate: boolean | "live" = false,
+    language: Language = prefs.language,
   ) {
     const { canStart, selected, stopping } = info(source);
     if (start ? !canStart : stopping) return;
@@ -151,7 +153,7 @@ export function useAudio(prefs: Preferences) {
         selected,
         start && prefs.deepgram && transcribe,
         start && prefs.deepgram && transcribe && prefs.openai && translate,
-        prefs.language,
+        language,
       );
       if (!requestIsCurrent(tracker, source, token)) return;
       const next = outcome.sources;

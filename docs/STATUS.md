@@ -1,8 +1,19 @@
 # Project status
 
+## FC-060 — English Coach
+
+**Implemented locally on `feat/fc-060-english-coach`; awaiting manual validation.** Designed via `grill-with-docs` ([GLOSSARY.md](../GLOSSARY.md), [ADR 0011](adr/0011-english-coach.md), [spec](specs/fc-060-english-coach.md)) and validated structurally via 3 throwaway UI prototypes (Split Studio selected and implemented in `src/CoachPanel.tsx`).
+
+- **Backend (`src-tauri/src/coach.rs`):** Added `Coach` managed state and local `main`-window commands `request_coach` and `cancel_coach` (`src-tauri/build.rs`, `src-tauri/capabilities/main.json`), shutting down cleanly on window close and app exit. Reuses `OpenAi::post_responses` (`gpt-5.4-mini`, `store: false`, `reasoning: { effort: "none" }`, strict `json_schema` per `start` / `turn` / `summary`), OpenAI credentials, `Cancel` pre-cancellation/epoch guards, and opt-in `profile::read_profile`. Serializes static fields first (`scenario`, `profile`, `scenario_context`, `history`) before `attempt`, bounded to 20 recent turns and 2,000 characters per attempt.
+- **Frontend (`src/CoachPanel.tsx`, `src/coach.ts`, `src/useSpeech.ts`, `src/useAudio.ts`, `src/main.tsx`, `src/audio.css`):** Added **Coach** navigation tab with 4 curated scenarios, collapsible optional context + Markdown profile opt-in, explicit start/stop English microphone attempts (`language: "en"`, mutually exclusive with active Live Session capture) with editable review before sending, typed practice when Deepgram is off, local native Coach voice (`useVoicePlayer`) with auto-play/mute/replay and automatic stop on speaking or leaving, 4 progressive Assistance Levels (including 2-step instant **Pedir ayuda** in *Ayuda bajo demanda*), hidden-by-default Coach translation, brief Spanish Turn Feedback without proficiency/pronunciation scores, attempt preservation on OpenAI failure, and end-of-session **Resumen de práctica**.
+
+`RUSTUP_HOME="$PWD/.rustup-local" pnpm check` exited 0: Biome lint (23 files), 176 frontend tests (8 files), TypeScript/Vite build, `cargo fmt --check`, Clippy (`-D warnings`), 147 Rust tests, `cargo check` and native custom-protocol build. Offline tests cover input/history turn and 8,000-character bounds, static-first prefix ordering, Independent hint omission, strict JSON parsing (extra-field and refusal rejection), cancellation/pre-cancel/shutdown, 2-step on-demand hints, translation toggle, summary guard, attempt preservation on error, Live Session mic exclusivity and transcript isolation, voice attempt review flow, mic start failure recovery, scenario locking while active, and tab-switch cleanup. No live OpenAI/Deepgram calls, real microphone capture, native `say` playback or GUI validation were run by the agent.
+
+Manual acceptance pending: launch `./src-tauri/target/debug/fluent-copilot`, open **Coach**, test a voice attempt (edit transcript before sending) and a typed attempt across the 4 Assistance Levels, verify local Coach voice auto-play/mute/stop-on-speak, verify mic blocking while Live Session is active, and review Spanish Turn Feedback and Session Summary quality.
+
 ## Performance P2 — live translation model, preview gating and cache-friendly reply prefix
 
-**Implemented locally on `feat/performance-p2`; awaiting manual validation.**
+**Merged in PR #15 (`90b13bf`); maintainer confirmed near real-time responsiveness on their Mac.**
 
 - **Live translation model (`src-tauri/src/translation.rs`, `src/SessionControls.tsx`):** Separated live translation onto `gpt-5.4-nano` (`store: false`, `reasoning: { effort: "none" }`, `max_output_tokens: 1024`) while keeping assistance (**Responder**, **Redactar** and **Traducir**) on `gpt-5.4-mini` (`src-tauri/src/assistance.rs`). Updated the capture disclosure to `gpt-5.4-nano` and recorded the change in [ADR 0005](adr/0005-openai-live-translation.md).
 - **Preview gating (`src-tauri/src/translation.rs`):** Live translation previews now require at least 3 words before starting and at least 2 added words before re-translating an extending phrase on the same utterance, while still translating corrections promptly and preserving exact preview promotion.
