@@ -20,6 +20,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "delete_profile",
         "request_assistance",
         "cancel_assistance",
+        "request_coach",
+        "cancel_coach",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))?;
     Ok(())

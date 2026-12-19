@@ -5,6 +5,8 @@ mod assistance;
 #[cfg(target_os = "macos")]
 mod audio;
 #[cfg(target_os = "macos")]
+mod coach;
+#[cfg(target_os = "macos")]
 mod credentials;
 #[cfg(target_os = "macos")]
 mod profile;
@@ -35,6 +37,7 @@ fn main() -> tauri::Result<()> {
     let builder = builder
         .manage(audio::Capture::default())
         .manage(assistance::Assistance::default())
+        .manage(coach::Coach::default())
         .manage(speech::Speech::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
@@ -56,7 +59,9 @@ fn main() -> tauri::Result<()> {
             profile::save_profile,
             profile::delete_profile,
             assistance::request_assistance,
-            assistance::cancel_assistance
+            assistance::cancel_assistance,
+            coach::request_coach,
+            coach::cancel_coach
         ])
         .on_window_event(|window, event| {
             if matches!(
@@ -64,6 +69,7 @@ fn main() -> tauri::Result<()> {
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
             ) {
                 window.state::<assistance::Assistance>().shutdown();
+                window.state::<coach::Coach>().shutdown();
                 window.state::<speech::Speech>().shutdown();
                 window.state::<audio::Capture>().shutdown();
             }
@@ -79,6 +85,7 @@ fn main() -> tauri::Result<()> {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 _app.state::<assistance::Assistance>().shutdown();
+                _app.state::<coach::Coach>().shutdown();
                 _app.state::<speech::Speech>().shutdown();
                 _app.state::<audio::Capture>().shutdown();
             }

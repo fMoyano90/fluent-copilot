@@ -3,12 +3,14 @@ import {
   AudioLines,
   Blend,
   CircleStop,
+  GraduationCap,
   MessageCircleMore,
   Pin,
   Settings as Gear,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Coach } from "./CoachPanel";
 import { LiveSession } from "./LiveSession";
 import { CaptureIndicators } from "./SessionControls";
 import { Settings } from "./Settings";
@@ -17,8 +19,12 @@ import { useAudio } from "./useAudio";
 import { appVersion } from "./version";
 import "./audio.css";
 
+type View = "session" | "coach" | "settings";
+
 function App() {
-  const [settings, setSettings] = useState(false);
+  const [view, setView] = useState<View>("session");
+  const settings = view === "settings";
+  const coach = view === "coach";
   const [saving, setSaving] = useState(false);
   const [prefs, setPrefs] = useState(readPreferences);
   const [pinned, pin] = useState(false);
@@ -28,9 +34,13 @@ function App() {
   const running = sources.filter((id) => audio.info(id).running);
   useEffect(() => {
     appVersion().then(setVersion, () => setVersion("Versión no disponible"));
-    getCurrentWindow()
-      .isAlwaysOnTop()
-      .then(pin, () => pin(false));
+    try {
+      getCurrentWindow()
+        .isAlwaysOnTop()
+        .then(pin, () => pin(false));
+    } catch {
+      pin(false);
+    }
   }, []);
   useEffect(() => {
     document.documentElement.style.setProperty("--opacity", String(prefs.opacity / 100));
@@ -90,17 +100,26 @@ function App() {
       <nav aria-label="Secciones">
         <button
           type="button"
-          aria-current={!settings ? "page" : undefined}
+          aria-current={view === "session" ? "page" : undefined}
           disabled={saving}
-          onClick={() => setSettings(false)}
+          onClick={() => setView("session")}
         >
           <MessageCircleMore />
           Live Session
         </button>
         <button
           type="button"
+          aria-current={coach ? "page" : undefined}
+          disabled={saving}
+          onClick={() => setView("coach")}
+        >
+          <GraduationCap />
+          Coach
+        </button>
+        <button
+          type="button"
           aria-current={settings ? "page" : undefined}
-          onClick={() => setSettings(true)}
+          onClick={() => setView("settings")}
         >
           <Gear />
           Configuración
@@ -115,13 +134,21 @@ function App() {
               : notice}
           </p>
         )}
-        <div hidden={settings}>
+        <div hidden={view !== "session"}>
           <LiveSession
             audio={audio}
             prefs={prefs}
             save={save}
-            settings={settings}
-            configure={() => setSettings(true)}
+            settings={view !== "session"}
+            configure={() => setView("settings")}
+          />
+        </div>
+        <div hidden={!coach} className="coach-host">
+          <Coach
+            audio={audio}
+            prefs={prefs}
+            active={coach}
+            configure={() => setView("settings")}
           />
         </div>
         {settings && (

@@ -23,6 +23,8 @@
     "allow-delete-profile",
     "allow-request-assistance",
     "allow-cancel-assistance",
+    "allow-request-coach",
+    "allow-cancel-coach",
     "core:window:allow-set-always-on-top",
     "core:window:allow-is-always-on-top",
     "core:window:allow-start-dragging"
