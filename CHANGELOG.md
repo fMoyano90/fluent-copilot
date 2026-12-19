@@ -6,6 +6,7 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- English Coach voice + text roleplay (FC-060): new in-memory **Coach** view (Split Studio layout) with 4 curated technical and commercial scenarios (*Daily standup*, *Entrevista técnica*, *Demo a cliente*, *Negociación de alcance*), optional temporary practice context and opt-in Markdown profile. Supports explicit start/stop English microphone attempts (mutually exclusive with Live Session capture) with editable review before sending, plus typed practice when Deepgram is off; local native Coach voice with auto-play, mute toggle, per-turn replay and automatic stop on speaking or leaving; 4 progressive Assistance Levels (*Sugerencia completa*, *Palabras clave*, *Ayuda bajo demanda* 2-step instant reveal, *Independiente*); hidden-by-default Coach turn translation; brief Spanish per-turn feedback with playable natural English phrasing (no proficiency or pronunciation scores); and an end-of-session **Resumen de práctica**. Backed by `src-tauri/src/coach.rs` (`request_coach`, `cancel_coach`, `gpt-5.4-mini`, `store: false`, strict JSON schema, bounded 20-turn window, static-first input prefix).
 - Filter a microphone echo from the conversation and reply history when playback is split across two adjacent system finals, including long second segments.
 - Show the current memory count even when an older question is selected or memory has been reset.
 
