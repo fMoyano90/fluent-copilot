@@ -29,11 +29,24 @@ const defaultPrefs: Preferences = {
 function makeAudio(overrides?: {
   systemRunning?: boolean;
   micRunning?: boolean;
+  micError?: string;
+  micSession?: number;
   micSegments?: { id: number; text: string }[];
   micPartial?: string;
+  onMicChange?: (start: boolean) => void;
 }): AudioControls {
-  const change = vi.fn(async () => {});
+  let micRunning = Boolean(overrides?.micRunning);
+  const micError = overrides?.micError;
+  const micSession = overrides?.micSession ?? 1;
   const micSegments = overrides?.micSegments ?? [];
+  const change = vi.fn(async (source, start) => {
+    if (source === "mic") {
+      overrides?.onMicChange?.(start);
+      if (!overrides?.onMicChange) {
+        micRunning = start;
+      }
+    }
+  });
   return {
     status: undefined,
     unavailable: false,
@@ -42,8 +55,7 @@ function makeAudio(overrides?: {
     reset: vi.fn(async () => {}),
     change,
     info: (source) => {
-      const running =
-        source === "system" ? Boolean(overrides?.systemRunning) : Boolean(overrides?.micRunning);
+      const running = source === "system" ? Boolean(overrides?.systemRunning) : micRunning;
       return {
         list: undefined,
         refresh: vi.fn(async () => {}),
@@ -52,11 +64,11 @@ function makeAudio(overrides?: {
         stopping: false,
         canStart: !running,
         device: undefined,
-        error: undefined,
+        error: source === "mic" ? micError : undefined,
         current: {
           meter: {
             phase: running ? "running" : "idle",
-            session: 1,
+            session: micSession,
             sequence: 1,
             peak: 0,
             signal_seen: false,
@@ -70,7 +82,7 @@ function makeAudio(overrides?: {
             error: null,
           },
           transcription: {
-            session: 1,
+            session: micSession,
             sequence: 1,
             phase: running ? "listening" : "off",
             language: "en",
@@ -85,7 +97,7 @@ function makeAudio(overrides?: {
                     duration_ms: 500,
                   }))
                 : [],
-            error: null,
+            error: source === "mic" ? (micError ?? null) : null,
             reconnects: 0,
             dropped_frames: 0,
             latency_ms: null,
@@ -256,4 +268,109 @@ test("preserves attempt text when OpenAI fails and blocks mic when Live Session 
 
   expect(document.body.textContent).toContain("límite temporal");
   expect(textarea.value).toBe("Waiting on API credentials.");
+});
+
+test("records voice attempt into editable textarea, locks scenario while active, recovers from mic start error, and cleans up when leaving tab", async () => {
+  let resolveTurn!: (value: unknown) => void;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "speak_english" || command === "stop_speech" || command === "cancel_coach") {
+      return null;
+    }
+    if (command === "request_coach") {
+      const payload = args as { kind: string };
+      if (payload.kind === "start") {
+        return {
+          kind: "start",
+          coachEnglish: "Tell me about your Rust backend.",
+          coachSpanish: "Cuéntame sobre tu backend en Rust.",
+        };
+      }
+      return new Promise((resolve) => {
+        resolveTurn = resolve;
+      });
+    }
+    return null;
+  });
+
+  // 1) Mic start failure resets coachOwnsMic and displays mic error.
+  const failedMicAudio = makeAudio({
+    micError: "Microphone permission denied.",
+    onMicChange: () => {
+      // Simulate failed start: running stays false.
+    },
+  });
+  await act(async () => {
+    root.render(<Coach audio={failedMicAudio} prefs={defaultPrefs} active configure={vi.fn()} />);
+  });
+  await act(async () => buttonByText("Iniciar práctica").click());
+  // Scenario buttons lock once a practice session is active.
+  expect(buttonByText("Daily standup").disabled).toBe(true);
+
+  await act(async () => buttonByText("Hablar intento").click());
+  expect(failedMicAudio.change).toHaveBeenCalledWith("mic", true, true, false, "en");
+  expect(buttonByText("Hablar intento")).toBeTruthy();
+  expect(document.body.textContent).toContain("Microphone permission denied.");
+
+  // 2) Successful voice attempt transfers transcript to editable textarea and registers session.
+  const recordedSessions: number[] = [];
+  let activeAudio = makeAudio({ micSession: 9, micSegments: [{ id: 1, text: "Old text" }] });
+  await act(async () => {
+    root.render(
+      <Coach
+        audio={activeAudio}
+        prefs={defaultPrefs}
+        active
+        onCoachMicSession={(id) => recordedSessions.push(id)}
+        configure={vi.fn()}
+      />,
+    );
+  });
+  await act(async () => buttonByText("Hablar intento").click());
+  expect(recordedSessions).toContain(9);
+
+  // Simulate new speech finalized in the same mic session.
+  activeAudio = makeAudio({
+    micRunning: true,
+    micSession: 9,
+    micSegments: [
+      { id: 1, text: "Old text" },
+      { id: 2, text: "We use bounded queues" },
+    ],
+    micPartial: "in Rust",
+  });
+  await act(async () => {
+    root.render(
+      <Coach
+        audio={activeAudio}
+        prefs={defaultPrefs}
+        active
+        onCoachMicSession={(id) => recordedSessions.push(id)}
+        configure={vi.fn()}
+      />,
+    );
+  });
+  await act(async () => buttonByText("Detener y revisar").click());
+  const textarea = document.querySelector<HTMLTextAreaElement>(
+    'textarea[aria-label="Tu intento en inglés"]',
+  );
+  if (!textarea) throw new Error("Missing attempt textarea");
+  expect(textarea.value).toBe("We use bounded queues in Rust");
+
+  // 3) Switching away (active=false) cancels in-flight request and stops speech.
+  await act(async () => buttonByText("Enviar intento").click());
+  await act(async () => {
+    root.render(
+      <Coach audio={activeAudio} prefs={defaultPrefs} active={false} configure={vi.fn()} />,
+    );
+  });
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+    "cancel_coach",
+    expect.objectContaining({ requestId: expect.any(Number) }),
+  );
+  resolveTurn({
+    kind: "turn",
+    feedback: { workedWell: "Late", naturalEnglish: "Late", adjustment: "" },
+    coachEnglish: "Late?",
+    coachSpanish: "¿Tarde?",
+  });
 });

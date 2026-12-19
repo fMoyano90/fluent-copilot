@@ -10,6 +10,7 @@ function nextCoachRequestId(): number {
 export const maxAttemptChars = 2000;
 export const maxContextChars = 1000;
 export const maxHistoryTurns = 20;
+export const maxHistoryChars = 8000;
 
 export type CoachScenario = "standup" | "interview" | "demo" | "negotiation";
 export type AssistanceLevel = "full" | "keywords" | "on_demand" | "independent";
@@ -204,7 +205,16 @@ export function validatePracticeContext(text: string): string | null {
 }
 
 export function boundedHistory(turns: readonly CoachHistoryTurn[]): CoachHistoryTurn[] {
-  return turns.slice(-maxHistoryTurns).map(({ coach, attempt }) => ({ coach, attempt }));
+  const kept: CoachHistoryTurn[] = [];
+  let chars = 0;
+  for (let i = turns.length - 1; i >= 0 && kept.length < maxHistoryTurns; i--) {
+    const { coach, attempt } = turns[i];
+    const turnChars = countCodePoints(coach) + countCodePoints(attempt);
+    if (chars + turnChars > maxHistoryChars) break;
+    chars += turnChars;
+    kept.push({ coach, attempt });
+  }
+  return kept.reverse();
 }
 
 function isNonEmptyString(value: unknown): value is string {

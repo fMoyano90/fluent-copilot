@@ -7,6 +7,7 @@ import {
   createCoachTracker,
   maxAttemptChars,
   maxContextChars,
+  maxHistoryChars,
   maxHistoryTurns,
   parseCoachResult,
   runCoachRequest,
@@ -28,7 +29,7 @@ test("validates attempt and practice context bounds by Unicode code points", () 
   expect(validatePracticeContext("b".repeat(maxContextChars + 1))).not.toBeNull();
 });
 
-test("bounds history to the latest 20 turns", () => {
+test("bounds history to the latest 20 turns and 8,000 Unicode code points", () => {
   const turns = Array.from({ length: 25 }, (_, i) => ({
     coach: `Question ${i}?`,
     attempt: `Answer ${i}.`,
@@ -37,6 +38,20 @@ test("bounds history to the latest 20 turns", () => {
   expect(trimmed).toHaveLength(maxHistoryTurns);
   expect(trimmed[0]?.coach).toBe("Question 5?");
   expect(trimmed[19]?.coach).toBe("Question 24?");
+
+  const longTurns = Array.from({ length: 5 }, (_, i) => ({
+    coach: `C${i}-${"x".repeat(997)}`,
+    attempt: `A${i}-${"y".repeat(1497)}`,
+  }));
+  const charTrimmed = boundedHistory(longTurns);
+  expect(charTrimmed).toHaveLength(3);
+  expect(charTrimmed[0]?.coach.startsWith("C2-")).toBe(true);
+  expect(charTrimmed[2]?.coach.startsWith("C4-")).toBe(true);
+  const totalChars = charTrimmed.reduce(
+    (sum, turn) => sum + turn.coach.length + turn.attempt.length,
+    0,
+  );
+  expect(totalChars).toBeLessThanOrEqual(maxHistoryChars);
 });
 
 test("parses valid start, turn, and summary results and rejects malformed payloads", () => {

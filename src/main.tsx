@@ -8,7 +8,7 @@ import {
   Pin,
   Settings as Gear,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Coach } from "./CoachPanel";
 import { LiveSession } from "./LiveSession";
@@ -30,7 +30,11 @@ function App() {
   const [pinned, pin] = useState(false);
   const [notice, setNotice] = useState("");
   const [version, setVersion] = useState("");
+  const [coachMicSessions, setCoachMicSessions] = useState<number[]>([]);
   const audio = useAudio(prefs);
+  const recordCoachMicSession = useCallback((sessionId: number) => {
+    setCoachMicSessions((prev) => (prev.includes(sessionId) ? prev : [...prev, sessionId]));
+  }, []);
   const running = sources.filter((id) => audio.info(id).running);
   useEffect(() => {
     appVersion().then(setVersion, () => setVersion("Versión no disponible"));
@@ -140,6 +144,7 @@ function App() {
             prefs={prefs}
             save={save}
             settings={view !== "session"}
+            ignoredMicSessions={coachMicSessions}
             configure={() => setView("settings")}
           />
         </div>
@@ -148,6 +153,7 @@ function App() {
             audio={audio}
             prefs={prefs}
             active={coach}
+            onCoachMicSession={recordCoachMicSession}
             configure={() => setView("settings")}
           />
         </div>

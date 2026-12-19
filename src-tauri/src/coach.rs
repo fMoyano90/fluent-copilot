@@ -988,6 +988,28 @@ mod tests {
             .err(),
             Some(CoachFailure::HistoryInvalid)
         );
+        let too_many_chars = vec![
+            CoachHistoryTurn {
+                coach: "c".repeat(4000),
+                attempt: "a".repeat(2000),
+            },
+            CoachHistoryTurn {
+                coach: "c".repeat(2000),
+                attempt: "a".into(),
+            },
+        ];
+        assert_eq!(
+            validate_request(
+                CoachRequestKind::Turn,
+                CoachScenario::Negotiation,
+                AssistanceLevel::Keywords,
+                None,
+                &too_many_chars,
+                Some("Next attempt."),
+            )
+            .err(),
+            Some(CoachFailure::HistoryInvalid)
+        );
     }
 
     #[test]
@@ -1112,6 +1134,77 @@ mod tests {
                 &serde_json::to_vec(&refusal).unwrap()
             ),
             Err(CoachFailure::ProviderFailed)
+        );
+
+        let extra_start = serde_json::json!({
+            "status": "completed",
+            "output": [{
+                "content": [{
+                    "type": "output_text",
+                    "text": serde_json::json!({
+                        "coach_english": "Hi",
+                        "coach_spanish": "Hola",
+                        "extra": "not allowed"
+                    }).to_string()
+                }]
+            }]
+        });
+        assert_eq!(
+            parse_result(
+                CoachRequestKind::Start,
+                false,
+                &serde_json::to_vec(&extra_start).unwrap()
+            ),
+            Err(CoachFailure::Malformed)
+        );
+
+        let extra_turn = serde_json::json!({
+            "status": "completed",
+            "output": [{
+                "content": [{
+                    "type": "output_text",
+                    "text": serde_json::json!({
+                        "feedback": {
+                            "worked_well": "Bien.",
+                            "natural_english": "Good.",
+                            "adjustment": "",
+                            "score": 95
+                        },
+                        "coach_english": "Next?",
+                        "coach_spanish": "¿Siguiente?"
+                    }).to_string()
+                }]
+            }]
+        });
+        assert_eq!(
+            parse_result(
+                CoachRequestKind::Turn,
+                false,
+                &serde_json::to_vec(&extra_turn).unwrap()
+            ),
+            Err(CoachFailure::Malformed)
+        );
+
+        let extra_summary = serde_json::json!({
+            "status": "completed",
+            "output": [{
+                "content": [{
+                    "type": "output_text",
+                    "text": serde_json::json!({
+                        "strengths": ["Directo."],
+                        "patterns": ["Contracciones."],
+                        "cefr": "B2"
+                    }).to_string()
+                }]
+            }]
+        });
+        assert_eq!(
+            parse_result(
+                CoachRequestKind::Summary,
+                false,
+                &serde_json::to_vec(&extra_summary).unwrap()
+            ),
+            Err(CoachFailure::Malformed)
         );
     }
 

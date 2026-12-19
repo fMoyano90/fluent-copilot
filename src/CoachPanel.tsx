@@ -39,6 +39,7 @@ interface CoachProps {
   prefs: Preferences;
   active: boolean;
   configure: () => void;
+  onCoachMicSession?: (sessionId: number) => void;
 }
 
 interface CompletedTurn {
@@ -190,7 +191,7 @@ function FeedbackBlocks({
   );
 }
 
-export function Coach({ audio, prefs, active, configure }: CoachProps) {
+export function Coach({ audio, prefs, active, configure, onCoachMicSession }: CoachProps) {
   const [scenario, setScenario] = useState<CoachScenario>("interview");
   const [scenarioContext, setScenarioContext] = useState("");
   const [includeProfile, setIncludeProfile] = useState(false);
@@ -205,6 +206,8 @@ export function Coach({ audio, prefs, active, configure }: CoachProps) {
   const [pending, setPending] = useState<"start" | "turn" | "summary" | null>(null);
   const [error, setError] = useState("");
   const [coachOwnsMic, setCoachOwnsMic] = useState(false);
+  const [micStarting, setMicStarting] = useState(false);
+  const [micAttempted, setMicAttempted] = useState(false);
 
   const tracker = useRef(createCoachTracker()).current;
   const micBaseline = useRef<{ session: number | null; segmentId: number }>({
@@ -219,6 +222,23 @@ export function Coach({ audio, prefs, active, configure }: CoachProps) {
   const liveTranscript = coachOwnsMic
     ? collectMicSpeech(audio, micBaseline.current.session, micBaseline.current.segmentId)
     : "";
+  const micSessionId = micInfo.current?.transcription.session;
+  const micError = micAttempted ? (micInfo.error ?? "") : "";
+  const sessionLocked = pending !== null || currentTurn !== null || summary !== null;
+
+  // Release coach mic ownership if capture fails to start or stops unexpectedly.
+  useEffect(() => {
+    if (coachOwnsMic && !micStarting && !micInfo.running) {
+      setCoachOwnsMic(false);
+    }
+  }, [coachOwnsMic, micInfo.running, micStarting]);
+
+  // Register mic transcription sessions started by Coach so Live Session ignores them.
+  useEffect(() => {
+    if (coachOwnsMic && micInfo.running && micSessionId !== undefined) {
+      onCoachMicSession?.(micSessionId);
+    }
+  }, [coachOwnsMic, micInfo.running, micSessionId, onCoachMicSession]);
 
   const attemptLength = countCodePoints(draft);
   const contextLength = countCodePoints(scenarioContext);
@@ -267,6 +287,7 @@ export function Coach({ audio, prefs, active, configure }: CoachProps) {
     setShowTranslation(false);
     setOnDemandStep(0);
     setError("");
+    setMicAttempted(false);
   }
 
   function historyTurns(): CoachHistoryTurn[] {
@@ -438,8 +459,18 @@ export function Coach({ audio, prefs, active, configure }: CoachProps) {
       segmentId: maxId,
     };
     setError("");
+    setMicAttempted(true);
+    setMicStarting(true);
     setCoachOwnsMic(true);
-    await audio.change("mic", true, true, false, "en");
+    try {
+      await audio.change("mic", true, true, false, "en");
+      const nextSession = audio.info("mic").current?.transcription.session;
+      if (audio.info("mic").running && nextSession !== undefined) {
+        onCoachMicSession?.(nextSession);
+      }
+    } finally {
+      setMicStarting(false);
+    }
   }
 
   function cancelActive() {
@@ -463,7 +494,10 @@ export function Coach({ audio, prefs, active, configure }: CoachProps) {
               type="button"
               className="coach-pill"
               aria-pressed={scenario === item.id}
-              disabled={pending !== null}
+              disabled={sessionLocked}
+              title={
+                sessionLocked ? "Pulsa Nueva práctica para cambiar de escenario" : undefined
+              }
               onClick={() => setScenario(item.id)}
             >
               {item.label}
@@ -569,14 +603,17 @@ export function Coach({ audio, prefs, active, configure }: CoachProps) {
         </div>
       )}
 
-      {error && (
+      {(error || micError) && (
         <div className="coach-card coach-error" role="alert">
-          <span>{error}</span>
+          <span>{error || micError}</span>
           <button
             type="button"
             className="coach-muted-btn"
             aria-label="Cerrar error"
-            onClick={() => setError("")}
+            onClick={() => {
+              setError("");
+              setMicAttempted(false);
+            }}
           >
             <X />
           </button>
