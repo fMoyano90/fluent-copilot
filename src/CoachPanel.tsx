@@ -78,6 +78,17 @@ function collectMicSpeech(
   return [...finals, ...(partial ? [partial] : [])].join(" ").trim();
 }
 
+function takeCodePoints(text: string, limit: number): string {
+  let out = "";
+  let count = 0;
+  for (const ch of text) {
+    if (count >= limit) break;
+    out += ch;
+    count++;
+  }
+  return out;
+}
+
 function HintPanel({
   level,
   hint,
@@ -120,6 +131,24 @@ function HintPanel({
       {!hint && !canRequestHint && (
         <p className="coach-note">
           Inicia una práctica para ver pistas y sugerencias para cada turno.
+        </p>
+      )}
+      {!hint && canRequestHint && level === "on_demand" && (
+        <div>
+          <button
+            type="button"
+            className="coach-muted-btn"
+            disabled={hintPending}
+            onClick={onRequestHint}
+          >
+            <HelpCircle />
+            {hintPending ? "Generando ayuda…" : "Pedir ayuda"}
+          </button>
+        </div>
+      )}
+      {!hint && canRequestHint && level !== "on_demand" && (
+        <p className="coach-note">
+          Este turno empezó sin pistas. Pulsa <strong>Otra sugerencia</strong> para generarlas ahora.
         </p>
       )}
       {hint && level === "on_demand" && onDemandStep < 2 && (
@@ -234,7 +263,10 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   const [onDemandStep, setOnDemandStep] = useState<0 | 1 | 2>(0);
   const [draft, setDraft] = useState("");
   const [hintGuidance, setHintGuidance] = useState("");
-  const [failedSpokenAttempt, setFailedSpokenAttempt] = useState<string | null>(null);
+  const [failedSpokenAttempt, setFailedSpokenAttempt] = useState<{
+    text: string;
+    truncated: boolean;
+  } | null>(null);
   const [completed, setCompleted] = useState<CompletedTurn[]>([]);
   const [currentTurn, setCurrentTurn] = useState<ActiveTurn | null>(null);
   const [summary, setSummary] = useState<SessionSummary | null>(null);
@@ -397,6 +429,12 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     const sourceText = isSpoken ? spokenText : draft;
     const attemptError = validateAttempt(sourceText);
     if (attemptError) {
+      if (isSpoken && countCodePoints(sourceText) > maxAttemptChars) {
+        setFailedSpokenAttempt({
+          text: takeCodePoints(sourceText.trim(), maxAttemptChars),
+          truncated: true,
+        });
+      }
       setError(attemptError);
       return;
     }
@@ -439,7 +477,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       setOnDemandStep(0);
       if (autoVoiceRef.current) playVoice(result.coachEnglish);
     } catch (err) {
-      if (isSpoken) setFailedSpokenAttempt(attemptText);
+      if (isSpoken) setFailedSpokenAttempt({ text: attemptText, truncated: false });
       setError(err instanceof Error ? err.message : "No se pudo evaluar el intento.");
     } finally {
       setPending((current) => (current === "turn" ? null : current));
@@ -447,7 +485,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   }
 
   async function requestAlternativeHint() {
-    if (!currentTurn || pending || !prefs.openai) return;
+    if (!currentTurn || pending || coachOwnsMic || !prefs.openai) return;
     const guidanceError = validatePracticeContext(hintGuidance);
     if (guidanceError) {
       setError(guidanceError);
@@ -648,9 +686,11 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
               <button
                 type="button"
                 className="outline"
-                onClick={() => void submitAttempt(failedSpokenAttempt)}
+                onClick={() => void submitAttempt(failedSpokenAttempt.text)}
               >
-                Reintentar envío
+                {failedSpokenAttempt.truncated
+                  ? `Enviar primeros ${maxAttemptChars} caracteres`
+                  : "Reintentar envío"}
               </button>
             )}
             <button
@@ -900,6 +940,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                   canRequestHint={
                     currentTurn !== null &&
                     prefs.openai &&
+                    !coachOwnsMic &&
                     (pending === null || pending === "hint")
                   }
                   hintGuidance={hintGuidance}

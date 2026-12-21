@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -6,15 +7,22 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, process::Command, sync::oneshot, time::timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Mutex as AsyncMutex, oneshot},
+    time::timeout,
+};
 
 const FAILED: &str = "Playback unavailable";
 const NO_VOICE: &str = "No English voice";
+const VOICE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub(crate) struct Speech {
     playback: Mutex<Playback>,
-    voice_cache: Arc<Mutex<Option<String>>>,
+    // Async mutex deduplicates concurrent cold `/usr/bin/say -v ?` probes (warm-up vs first turn).
+    voice_cache: Arc<AsyncMutex<Option<String>>>,
     warmed: AtomicBool,
 }
 
@@ -56,17 +64,6 @@ impl Speech {
         self.cancel(u64::MAX);
     }
 
-    fn cached_voice(&self) -> Option<String> {
-        self.voice_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_cached_voice(&self, voice: Option<String>) {
-        *self.voice_cache.lock().unwrap_or_else(|e| e.into_inner()) = voice;
-    }
-
     /// Pre-resolves the preferred English voice once in the background so the first spoken turn
     /// does not pay the multi-second `/usr/bin/say -v ?` enumeration cost.
     pub(crate) fn warm_voice_cache(&self) {
@@ -75,19 +72,56 @@ impl Speech {
         }
         let cache = Arc::clone(&self.voice_cache);
         tauri::async_runtime::spawn(async move {
-            if let Ok(voice) = probe_english_voice().await {
-                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(voice);
+            let mut guard = cache.lock().await;
+            if guard.is_some() {
+                return;
+            }
+            if let Ok(Ok(voice)) = timeout(VOICE_PROBE_TIMEOUT, probe_english_voice()).await {
+                *guard = Some(voice);
             }
         });
     }
 
-    async fn resolve_voice(&self) -> Result<(String, bool), &'static str> {
-        if let Some(voice) = self.cached_voice() {
-            return Ok((voice, true));
+    async fn resolve_voice_with<P, PFut>(
+        &self,
+        probe: &mut P,
+    ) -> Result<(String, bool), &'static str>
+    where
+        P: FnMut() -> PFut,
+        PFut: Future<Output = Result<String, &'static str>>,
+    {
+        let mut guard = self.voice_cache.lock().await;
+        if let Some(voice) = guard.as_ref() {
+            return Ok((voice.clone(), true));
         }
-        let voice = probe_english_voice().await?;
-        self.set_cached_voice(Some(voice.clone()));
+        let voice = timeout(VOICE_PROBE_TIMEOUT, probe())
+            .await
+            .map_err(|_| FAILED)??;
+        *guard = Some(voice.clone());
         Ok((voice, false))
+    }
+
+    async fn refresh_voice_with<P, PFut>(
+        &self,
+        failed_voice: &str,
+        probe: &mut P,
+    ) -> Result<String, &'static str>
+    where
+        P: FnMut() -> PFut,
+        PFut: Future<Output = Result<String, &'static str>>,
+    {
+        let mut guard = self.voice_cache.lock().await;
+        if guard.as_deref() == Some(failed_voice) {
+            *guard = None;
+        }
+        if let Some(voice) = guard.as_ref() {
+            return Ok(voice.clone());
+        }
+        let fresh = timeout(VOICE_PROBE_TIMEOUT, probe())
+            .await
+            .map_err(|_| FAILED)??;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 }
 
@@ -145,18 +179,34 @@ async fn say_with_voice(voice: &str, text: &str) -> Result<(), &'static str> {
         .ok_or(FAILED)
 }
 
-async fn play(state: &Speech, text: &str) -> Result<(), &'static str> {
-    let (voice, from_cache) = state.resolve_voice().await?;
-    match say_with_voice(&voice, text).await {
+async fn play_with<P, PFut, S, SFut>(
+    state: &Speech,
+    text: &str,
+    mut probe: P,
+    mut say: S,
+) -> Result<(), &'static str>
+where
+    P: FnMut() -> PFut,
+    PFut: Future<Output = Result<String, &'static str>>,
+    S: FnMut(String, String) -> SFut,
+    SFut: Future<Output = Result<(), &'static str>>,
+{
+    let (voice, from_cache) = state.resolve_voice_with(&mut probe).await?;
+    match say(voice.clone(), text.to_owned()).await {
         Ok(()) => Ok(()),
         Err(_) if from_cache => {
-            state.set_cached_voice(None);
-            let fresh = probe_english_voice().await?;
-            state.set_cached_voice(Some(fresh.clone()));
-            say_with_voice(&fresh, text).await
+            let fresh = state.refresh_voice_with(&voice, &mut probe).await?;
+            say(fresh, text.to_owned()).await
         }
         Err(error) => Err(error),
     }
+}
+
+async fn play(state: &Speech, text: &str) -> Result<(), &'static str> {
+    play_with(state, text, probe_english_voice, |voice, text| async move {
+        say_with_voice(&voice, &text).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -195,6 +245,7 @@ pub(crate) async fn open_voice_settings() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn invalid_text_does_not_replace_playback() {
@@ -234,13 +285,45 @@ mod tests {
         assert_eq!(english_voice("Otra es_CL # en_US"), None);
     }
 
-    #[test]
-    fn voice_cache_stores_and_clears_resolved_voice() {
+    #[tokio::test]
+    async fn cached_voice_failure_invalidates_and_reprobes_once() {
         let speech = Speech::default();
-        assert_eq!(speech.cached_voice(), None);
-        speech.set_cached_voice(Some("Samantha".into()));
-        assert_eq!(speech.cached_voice().as_deref(), Some("Samantha"));
-        speech.set_cached_voice(None);
-        assert_eq!(speech.cached_voice(), None);
+        *speech.voice_cache.lock().await = Some("RemovedVoice".into());
+        let probes = AtomicUsize::new(0);
+        let attempts = Mutex::new(Vec::<String>::new());
+
+        let result = play_with(
+            &speech,
+            "Hello",
+            || {
+                let count = probes.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if count == 0 {
+                        Ok("Daniel".into())
+                    } else {
+                        Err(NO_VOICE)
+                    }
+                }
+            },
+            |voice, _text| {
+                attempts.lock().unwrap().push(voice.clone());
+                async move {
+                    if voice == "RemovedVoice" {
+                        Err(FAILED)
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec!["RemovedVoice".to_owned(), "Daniel".to_owned()]
+        );
+        assert_eq!(speech.voice_cache.lock().await.as_deref(), Some("Daniel"));
     }
 }

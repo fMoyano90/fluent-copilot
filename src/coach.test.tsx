@@ -420,3 +420,63 @@ test("recovers from mic start error, offers retry on failed spoken attempt, and 
     });
   });
 });
+
+test("handles empty voice stop, hides hint requests while recording, and avoids blank panel when switching from independent to on-demand", async () => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "speak_english" || command === "stop_speech") return null;
+    if (command === "request_coach") {
+      const payload = args as { kind: string };
+      if (payload.kind === "start") {
+        return {
+          kind: "start",
+          coachEnglish: "How do you handle backpressure?",
+          coachSpanish: "¿Cómo manejas el backpressure?",
+        };
+      }
+      if (payload.kind === "hint") {
+        return {
+          kind: "hint",
+          hint: {
+            keywords: ["bounded queue", "drop oldest"],
+            structureCue: "Política + razón",
+            fullEnglish: "We drop full blocks when the bounded queue fills up.",
+            fullSpanish: "Descartamos bloques completos cuando se llena la cola acotada.",
+          },
+        };
+      }
+    }
+    return null;
+  });
+
+  const audio = makeAudio({ micSession: 20 });
+  await act(async () => {
+    root.render(<Coach audio={audio} prefs={defaultPrefs} active configure={vi.fn()} />);
+  });
+
+  // Start in Independent mode (hint === undefined), then switch to Ayuda bajo demanda.
+  await act(async () => buttonByText("Independiente").click());
+  await act(async () => buttonByText("Iniciar práctica").click());
+  await act(async () => buttonByText("Ayuda bajo demanda").click());
+  expect(buttonByText("Pedir ayuda")).toBeTruthy();
+
+  // While recording, hint request controls are hidden/blocked so Detener y enviar stays available.
+  await act(async () => buttonByText("Hablar intento").click());
+  expect(
+    Array.from(document.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Pedir ayuda"),
+    ),
+  ).toBeUndefined();
+
+  // Stopping with no captured speech reports a clear error without calling request_coach.
+  const callsBeforeStop = vi.mocked(invoke).mock.calls.filter(([c]) => c === "request_coach").length;
+  await act(async () => buttonByText("Detener y enviar").click());
+  expect(document.body.textContent).toContain("No se detectó voz en tu intento");
+  const callsAfterStop = vi.mocked(invoke).mock.calls.filter(([c]) => c === "request_coach").length;
+  expect(callsAfterStop).toBe(callsBeforeStop);
+
+  // Clicking Pedir ayuda after stopping fetches a hint on demand.
+  await act(async () => buttonByText("Pedir ayuda").click());
+  expect(document.body.textContent).toContain(
+    "We drop full blocks when the bounded queue fills up.",
+  );
+});
