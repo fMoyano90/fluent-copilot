@@ -1196,6 +1196,7 @@ button:enabled:hover {
   padding: 12px 14px;
 }
 .coach-header {
+  flex: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1246,37 +1247,8 @@ button:enabled:hover {
   background: rgb(255 255 255 / 0.1);
   color: #fff;
 }
-.coach-setup-details {
-  padding: 8px 14px;
-}
-.coach-setup-summary {
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--sub);
-}
-.coach-setup-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-.coach-setup-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.coach-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--sub);
-}
 .coach-notice {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1284,6 +1256,7 @@ button:enabled:hover {
   flex-wrap: wrap;
 }
 .coach-error {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1326,11 +1299,13 @@ button:enabled:hover {
   padding: 20px 10px;
 }
 .coach-turn-pair {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 .coach-bubble {
+  flex: none;
   padding: 10px 12px;
   border-radius: 12px;
   border: 1px solid var(--line);
@@ -1371,6 +1346,7 @@ button:enabled:hover {
   font-size: 13px;
 }
 .coach-composer {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1441,6 +1417,26 @@ button:enabled:hover {
   border: 1px solid rgb(190 170 255 / 0.3);
   color: #f3efff;
   font-size: 12px;
+}
+.coach-hint-refine {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 4px;
+}
+.coach-hint-input {
+  flex: 1;
+  min-width: 0;
+  background: rgb(8 11 26 / 0.78);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 9px;
+  color: #fff;
+  font-size: 12.5px;
+}
+.coach-hint-input:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
 }
 .coach-feedback-list {
   display: flex;

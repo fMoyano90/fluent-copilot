@@ -1,11 +1,30 @@
-use std::{process::Stdio, sync::Mutex, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, sync::oneshot, time::timeout};
+use std::{
+    future::Future,
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    process::Command,
+    sync::{Mutex as AsyncMutex, oneshot},
+    time::timeout,
+};
 
 const FAILED: &str = "Playback unavailable";
 const NO_VOICE: &str = "No English voice";
+const VOICE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
-pub(crate) struct Speech(Mutex<Playback>);
+pub(crate) struct Speech {
+    playback: Mutex<Playback>,
+    // Async mutex deduplicates concurrent cold `/usr/bin/say -v ?` probes (warm-up vs first turn).
+    voice_cache: Arc<AsyncMutex<Option<String>>>,
+    warmed: AtomicBool,
+}
 
 #[derive(Default)]
 struct Playback {
@@ -22,7 +41,7 @@ impl Speech {
         if text.trim().is_empty() || text.chars().count() > 4096 {
             return Err(FAILED);
         }
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.playback.lock().unwrap_or_else(|e| e.into_inner());
         // Both starts and stops supersede older commands, regardless of IPC arrival order.
         if request_id <= state.latest {
             return Ok(None);
@@ -34,7 +53,7 @@ impl Speech {
     }
 
     fn cancel(&self, request_id: u64) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.playback.lock().unwrap_or_else(|e| e.into_inner());
         if request_id >= state.latest {
             state.latest = request_id;
             state.stop.take();
@@ -43,6 +62,66 @@ impl Speech {
 
     pub(crate) fn shutdown(&self) {
         self.cancel(u64::MAX);
+    }
+
+    /// Pre-resolves the preferred English voice once in the background so the first spoken turn
+    /// does not pay the multi-second `/usr/bin/say -v ?` enumeration cost.
+    pub(crate) fn warm_voice_cache(&self) {
+        if self.warmed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let cache = Arc::clone(&self.voice_cache);
+        tauri::async_runtime::spawn(async move {
+            let mut guard = cache.lock().await;
+            if guard.is_some() {
+                return;
+            }
+            if let Ok(Ok(voice)) = timeout(VOICE_PROBE_TIMEOUT, probe_english_voice()).await {
+                *guard = Some(voice);
+            }
+        });
+    }
+
+    async fn resolve_voice_with<P, PFut>(
+        &self,
+        probe: &mut P,
+    ) -> Result<(String, bool), &'static str>
+    where
+        P: FnMut() -> PFut,
+        PFut: Future<Output = Result<String, &'static str>>,
+    {
+        let mut guard = self.voice_cache.lock().await;
+        if let Some(voice) = guard.as_ref() {
+            return Ok((voice.clone(), true));
+        }
+        let voice = timeout(VOICE_PROBE_TIMEOUT, probe())
+            .await
+            .map_err(|_| FAILED)??;
+        *guard = Some(voice.clone());
+        Ok((voice, false))
+    }
+
+    async fn refresh_voice_with<P, PFut>(
+        &self,
+        failed_voice: &str,
+        probe: &mut P,
+    ) -> Result<String, &'static str>
+    where
+        P: FnMut() -> PFut,
+        PFut: Future<Output = Result<String, &'static str>>,
+    {
+        let mut guard = self.voice_cache.lock().await;
+        if guard.as_deref() == Some(failed_voice) {
+            *guard = None;
+        }
+        if let Some(voice) = guard.as_ref() {
+            return Ok(voice.clone());
+        }
+        let fresh = timeout(VOICE_PROBE_TIMEOUT, probe())
+            .await
+            .map_err(|_| FAILED)??;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 }
 
@@ -61,7 +140,7 @@ fn english_voice(list: &str) -> Option<&str> {
         })
 }
 
-async fn play(text: &str) -> Result<(), &'static str> {
+async fn probe_english_voice() -> Result<String, &'static str> {
     let list = Command::new("/usr/bin/say")
         .args(["-v", "?"])
         .kill_on_drop(true)
@@ -72,7 +151,10 @@ async fn play(text: &str) -> Result<(), &'static str> {
         return Err(FAILED);
     }
     let voices = String::from_utf8_lossy(&list.stdout);
-    let voice = english_voice(&voices).ok_or(NO_VOICE)?;
+    english_voice(&voices).map(str::to_owned).ok_or(NO_VOICE)
+}
+
+async fn say_with_voice(voice: &str, text: &str) -> Result<(), &'static str> {
     // Keep untrusted speech out of process arguments and disable embedded speech commands.
     let mut child = Command::new("/usr/bin/say")
         .args(["-v", voice, "-f", "-"])
@@ -97,6 +179,36 @@ async fn play(text: &str) -> Result<(), &'static str> {
         .ok_or(FAILED)
 }
 
+async fn play_with<P, PFut, S, SFut>(
+    state: &Speech,
+    text: &str,
+    mut probe: P,
+    mut say: S,
+) -> Result<(), &'static str>
+where
+    P: FnMut() -> PFut,
+    PFut: Future<Output = Result<String, &'static str>>,
+    S: FnMut(String, String) -> SFut,
+    SFut: Future<Output = Result<(), &'static str>>,
+{
+    let (voice, from_cache) = state.resolve_voice_with(&mut probe).await?;
+    match say(voice.clone(), text.to_owned()).await {
+        Ok(()) => Ok(()),
+        Err(_) if from_cache => {
+            let fresh = state.refresh_voice_with(&voice, &mut probe).await?;
+            say(fresh, text.to_owned()).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn play(state: &Speech, text: &str) -> Result<(), &'static str> {
+    play_with(state, text, probe_english_voice, |voice, text| async move {
+        say_with_voice(&voice, &text).await
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn speak_english(
     state: tauri::State<'_, Speech>,
@@ -109,7 +221,7 @@ pub(crate) async fn speak_english(
     tokio::select! {
         biased;
         _ = stopped => Ok(()),
-        result = timeout(Duration::from_secs(600), play(&text)) => result.unwrap_or(Err(FAILED)),
+        result = timeout(Duration::from_secs(600), play(&state, &text)) => result.unwrap_or(Err(FAILED)),
     }
 }
 
@@ -133,6 +245,7 @@ pub(crate) async fn open_voice_settings() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn invalid_text_does_not_replace_playback() {
@@ -170,5 +283,47 @@ mod tests {
             Some("Voice Name (UK)")
         );
         assert_eq!(english_voice("Otra es_CL # en_US"), None);
+    }
+
+    #[tokio::test]
+    async fn cached_voice_failure_invalidates_and_reprobes_once() {
+        let speech = Speech::default();
+        *speech.voice_cache.lock().await = Some("RemovedVoice".into());
+        let probes = AtomicUsize::new(0);
+        let attempts = Mutex::new(Vec::<String>::new());
+
+        let result = play_with(
+            &speech,
+            "Hello",
+            || {
+                let count = probes.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if count == 0 {
+                        Ok("Daniel".into())
+                    } else {
+                        Err(NO_VOICE)
+                    }
+                }
+            },
+            |voice, _text| {
+                attempts.lock().unwrap().push(voice.clone());
+                async move {
+                    if voice == "RemovedVoice" {
+                        Err(FAILED)
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *attempts.lock().unwrap(),
+            vec!["RemovedVoice".to_owned(), "Daniel".to_owned()]
+        );
+        assert_eq!(speech.voice_cache.lock().await.as_deref(), Some("Daniel"));
     }
 }

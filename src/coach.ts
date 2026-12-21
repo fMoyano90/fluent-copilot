@@ -14,7 +14,7 @@ export const maxHistoryChars = 8000;
 
 export type CoachScenario = "standup" | "interview" | "demo" | "negotiation";
 export type AssistanceLevel = "full" | "keywords" | "on_demand" | "independent";
-export type CoachRequestKind = "start" | "turn" | "summary";
+export type CoachRequestKind = "start" | "turn" | "hint" | "summary";
 
 export interface CoachHistoryTurn {
   coach: string;
@@ -47,6 +47,10 @@ export type CoachResult =
       coachEnglish: string;
       coachSpanish: string;
       hint?: TurnHint;
+    }
+  | {
+      kind: "hint";
+      hint: TurnHint;
     }
   | {
       kind: "summary";
@@ -298,6 +302,11 @@ export function parseCoachResult(value: unknown, expected: CoachRequestKind): Co
       hint,
     };
   }
+  if (expected === "hint") {
+    const hint = parseHint(candidate.hint);
+    if (!hint) return null;
+    return { kind: "hint", hint };
+  }
   if (!isStringArray(candidate.strengths) || !isStringArray(candidate.patterns)) {
     return null;
   }
@@ -325,6 +334,8 @@ export interface CoachRequestParams {
   includeProfile?: boolean;
   history: readonly CoachHistoryTurn[];
   attempt?: string;
+  currentCoachTurn?: string;
+  hintRequest?: string;
 }
 
 export async function runCoachRequest(
@@ -349,6 +360,8 @@ export async function runCoachRequest(
   if (params.scenarioContext?.trim()) payload.scenarioContext = params.scenarioContext;
   if (params.includeProfile) payload.includeProfile = true;
   if (params.attempt !== undefined) payload.attempt = params.attempt;
+  if (params.currentCoachTurn !== undefined) payload.currentCoachTurn = params.currentCoachTurn;
+  if (params.hintRequest?.trim()) payload.hintRequest = params.hintRequest;
 
   try {
     const raw = await invoke("request_coach", payload);
