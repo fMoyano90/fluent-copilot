@@ -39,6 +39,10 @@ fn main() -> tauri::Result<()> {
         .manage(assistance::Assistance::default())
         .manage(coach::Coach::default())
         .manage(speech::Speech::default())
+        .setup(|app| {
+            app.state::<speech::Speech>().warm_voice_cache();
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             app_version,
             speech::speak_english,

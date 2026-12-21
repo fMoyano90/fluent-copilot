@@ -9,7 +9,11 @@ interface PlaybackCallbacks {
   onError: (message: string) => void;
 }
 
-function startSpeechPlayback(text: string, callbacks: PlaybackCallbacks): () => void {
+function startSpeechPlayback(
+  text: string,
+  callbacks: PlaybackCallbacks,
+  preferNative = false,
+): () => void {
   let stopped = false;
   let cancelCurrent: () => void = () => {};
 
@@ -41,7 +45,7 @@ function startSpeechPlayback(text: string, callbacks: PlaybackCallbacks): () => 
   const synth = typeof window !== "undefined" ? window.speechSynthesis : undefined;
   const voices = synth?.getVoices().filter((v) => v.localService && /^en[-_]/i.test(v.lang));
   const voice = voices?.find((v) => /^(Samantha|Daniel)\b/.test(v.name)) ?? voices?.[0];
-  if (!voice || !synth) {
+  if (preferNative || !voice || !synth) {
     nativeSpeech();
   } else {
     const speech = new SpeechSynthesisUtterance(text);
@@ -129,16 +133,21 @@ export function useVoicePlayer() {
     stop();
     setMessage("");
     setPlayingText(trimmed);
-    const cancel = startSpeechPlayback(trimmed, {
-      onEnd: () => {
-        if (active.current !== cancel) return;
-        active.current = null;
-        setPlayingText(null);
+    // Prefer native macOS speech so async auto-play after network awaits is not blocked by WKWebView.
+    const cancel = startSpeechPlayback(
+      trimmed,
+      {
+        onEnd: () => {
+          if (active.current !== cancel) return;
+          active.current = null;
+          setPlayingText(null);
+        },
+        onError: (msg) => {
+          if (active.current === cancel) setMessage(msg);
+        },
       },
-      onError: (msg) => {
-        if (active.current === cancel) setMessage(msg);
-      },
-    });
+      true,
+    );
     active.current = cancel;
   }).current;
 

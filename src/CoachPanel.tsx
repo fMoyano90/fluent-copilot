@@ -84,12 +84,22 @@ function HintPanel({
   onDemandStep,
   onRevealMore,
   onPlay,
+  canRequestHint,
+  hintGuidance,
+  onHintGuidanceChange,
+  onRequestHint,
+  hintPending,
 }: {
   level: AssistanceLevel;
   hint?: TurnHint;
   onDemandStep: 0 | 1 | 2;
   onRevealMore: () => void;
   onPlay: (text: string) => void;
+  canRequestHint: boolean;
+  hintGuidance: string;
+  onHintGuidanceChange: (value: string) => void;
+  onRequestHint: () => void;
+  hintPending: boolean;
 }) {
   if (level === "independent") {
     return (
@@ -99,19 +109,20 @@ function HintPanel({
       </p>
     );
   }
-  if (!hint) {
-    return (
-      <p className="coach-note">
-        Las pistas aparecerán a partir del siguiente turno del Coach con este nivel.
-      </p>
-    );
-  }
   const showKeywords =
-    level === "keywords" || level === "full" || (level === "on_demand" && onDemandStep >= 1);
-  const showFull = level === "full" || (level === "on_demand" && onDemandStep >= 2);
+    !!hint &&
+    (level === "keywords" || level === "full" || (level === "on_demand" && onDemandStep >= 1));
+  const showFull = !!hint && (level === "full" || (level === "on_demand" && onDemandStep >= 2));
+  const showRefineForm =
+    canRequestHint && (showFull || (!hint && level !== "on_demand") || onDemandStep >= 1);
   return (
     <div className="coach-stack">
-      {level === "on_demand" && onDemandStep < 2 && (
+      {!hint && !canRequestHint && (
+        <p className="coach-note">
+          Inicia una práctica para ver pistas y sugerencias para cada turno.
+        </p>
+      )}
+      {hint && level === "on_demand" && onDemandStep < 2 && (
         <div>
           <button type="button" className="coach-muted-btn" onClick={onRevealMore}>
             <HelpCircle />
@@ -119,7 +130,7 @@ function HintPanel({
           </button>
         </div>
       )}
-      {showKeywords && (
+      {showKeywords && hint && (
         <div>
           <small>Estructura: {hint.structureCue}</small>
           <div className="coach-hint-chips">
@@ -131,7 +142,7 @@ function HintPanel({
           </div>
         </div>
       )}
-      {showFull && (
+      {showFull && hint && (
         <div className="coach-fb-block">
           <strong>Sugerencia completa</strong>
           <div className="coach-fb-natural">
@@ -148,6 +159,30 @@ function HintPanel({
           </div>
           <p className="coach-subtext">{hint.fullSpanish}</p>
         </div>
+      )}
+      {showRefineForm && (
+        <form
+          className="coach-hint-refine"
+          onSubmit={(event) => {
+            event.preventDefault();
+            onRequestHint();
+          }}
+        >
+          <input
+            type="text"
+            className="coach-hint-input"
+            aria-label="Matiz o idea para otra sugerencia"
+            placeholder="Matiz opcional (ej.: quiero decir que usamos caché)…"
+            maxLength={maxContextChars}
+            disabled={hintPending}
+            value={hintGuidance}
+            onChange={(event) => onHintGuidanceChange(event.currentTarget.value)}
+          />
+          <button type="submit" className="coach-muted-btn" disabled={hintPending}>
+            <RotateCcw />
+            {hintPending ? "Generando…" : "Otra sugerencia"}
+          </button>
+        </form>
       )}
     </div>
   );
@@ -193,23 +228,26 @@ function FeedbackBlocks({
 
 export function Coach({ audio, prefs, active, configure, onCoachMicSession }: CoachProps) {
   const [scenario, setScenario] = useState<CoachScenario>("interview");
-  const [scenarioContext, setScenarioContext] = useState("");
-  const [includeProfile, setIncludeProfile] = useState(false);
   const [level, setLevelState] = useState<AssistanceLevel>("on_demand");
   const [autoVoice, setAutoVoice] = useState(true);
   const [showTranslation, setShowTranslation] = useState(false);
   const [onDemandStep, setOnDemandStep] = useState<0 | 1 | 2>(0);
   const [draft, setDraft] = useState("");
+  const [hintGuidance, setHintGuidance] = useState("");
+  const [failedSpokenAttempt, setFailedSpokenAttempt] = useState<string | null>(null);
   const [completed, setCompleted] = useState<CompletedTurn[]>([]);
   const [currentTurn, setCurrentTurn] = useState<ActiveTurn | null>(null);
   const [summary, setSummary] = useState<SessionSummary | null>(null);
-  const [pending, setPending] = useState<"start" | "turn" | "summary" | null>(null);
+  const [pending, setPending] = useState<"start" | "turn" | "hint" | "summary" | null>(null);
   const [error, setError] = useState("");
   const [coachOwnsMic, setCoachOwnsMic] = useState(false);
   const [micStarting, setMicStarting] = useState(false);
   const [micAttempted, setMicAttempted] = useState(false);
 
   const tracker = useRef(createCoachTracker()).current;
+  const feedRef = useRef<HTMLDivElement>(null);
+  const autoVoiceRef = useRef(autoVoice);
+  autoVoiceRef.current = autoVoice;
   const micBaseline = useRef<{ session: number | null; segmentId: number }>({
     session: null,
     segmentId: -1,
@@ -219,12 +257,27 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   const micInfo = audio.info("mic");
   const systemInfo = audio.info("system");
   const liveSessionCapturing = systemInfo.running || (micInfo.running && !coachOwnsMic);
+  const voiceMode = prefs.deepgram && !liveSessionCapturing;
   const liveTranscript = coachOwnsMic
     ? collectMicSpeech(audio, micBaseline.current.session, micBaseline.current.segmentId)
     : "";
   const micSessionId = micInfo.current?.transcription.session;
   const micError = micAttempted ? (micInfo.error ?? "") : "";
   const sessionLocked = pending !== null || currentTurn !== null || summary !== null;
+
+  const attemptLength = countCodePoints(draft);
+  const overAttempt = attemptLength > maxAttemptChars;
+  const latestFeedback = completed[completed.length - 1]?.feedback;
+  const scenarioInfo = coachScenarios.find((item) => item.id === scenario) ?? coachScenarios[0];
+
+  // Auto-scroll conversation feed to the latest turn as messages grow.
+  const scrollKey = `${completed.length}:${currentTurn?.number ?? 0}:${showTranslation}:${pending ?? ""}`;
+  useEffect(() => {
+    void scrollKey;
+    const feed = feedRef.current;
+    if (!feed) return;
+    feed.scrollTop = feed.scrollHeight;
+  }, [scrollKey]);
 
   // Release coach mic ownership if capture fails to start or stops unexpectedly.
   useEffect(() => {
@@ -239,13 +292,6 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       onCoachMicSession?.(micSessionId);
     }
   }, [coachOwnsMic, micInfo.running, micSessionId, onCoachMicSession]);
-
-  const attemptLength = countCodePoints(draft);
-  const contextLength = countCodePoints(scenarioContext);
-  const overAttempt = attemptLength > maxAttemptChars;
-  const overContext = contextLength > maxContextChars;
-  const latestFeedback = completed[completed.length - 1]?.feedback;
-  const scenarioInfo = coachScenarios.find((item) => item.id === scenario) ?? coachScenarios[0];
 
   // Stop local voice, cancel in-flight requests, and release mic when leaving Coach view.
   useEffect(() => {
@@ -284,6 +330,8 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     setCurrentTurn(null);
     setSummary(null);
     setDraft("");
+    setHintGuidance("");
+    setFailedSpokenAttempt(null);
     setShowTranslation(false);
     setOnDemandStep(0);
     setError("");
@@ -302,11 +350,6 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       setError("Activa OpenAI en Configuración para iniciar una práctica.");
       return;
     }
-    const contextError = validatePracticeContext(scenarioContext);
-    if (contextError) {
-      setError(contextError);
-      return;
-    }
     stopVoice();
     if (coachOwnsMic) {
       setCoachOwnsMic(false);
@@ -317,6 +360,8 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     setCompleted([]);
     setCurrentTurn(null);
     setDraft("");
+    setHintGuidance("");
+    setFailedSpokenAttempt(null);
     setShowTranslation(false);
     setOnDemandStep(0);
     setPending("start");
@@ -325,8 +370,6 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
         kind: "start",
         scenario,
         level,
-        scenarioContext,
-        includeProfile,
         history: [],
       });
       if (result?.kind !== "start") return;
@@ -336,7 +379,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
         coachSpanish: result.coachSpanish,
         hint: result.hint,
       });
-      if (autoVoice) playVoice(result.coachEnglish);
+      if (autoVoiceRef.current) playVoice(result.coachEnglish);
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo iniciar la práctica.");
     } finally {
@@ -344,20 +387,17 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     }
   }
 
-  async function submitAttempt() {
+  async function submitAttempt(spokenText?: string) {
     if (!currentTurn || pending) return;
     if (!prefs.openai) {
       setError("Activa OpenAI en Configuración para enviar tu intento.");
       return;
     }
-    const attemptError = validateAttempt(draft);
+    const isSpoken = spokenText !== undefined;
+    const sourceText = isSpoken ? spokenText : draft;
+    const attemptError = validateAttempt(sourceText);
     if (attemptError) {
       setError(attemptError);
-      return;
-    }
-    const contextError = validatePracticeContext(scenarioContext);
-    if (contextError) {
-      setError(contextError);
       return;
     }
     stopVoice();
@@ -365,17 +405,16 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       setCoachOwnsMic(false);
       await audio.change("mic", false);
     }
-    const attemptText = draft.trim();
+    const attemptText = sourceText.trim();
     const priorHistory = historyTurns();
     setError("");
+    setFailedSpokenAttempt(null);
     setPending("turn");
     try {
       const result = await runCoachRequest(tracker, {
         kind: "turn",
         scenario,
         level,
-        scenarioContext,
-        includeProfile,
         history: priorHistory,
         attempt: attemptText,
       });
@@ -394,15 +433,45 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
         coachSpanish: result.coachSpanish,
         hint: result.hint,
       });
-      setDraft("");
+      if (!isSpoken) setDraft("");
+      setHintGuidance("");
       setShowTranslation(false);
       setOnDemandStep(0);
-      if (autoVoice) playVoice(result.coachEnglish);
+      if (autoVoiceRef.current) playVoice(result.coachEnglish);
     } catch (err) {
-      // Preserve draft on failure so the user can retry without losing their attempt.
+      if (isSpoken) setFailedSpokenAttempt(attemptText);
       setError(err instanceof Error ? err.message : "No se pudo evaluar el intento.");
     } finally {
       setPending((current) => (current === "turn" ? null : current));
+    }
+  }
+
+  async function requestAlternativeHint() {
+    if (!currentTurn || pending || !prefs.openai) return;
+    const guidanceError = validatePracticeContext(hintGuidance);
+    if (guidanceError) {
+      setError(guidanceError);
+      return;
+    }
+    setError("");
+    setPending("hint");
+    try {
+      const result = await runCoachRequest(tracker, {
+        kind: "hint",
+        scenario,
+        level,
+        history: historyTurns(),
+        currentCoachTurn: currentTurn.coachEnglish,
+        hintRequest: hintGuidance,
+      });
+      if (result?.kind !== "hint") return;
+      setCurrentTurn((prev) => (prev ? { ...prev, hint: result.hint } : prev));
+      setOnDemandStep(2);
+      setHintGuidance("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo generar otra sugerencia.");
+    } finally {
+      setPending((current) => (current === "hint" ? null : current));
     }
   }
 
@@ -414,14 +483,13 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       await audio.change("mic", false);
     }
     setError("");
+    setFailedSpokenAttempt(null);
     setPending("summary");
     try {
       const result = await runCoachRequest(tracker, {
         kind: "summary",
         scenario,
         level,
-        scenarioContext,
-        includeProfile,
         history: historyTurns(),
       });
       if (result?.kind !== "summary") return;
@@ -442,9 +510,11 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       );
       setCoachOwnsMic(false);
       await audio.change("mic", false);
-      if (captured) {
-        setDraft((prev) => (prev.trim() ? `${prev.trim()} ${captured}` : captured));
+      if (!captured) {
+        setError("No se detectó voz en tu intento. Habla en inglés y vuelve a detener.");
+        return;
       }
+      await submitAttempt(captured);
       return;
     }
     if (liveSessionCapturing || !prefs.deepgram || !micInfo.canStart) return;
@@ -459,6 +529,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       segmentId: maxId,
     };
     setError("");
+    setFailedSpokenAttempt(null);
     setMicAttempted(true);
     setMicStarting(true);
     setCoachOwnsMic(true);
@@ -479,7 +550,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   }
 
   const canRecordVoice =
-    prefs.deepgram && !liveSessionCapturing && (coachOwnsMic || micInfo.canStart) && !pending;
+    voiceMode && (coachOwnsMic || micInfo.canStart) && !pending && currentTurn !== null;
 
   return (
     <section className="coach-view" aria-label="English Coach">
@@ -538,40 +609,6 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
         </div>
       </div>
 
-      <details className="coach-card coach-setup-details">
-        <summary className="coach-setup-summary">
-          <span>Contexto temporal y perfil (opcional)</span>
-          {scenarioContext.trim() && (
-            <span className="coach-badge">Contexto activo ({contextLength})</span>
-          )}
-          {includeProfile && <span className="coach-badge">Perfil incluido</span>}
-        </summary>
-        <div className="coach-setup-body">
-          <textarea
-            aria-label="Contexto de práctica"
-            aria-invalid={overContext || undefined}
-            className="coach-textarea"
-            rows={2}
-            placeholder="Ej.: Entrevista backend en Rust enfocada en latencia y trade-offs…"
-            value={scenarioContext}
-            onChange={(event) => setScenarioContext(event.currentTarget.value)}
-          />
-          <div className="coach-setup-meta">
-            <label className="coach-check">
-              <input
-                type="checkbox"
-                checked={includeProfile}
-                onChange={(event) => setIncludeProfile(event.currentTarget.checked)}
-              />
-              Incluir mi perfil Markdown (opt-in)
-            </label>
-            <small className={overContext ? "coach-over" : undefined}>
-              {contextLength} / {maxContextChars}
-            </small>
-          </div>
-        </div>
-      </details>
-
       {!prefs.openai && (
         <div className="coach-card coach-notice" role="status">
           <p>
@@ -606,17 +643,29 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       {(error || micError) && (
         <div className="coach-card coach-error" role="alert">
           <span>{error || micError}</span>
-          <button
-            type="button"
-            className="coach-muted-btn"
-            aria-label="Cerrar error"
-            onClick={() => {
-              setError("");
-              setMicAttempted(false);
-            }}
-          >
-            <X />
-          </button>
+          <div className="coach-pill-row">
+            {failedSpokenAttempt && !pending && (
+              <button
+                type="button"
+                className="outline"
+                onClick={() => void submitAttempt(failedSpokenAttempt)}
+              >
+                Reintentar envío
+              </button>
+            )}
+            <button
+              type="button"
+              className="coach-muted-btn"
+              aria-label="Cerrar error"
+              onClick={() => {
+                setError("");
+                setFailedSpokenAttempt(null);
+                setMicAttempted(false);
+              }}
+            >
+              <X />
+            </button>
+          </div>
         </div>
       )}
 
@@ -660,19 +709,19 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       ) : (
         <div className="coach-grid">
           <div className="coach-dialog-col">
-            <div className="coach-card coach-feed">
+            <div ref={feedRef} className="coach-card coach-feed">
               {!currentTurn && pending !== "start" && (
                 <div className="coach-empty">
                   <h2>{scenarioInfo.label}</h2>
                   <p>
                     Practicarás con un <strong>{scenarioInfo.role}</strong>. Al iniciar, se envía el
-                    escenario seleccionado (y contexto/perfil solo si los activas) a OpenAI (
-                    <code>gpt-5.4-mini</code>, <code>store: false</code>). Nada se guarda en disco.
+                    escenario seleccionado a OpenAI (<code>gpt-5.4-mini</code>,{" "}
+                    <code>store: false</code>). Nada se guarda en disco.
                   </p>
                   <button
                     type="button"
                     className="primary"
-                    disabled={!prefs.openai || overContext}
+                    disabled={!prefs.openai}
                     onClick={() => void startPractice()}
                   >
                     <Sparkles /> Iniciar práctica
@@ -734,58 +783,75 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                   )}
                 </div>
               )}
+
+              {pending === "turn" && (
+                <div className="coach-bubble user">
+                  <small>Evaluando tu intento…</small>
+                </div>
+              )}
             </div>
 
-            <form
-              className="coach-card coach-composer"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void submitAttempt();
-              }}
-            >
-              {coachOwnsMic && (
-                <p className="coach-live-preview" role="status">
-                  Escuchando (inglés): {liveTranscript || "habla cuando estés listo…"}
-                </p>
-              )}
-              <textarea
-                aria-label="Tu intento en inglés"
-                aria-invalid={overAttempt || undefined}
-                className="coach-textarea"
-                rows={2}
-                disabled={!currentTurn || pending !== null}
-                placeholder={
-                  currentTurn
-                    ? "Dicta con el micrófono para revisar aquí, o escribe tu intento en inglés… (Enter envía, Shift+Enter salto de línea)"
-                    : "Inicia una práctica para responder al Coach."
-                }
-                value={draft}
-                onChange={(event) => setDraft(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    void submitAttempt();
-                  }
+            {voiceMode ? (
+              <div className="coach-card coach-composer">
+                {coachOwnsMic && (
+                  <p className="coach-live-preview" role="status">
+                    Escuchando (inglés): {liveTranscript || "habla cuando estés listo…"}
+                  </p>
+                )}
+                <div className="coach-composer-actions">
+                  <button
+                    type="button"
+                    className={`coach-mic-btn ${coachOwnsMic ? "recording" : ""}`}
+                    disabled={!canRecordVoice}
+                    onClick={() => void toggleVoiceAttempt()}
+                  >
+                    {coachOwnsMic ? <Square /> : <Mic />}
+                    {coachOwnsMic ? "Detener y enviar" : "Hablar intento"}
+                  </button>
+                  <div className="coach-pill-row">
+                    {pending ? (
+                      <button type="button" className="outline" onClick={cancelActive}>
+                        Cancelar
+                      </button>
+                    ) : (
+                      <small>
+                        {coachOwnsMic
+                          ? "Al detener se envía automáticamente para evaluar tu fluidez oral."
+                          : "Habla en inglés; al detener se enviará automáticamente."}
+                      </small>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <form
+                className="coach-card coach-composer"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitAttempt();
                 }}
-              />
-              <div className="coach-composer-actions">
-                <button
-                  type="button"
-                  className={`coach-mic-btn ${coachOwnsMic ? "recording" : ""}`}
-                  disabled={!currentTurn || !canRecordVoice}
-                  title={
-                    liveSessionCapturing
-                      ? "Detén Live Session antes de usar el micrófono en Coach"
-                      : !prefs.deepgram
-                        ? "Activa Deepgram en Configuración para dictar por voz"
-                        : undefined
+              >
+                <textarea
+                  aria-label="Tu intento en inglés"
+                  aria-invalid={overAttempt || undefined}
+                  className="coach-textarea"
+                  rows={2}
+                  disabled={!currentTurn || pending !== null}
+                  placeholder={
+                    currentTurn
+                      ? "Escribe tu intento en inglés… (Enter envía, Shift+Enter salto de línea)"
+                      : "Inicia una práctica para responder al Coach."
                   }
-                  onClick={() => void toggleVoiceAttempt()}
-                >
-                  {coachOwnsMic ? <Square /> : <Mic />}
-                  {coachOwnsMic ? "Detener y revisar" : "Hablar intento"}
-                </button>
-                <div className="coach-pill-row">
+                  value={draft}
+                  onChange={(event) => setDraft(event.currentTarget.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      void submitAttempt();
+                    }
+                  }}
+                />
+                <div className="coach-composer-actions">
                   <small className={overAttempt ? "coach-over" : undefined}>
                     {attemptLength} / {maxAttemptChars}
                   </small>
@@ -803,8 +869,8 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                     </button>
                   )}
                 </div>
-              </div>
-            </form>
+              </form>
+            )}
           </div>
 
           <aside className="coach-rail-col" aria-label="Asistencia y feedback">
@@ -831,6 +897,15 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                   onDemandStep={onDemandStep}
                   onRevealMore={() => setOnDemandStep((step) => (step === 0 ? 1 : 2))}
                   onPlay={playVoice}
+                  canRequestHint={
+                    currentTurn !== null &&
+                    prefs.openai &&
+                    (pending === null || pending === "hint")
+                  }
+                  hintGuidance={hintGuidance}
+                  onHintGuidanceChange={setHintGuidance}
+                  onRequestHint={() => void requestAlternativeHint()}
+                  hintPending={pending === "hint"}
                 />
               </section>
 

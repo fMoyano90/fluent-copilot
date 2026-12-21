@@ -91,6 +91,21 @@ test("parses valid start, turn, and summary results and rejects malformed payloa
   expect(
     parseCoachResult(
       {
+        kind: "hint",
+        hint: {
+          keywords: ["cache", "prefix"],
+          structureCue: "Cambio + beneficio",
+          fullEnglish: "We kept the static prefix first so prompt caching hits.",
+          fullSpanish: "Dejamos el prefijo estático primero para aprovechar el caché.",
+        },
+      },
+      "hint",
+    ),
+  ).toMatchObject({ kind: "hint" });
+
+  expect(
+    parseCoachResult(
+      {
         kind: "summary",
         strengths: ["Directo."],
         patterns: ["Usa contracciones naturales."],
