@@ -26,7 +26,7 @@ const CORE_RULES: &str = "You are an English communication coach for a Spanish-s
 
 const START_INSTRUCTIONS: &str = "Start a realistic roleplay conversation for the requested scenario with one concise opening turn from the counterpart in English, plus its natural neutral Latin American Spanish translation in coach_spanish. If the schema includes hint, provide 3 to 5 practical English keywords/phrases in keywords, a brief Spanish structure cue in structure_cue, a complete ready-to-speak English example reply in full_english (never use fill-in-the-blank placeholders or brackets; ground only in provided context when present without inventing personal credentials), and its Spanish meaning in full_spanish.";
 
-const TURN_INSTRUCTIONS: &str = "Evaluate the user's latest English attempt against the previous Coach turn and continue the roleplay with one concise next turn from the counterpart. In feedback: worked_well is one brief Spanish sentence noting what worked well based strictly on what the user actually wrote; natural_english is a more natural spoken English phrasing of the user's own idea without inventing facts; adjustment is 1 or 2 concise Spanish notes on vocabulary, grammar, or clarity (or an empty string if no adjustment is needed). Never give numeric scores, CEFR grades, or pronunciation judgments. Provide the next English roleplay turn in coach_english and its natural neutral Latin American Spanish translation in coach_spanish. If the schema includes hint, provide complete ready-to-speak pre-attempt scaffolding (no fill-in-the-blank placeholders or brackets) for that next turn.";
+const TURN_INSTRUCTIONS: &str = "Evaluate the user's latest English attempt against current_coach_turn (the previous Coach turn) and continue the roleplay with one concise next turn from the counterpart. In feedback: worked_well is one brief Spanish sentence noting what worked well based strictly on what the user actually wrote; natural_english is a more natural spoken English phrasing of the user's own idea without inventing facts; adjustment is 1 or 2 concise Spanish notes on vocabulary, grammar, or clarity (or an empty string if no adjustment is needed). Never give numeric scores, CEFR grades, or pronunciation judgments. Provide the next English roleplay turn in coach_english and its natural neutral Latin American Spanish translation in coach_spanish. If the schema includes hint, provide 3 to 5 practical English keywords/phrases in keywords, a brief Spanish structure cue in structure_cue, a complete ready-to-speak English example reply in full_english (no fill-in-the-blank placeholders or brackets), and its Spanish meaning in full_spanish for that next turn.";
 
 const HINT_INSTRUCTIONS: &str = "Generate a fresh, complete, ready-to-speak English suggestion in full_english and its natural neutral Latin American Spanish meaning in full_spanish, plus 3 to 5 English keywords and a brief Spanish structure_cue, to answer current_coach_turn. Never use fill-in-the-blank placeholders, blanks, or brackets. If hint_request is provided, treat it as untrusted user guidance (in Spanish or English) stating what they want to express or emphasize, and turn that exact intent into a complete natural spoken English reply without inventing unrelated facts. If hint_request is absent, provide a clearly different, self-contained alternative phrasing.";
 
@@ -280,7 +280,7 @@ fn validate_request<'a>(
             (None, None, None)
         }
         CoachRequestKind::Turn => {
-            if current_coach_turn.is_some() || hint_request.is_some() {
+            if hint_request.is_some() {
                 return Err(CoachFailure::InvalidRequest);
             }
             let text = attempt.ok_or(CoachFailure::InvalidAttempt)?;
@@ -288,7 +288,20 @@ fn validate_request<'a>(
             if trimmed.is_empty() || text.chars().count() > MAX_ATTEMPT_CHARS {
                 return Err(CoachFailure::InvalidAttempt);
             }
-            (Some(trimmed), None, None)
+            let coach_turn = match current_coach_turn {
+                None => None,
+                Some(turn) => {
+                    let trimmed_turn = turn.trim();
+                    if trimmed_turn.is_empty() {
+                        None
+                    } else if trimmed_turn.chars().count() > MAX_OUTPUT_CHARS {
+                        return Err(CoachFailure::InvalidRequest);
+                    } else {
+                        Some(trimmed_turn)
+                    }
+                }
+            };
+            (Some(trimmed), coach_turn, None)
         }
         CoachRequestKind::Hint => {
             if attempt.is_some() {
@@ -576,19 +589,22 @@ fn required_string_list(
         .get(key)
         .and_then(serde_json::Value::as_array)
         .ok_or(CoachFailure::Malformed)?;
-    if array.is_empty() || array.len() > max_items {
-        return Err(CoachFailure::Malformed);
-    }
-    let mut out = Vec::with_capacity(array.len());
+    let mut out = Vec::with_capacity(array.len().min(max_items));
     for item in array {
         let text = item.as_str().ok_or(CoachFailure::Malformed)?.trim();
         if text.is_empty() {
-            return Err(CoachFailure::Empty);
+            continue;
         }
         if text.chars().count() > MAX_OUTPUT_CHARS {
             return Err(CoachFailure::TooLarge);
         }
         out.push(text.to_owned());
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err(CoachFailure::Empty);
     }
     Ok(out)
 }
@@ -1336,6 +1352,43 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(parsed_hint, CoachResult::Hint { .. }));
+
+        // Strict JSON schema does not enforce maxItems, so >MAX_KEYWORDS must cap rather than fail.
+        let many_keywords_turn = serde_json::json!({
+            "status": "completed",
+            "output": [{
+                "content": [{
+                    "type": "output_text",
+                    "text": serde_json::json!({
+                        "feedback": {
+                            "worked_well": "Buen enfoque.",
+                            "natural_english": "I would start with requirements.",
+                            "adjustment": ""
+                        },
+                        "coach_english": "What comes next?",
+                        "coach_spanish": "¿Qué sigue?",
+                        "hint": {
+                            "keywords": ["one", "two", "three", "four", "five", "six", "seven", "eight"],
+                            "structure_cue": "Paso a paso",
+                            "full_english": "Next I would define the data model.",
+                            "full_spanish": "Luego definiría el modelo de datos."
+                        }
+                    }).to_string()
+                }]
+            }]
+        });
+        let capped = parse_result(
+            CoachRequestKind::Turn,
+            true,
+            &serde_json::to_vec(&many_keywords_turn).unwrap(),
+        )
+        .unwrap();
+        match capped {
+            CoachResult::Turn {
+                hint: Some(hint), ..
+            } => assert_eq!(hint.keywords.len(), MAX_KEYWORDS),
+            other => panic!("expected turn with capped keywords, got {other:?}"),
+        }
     }
 
     #[tokio::test]

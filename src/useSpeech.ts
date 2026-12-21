@@ -12,7 +12,7 @@ interface PlaybackCallbacks {
 function startSpeechPlayback(
   text: string,
   callbacks: PlaybackCallbacks,
-  preferNative = false,
+  fallbackOnSilentBlock = false,
 ): () => void {
   let stopped = false;
   let cancelCurrent: () => void = () => {};
@@ -45,15 +45,34 @@ function startSpeechPlayback(
   const synth = typeof window !== "undefined" ? window.speechSynthesis : undefined;
   const voices = synth?.getVoices().filter((v) => v.localService && /^en[-_]/i.test(v.lang));
   const voice = voices?.find((v) => /^(Samantha|Daniel)\b/.test(v.name)) ?? voices?.[0];
-  if (preferNative || !voice || !synth) {
+  if (!voice || !synth) {
     nativeSpeech();
   } else {
     const speech = new SpeechSynthesisUtterance(text);
     speech.voice = voice;
     speech.lang = voice.lang;
-    cancelCurrent = () => synth.cancel();
-    speech.onend = finish;
+    let started = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearFallback = () => {
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    cancelCurrent = () => {
+      clearFallback();
+      synth.cancel();
+    };
+    speech.onstart = () => {
+      started = true;
+      clearFallback();
+    };
+    speech.onend = () => {
+      clearFallback();
+      finish();
+    };
     speech.onerror = ({ error }) => {
+      clearFallback();
       if (stopped) return;
       if (error === "voice-unavailable" || error === "language-unavailable") {
         nativeSpeech();
@@ -65,6 +84,13 @@ function startSpeechPlayback(
       }
       callbacks.onEnd();
     };
+    if (fallbackOnSilentBlock) {
+      fallbackTimer = setTimeout(() => {
+        if (stopped || started) return;
+        synth.cancel();
+        nativeSpeech();
+      }, 600);
+    }
     synth.speak(speech);
   }
 
@@ -133,7 +159,8 @@ export function useVoicePlayer() {
     stop();
     setMessage("");
     setPlayingText(trimmed);
-    // Prefer native macOS speech so async auto-play after network awaits is not blocked by WKWebView.
+    // Use fast in-process Web Speech first (<100 ms) and fall back to native `speak_english`
+    // if WKWebView has no English voice or silently blocks async playback.
     const cancel = startSpeechPlayback(
       trimmed,
       {

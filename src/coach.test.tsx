@@ -479,4 +479,46 @@ test("handles empty voice stop, hides hint requests while recording, and avoids 
   expect(document.body.textContent).toContain(
     "We drop full blocks when the bounded queue fills up.",
   );
+
+  // Toggling suggestion playback shows stop state and stops on second click.
+  let resolveSpeak!: () => void;
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "speak_english") {
+      return new Promise<null>((resolve) => {
+        resolveSpeak = () => resolve(null);
+      });
+    }
+    return null;
+  });
+  const playHintBtn = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Escuchar sugerencia"]',
+  );
+  if (!playHintBtn) throw new Error("Missing Escuchar sugerencia button");
+  await act(async () => playHintBtn.click());
+  const stopHintBtn = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Detener sugerencia"]',
+  );
+  if (!stopHintBtn) throw new Error("Missing Detener sugerencia button");
+  await act(async () => stopHintBtn.click());
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+    "stop_speech",
+    expect.objectContaining({ requestId: expect.any(Number) }),
+  );
+  expect(
+    document.querySelector<HTMLButtonElement>('button[aria-label="Escuchar sugerencia"]'),
+  ).toBeTruthy();
+  await act(async () => resolveSpeak());
+
+  // Clicking Descartar y reintentar while recording stops the mic without calling request_coach.
+  await act(async () => buttonByText("Hablar intento").click());
+  const callsBeforeDiscard = vi
+    .mocked(invoke)
+    .mock.calls.filter(([c]) => c === "request_coach").length;
+  await act(async () => buttonByText("Descartar y reintentar").click());
+  expect(audio.change).toHaveBeenLastCalledWith("mic", false);
+  const callsAfterDiscard = vi
+    .mocked(invoke)
+    .mock.calls.filter(([c]) => c === "request_coach").length;
+  expect(callsAfterDiscard).toBe(callsBeforeDiscard);
+  expect(buttonByText("Hablar intento")).toBeTruthy();
 });

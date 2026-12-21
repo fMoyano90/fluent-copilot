@@ -94,7 +94,8 @@ function HintPanel({
   hint,
   onDemandStep,
   onRevealMore,
-  onPlay,
+  playingText,
+  onTogglePlay,
   canRequestHint,
   hintGuidance,
   onHintGuidanceChange,
@@ -105,7 +106,8 @@ function HintPanel({
   hint?: TurnHint;
   onDemandStep: 0 | 1 | 2;
   onRevealMore: () => void;
-  onPlay: (text: string) => void;
+  playingText: string | null;
+  onTogglePlay: (text: string) => void;
   canRequestHint: boolean;
   hintGuidance: string;
   onHintGuidanceChange: (value: string) => void;
@@ -179,11 +181,16 @@ function HintPanel({
             <button
               type="button"
               className="coach-muted-btn"
-              title="Escuchar sugerencia"
-              aria-label="Escuchar sugerencia"
-              onClick={() => onPlay(hint.fullEnglish)}
+              aria-pressed={playingText === hint.fullEnglish.trim()}
+              title={
+                playingText === hint.fullEnglish.trim() ? "Detener lectura" : "Escuchar sugerencia"
+              }
+              aria-label={
+                playingText === hint.fullEnglish.trim() ? "Detener sugerencia" : "Escuchar sugerencia"
+              }
+              onClick={() => onTogglePlay(hint.fullEnglish)}
             >
-              <Volume2 />
+              {playingText === hint.fullEnglish.trim() ? <Square /> : <Volume2 />}
             </button>
           </div>
           <p className="coach-subtext">{hint.fullSpanish}</p>
@@ -219,11 +226,14 @@ function HintPanel({
 
 function FeedbackBlocks({
   feedback,
-  onPlay,
+  playingText,
+  onTogglePlay,
 }: {
   feedback: TurnFeedback;
-  onPlay: (text: string) => void;
+  playingText: string | null;
+  onTogglePlay: (text: string) => void;
 }) {
+  const playingNatural = playingText === feedback.naturalEnglish.trim();
   return (
     <div className="coach-feedback-list">
       <div className="coach-fb-block">
@@ -237,11 +247,12 @@ function FeedbackBlocks({
           <button
             type="button"
             className="coach-muted-btn"
-            title="Escuchar frase natural"
-            aria-label="Escuchar frase natural"
-            onClick={() => onPlay(feedback.naturalEnglish)}
+            aria-pressed={playingNatural}
+            title={playingNatural ? "Detener lectura" : "Escuchar frase natural"}
+            aria-label={playingNatural ? "Detener frase natural" : "Escuchar frase natural"}
+            onClick={() => onTogglePlay(feedback.naturalEnglish)}
           >
-            <Volume2 />
+            {playingNatural ? <Square /> : <Volume2 />}
           </button>
         </div>
       </div>
@@ -271,6 +282,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   const [currentTurn, setCurrentTurn] = useState<ActiveTurn | null>(null);
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [pending, setPending] = useState<"start" | "turn" | "hint" | "summary" | null>(null);
+  const [pendingAttemptText, setPendingAttemptText] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [coachOwnsMic, setCoachOwnsMic] = useState(false);
   const [micStarting, setMicStarting] = useState(false);
@@ -284,7 +296,17 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     session: null,
     segmentId: -1,
   });
-  const { play: playVoice, stop: stopVoice, message: voiceMessage } = useVoicePlayer();
+  const {
+    playingText,
+    play: playVoice,
+    stop: stopVoice,
+    message: voiceMessage,
+  } = useVoicePlayer();
+
+  function toggleVoice(text: string) {
+    if (playingText === text.trim()) stopVoice();
+    else playVoice(text);
+  }
 
   const micInfo = audio.info("mic");
   const systemInfo = audio.info("system");
@@ -331,6 +353,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     stopVoice();
     cancelCoachRequest(tracker);
     setPending(null);
+    setPendingAttemptText(null);
     if (coachOwnsMic) {
       setCoachOwnsMic(false);
       void audio.change("mic", false);
@@ -358,6 +381,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       void audio.change("mic", false);
     }
     setPending(null);
+    setPendingAttemptText(null);
     setCompleted([]);
     setCurrentTurn(null);
     setSummary(null);
@@ -447,6 +471,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     const priorHistory = historyTurns();
     setError("");
     setFailedSpokenAttempt(null);
+    setPendingAttemptText(attemptText);
     setPending("turn");
     try {
       const result = await runCoachRequest(tracker, {
@@ -454,6 +479,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
         scenario,
         level,
         history: priorHistory,
+        currentCoachTurn: currentTurn.coachEnglish,
         attempt: attemptText,
       });
       if (result?.kind !== "turn") return;
@@ -480,6 +506,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       if (isSpoken) setFailedSpokenAttempt({ text: attemptText, truncated: false });
       setError(err instanceof Error ? err.message : "No se pudo evaluar el intento.");
     } finally {
+      setPendingAttemptText(null);
       setPending((current) => (current === "turn" ? null : current));
     }
   }
@@ -582,9 +609,18 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     }
   }
 
+  async function discardVoiceAttempt() {
+    if (!coachOwnsMic) return;
+    setCoachOwnsMic(false);
+    setError("");
+    setFailedSpokenAttempt(null);
+    await audio.change("mic", false);
+  }
+
   function cancelActive() {
     cancelCoachRequest(tracker);
     setPending(null);
+    setPendingAttemptText(null);
   }
 
   const canRecordVoice =
@@ -801,9 +837,18 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                       <button
                         type="button"
                         className="coach-muted-btn"
-                        onClick={() => playVoice(currentTurn.coachEnglish)}
+                        aria-pressed={playingText === currentTurn.coachEnglish.trim()}
+                        onClick={() => toggleVoice(currentTurn.coachEnglish)}
                       >
-                        <Volume2 /> Repetir
+                        {playingText === currentTurn.coachEnglish.trim() ? (
+                          <>
+                            <Square /> Detener
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 /> Repetir
+                          </>
+                        )}
                       </button>
                       <button
                         type="button"
@@ -826,7 +871,8 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
 
               {pending === "turn" && (
                 <div className="coach-bubble user">
-                  <small>Evaluando tu intento…</small>
+                  <small>Tu intento · evaluando…</small>
+                  {pendingAttemptText && <p lang="en">{pendingAttemptText}</p>}
                 </div>
               )}
             </div>
@@ -839,15 +885,26 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                   </p>
                 )}
                 <div className="coach-composer-actions">
-                  <button
-                    type="button"
-                    className={`coach-mic-btn ${coachOwnsMic ? "recording" : ""}`}
-                    disabled={!canRecordVoice}
-                    onClick={() => void toggleVoiceAttempt()}
-                  >
-                    {coachOwnsMic ? <Square /> : <Mic />}
-                    {coachOwnsMic ? "Detener y enviar" : "Hablar intento"}
-                  </button>
+                  <div className="coach-pill-row">
+                    <button
+                      type="button"
+                      className={`coach-mic-btn ${coachOwnsMic ? "recording" : ""}`}
+                      disabled={!canRecordVoice}
+                      onClick={() => void toggleVoiceAttempt()}
+                    >
+                      {coachOwnsMic ? <Square /> : <Mic />}
+                      {coachOwnsMic ? "Detener y enviar" : "Hablar intento"}
+                    </button>
+                    {coachOwnsMic && (
+                      <button
+                        type="button"
+                        className="outline"
+                        onClick={() => void discardVoiceAttempt()}
+                      >
+                        <RotateCcw /> Descartar y reintentar
+                      </button>
+                    )}
+                  </div>
                   <div className="coach-pill-row">
                     {pending ? (
                       <button type="button" className="outline" onClick={cancelActive}>
@@ -936,7 +993,8 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
                   hint={currentTurn?.hint}
                   onDemandStep={onDemandStep}
                   onRevealMore={() => setOnDemandStep((step) => (step === 0 ? 1 : 2))}
-                  onPlay={playVoice}
+                  playingText={playingText}
+                  onTogglePlay={toggleVoice}
                   canRequestHint={
                     currentTurn !== null &&
                     prefs.openai &&
@@ -953,7 +1011,11 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
               <section className="coach-card">
                 <h3>Feedback del último turno</h3>
                 {latestFeedback ? (
-                  <FeedbackBlocks feedback={latestFeedback} onPlay={playVoice} />
+                  <FeedbackBlocks
+                    feedback={latestFeedback}
+                    playingText={playingText}
+                    onTogglePlay={toggleVoice}
+                  />
                 ) : (
                   <p className="coach-note">
                     Envía tu primer intento para recibir feedback breve en español y una versión más
