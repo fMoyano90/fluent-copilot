@@ -271,6 +271,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   const [currentTurn, setCurrentTurn] = useState<ActiveTurn | null>(null);
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [pending, setPending] = useState<"start" | "turn" | "hint" | "summary" | null>(null);
+  const [pendingAttemptText, setPendingAttemptText] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [coachOwnsMic, setCoachOwnsMic] = useState(false);
   const [micStarting, setMicStarting] = useState(false);
@@ -331,6 +332,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     stopVoice();
     cancelCoachRequest(tracker);
     setPending(null);
+    setPendingAttemptText(null);
     if (coachOwnsMic) {
       setCoachOwnsMic(false);
       void audio.change("mic", false);
@@ -358,6 +360,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       void audio.change("mic", false);
     }
     setPending(null);
+    setPendingAttemptText(null);
     setCompleted([]);
     setCurrentTurn(null);
     setSummary(null);
@@ -447,6 +450,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
     const priorHistory = historyTurns();
     setError("");
     setFailedSpokenAttempt(null);
+    setPendingAttemptText(attemptText);
     setPending("turn");
     try {
       const result = await runCoachRequest(tracker, {
@@ -454,6 +458,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
         scenario,
         level,
         history: priorHistory,
+        currentCoachTurn: currentTurn.coachEnglish,
         attempt: attemptText,
       });
       if (result?.kind !== "turn") return;
@@ -480,6 +485,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
       if (isSpoken) setFailedSpokenAttempt({ text: attemptText, truncated: false });
       setError(err instanceof Error ? err.message : "No se pudo evaluar el intento.");
     } finally {
+      setPendingAttemptText(null);
       setPending((current) => (current === "turn" ? null : current));
     }
   }
@@ -585,6 +591,7 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
   function cancelActive() {
     cancelCoachRequest(tracker);
     setPending(null);
+    setPendingAttemptText(null);
   }
 
   const canRecordVoice =
@@ -826,7 +833,8 @@ export function Coach({ audio, prefs, active, configure, onCoachMicSession }: Co
 
               {pending === "turn" && (
                 <div className="coach-bubble user">
-                  <small>Evaluando tu intento…</small>
+                  <small>Tu intento · evaluando…</small>
+                  {pendingAttemptText && <p lang="en">{pendingAttemptText}</p>}
                 </div>
               )}
             </div>
